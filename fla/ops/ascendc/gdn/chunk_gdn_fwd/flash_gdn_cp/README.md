@@ -15,6 +15,6 @@
 
 - `smoke_gdn_cp_kernel.cpp` 通过 SHMEM 的 `aclshmem_add_fusion_example` 构建。include 路径加入本目录 `op_kernel/arch35` 和单卡 GDN chunk32 头文件目录。四个进程各传 `4 rank device tcp://IP:port 35`，检查两轮 epoch 的 FP64 H0 和输出。
 - `gcp_torch_smoke.py` 默认从 Torch NPU 张量直接调用两段式 ACLNN，加 `--stable` 验证 Stable-ABI 适配器。会话辅助库由 `flash_gdn_cp_test_session.cpp` 编译并链接 SHMEM 和 AscendCL。
-- 原基线脚本按 chunk64 Prepare、CP 摘要、AllGather、CP 合并、FwdH 和 FwdO 执行。
+- 原基线脚本按 chunk64 Prepare、CP 摘要、AllGather、CP 合并、FwdH 和 FwdO 执行。 同机 SHMEM 对照使用 `gcp_baseline_mailbox_kernel.cpp`，在 SHMEM 源码树中将它加入 `aclshmem_add_collective_example(gcp_baseline_mailbox)` 并链接 `shmem`。原基线脚本用 `--shmem-bridge` 指定生成的动态库，用 `--match-bf16-beta` 对齐输入值。
 
 原型的摘要仍含逐 token 状态更新。下一版需将摘要接入 chunk32 的块内因子和 Cube 更新，以减少计算和等待。公开接口中的多 batch、packed、训练缓存、完整数值开关和正式 session 绑定仍在开发中。

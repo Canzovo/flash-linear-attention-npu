@@ -10,7 +10,7 @@ import torch_npu
 from fla_npu.ops import ascendc
 
 
-def inputs(tokens, hk, hv, rank, device):
+def inputs(tokens, hk, hv, rank, device, match_bf16_beta=False):
     rng = torch.Generator().manual_seed(7342 + rank)
     def bf16(shape, gain):
         return (torch.randn(shape, generator=rng) * gain).to(torch.bfloat16).to(device)
@@ -19,7 +19,10 @@ def inputs(tokens, hk, hv, rank, device):
     v = bf16((1, hv, tokens, 128), 0.05)
     g = (-0.005 - 0.01 * torch.rand((1, hv, tokens), generator=rng)).to(device)
     # The BT64 Prepare OpDef selects the gate and beta dtypes together.
-    beta = (torch.randn((1, hv, tokens), generator=rng) * 0.1).to(device)
+    beta = torch.randn((1, hv, tokens), generator=rng) * 0.1
+    if match_bf16_beta:
+        beta = beta.bfloat16().float()
+    beta = beta.to(device)
     return q, k, v, g, beta
 
 
@@ -49,6 +52,7 @@ def main():
     p.add_argument("--hv", type=int, default=32)
     p.add_argument("--devices", required=True, help="Local physical device IDs in process order")
     p.add_argument("--warmup", type=int, default=1)
+    p.add_argument("--match-bf16-beta", action="store_true", help="Match the chunk32 BF16 beta values")
     args = p.parse_args()
     device_idx = int(args.devices.split(",")[int(os.environ["LOCAL_RANK"])])
     torch.npu.set_device(device_idx)
@@ -59,7 +63,7 @@ def main():
         if args.tokens % size:
             raise ValueError("global sequence length must be divisible by CP")
         count = args.tokens // size
-        tensors = inputs(count, args.hk, args.hv, rank, device)
+        tensors = inputs(count, args.hk, args.hv, rank, device, args.match_bf16_beta)
         meta = [0, count]
         for _ in range(args.warmup):
             baseline(tensors, meta, rank, size)
