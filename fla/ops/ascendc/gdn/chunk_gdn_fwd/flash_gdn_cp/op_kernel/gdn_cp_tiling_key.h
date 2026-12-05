@@ -1,0 +1,15 @@
+#ifndef FLASH_GDN_CP_TILING_KEY_H
+#define FLASH_GDN_CP_TILING_KEY_H
+
+#include "ascendc/host_api/tiling/template_argument.h"
+
+ASCENDC_TPL_ARGS_DECL(FlashGdnCp,
+    ASCENDC_TPL_BOOL_DECL(DENSE_ALL_GATHER, 1),
+);
+ASCENDC_TPL_SEL(
+    ASCENDC_TPL_ARGS_SEL(
+        ASCENDC_TPL_KERNEL_TYPE_SEL(ASCENDC_TPL_MIX_AIC_1_2),
+        ASCENDC_TPL_BOOL_SEL(DENSE_ALL_GATHER, 1),
+    ),
+);
+#endif

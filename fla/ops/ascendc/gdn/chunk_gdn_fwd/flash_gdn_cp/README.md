@@ -1,15 +1,20 @@
 # Flash GDN CP 前向开发
 
-本分支包含连续切分的 host metadata、CP 数值标杆和设备侧 SHMEM 对称窗口收发。目标入口为 `FlashGdnCpFwd`，计算主体以仓内 A5 GDN chunk32 `GdnFwd32::Kernel` 为基线。目前设备收发通过独立冒烟 kernel 验证。摘要的 FP32 计算、前缀合成、chunk32 真实状态入口与公开算子注册仍待接入同一次主计算 kernel。
+`FlashGdnCp` 是 A5 GDN chunk32 的同机 SHMEM 前向原型。每个 rank 一次混合 kernel 启动完成 FP32 E/M 摘要、跨卡前缀合成和本地递推。当前范围为定长单序列、连续等长切分、BNSD 输入和 BSND 输出、K=V=128，支持 GVA。Q/K/V 和 beta logits 为 BF16，gate 为已处理的 FP32 log decay。核内完成 Q/K L2Norm 与 beta sigmoid。
 
-## 窗口与进展
+## 核内数据流
 
-每个 head 的通信记录为 128 KiB，依次保存 FP32 E 和 M。每个源 rank 的 RX 和每个目标 rank 的 ACK 按槽拆开。发送先核对旧代次的 ACK，再用 SHMEM put-with-signal 发布新代次。接收组在通知匹配且按平台规则完成缓存可见性处理后读取数据。接收组的最后一次读取完成后才能回 ACK。
+- 两条 AIV 分别执行 E 和 M 的递推，一次从 GM 拉取 32 token，FP32 状态留在 UB。尾块只处理有效 token。M 从单位矩阵开始，E 从零开始。
+- 最后一组的 AIV0 独占 SHMEM 进展。所有 head 的两份摘要都经 MTE3 落地后，用 SHMEM put-with-signal 发布整片记录。每个 head 包含 64 KiB E 和 64 KiB M。
+- AIV0 按源 rank 顺序合成入口 H0。AIV1 等待本组 H0 走完本地递推前的准备。通信 AIV 在所有 H0 消费完 RX 内容后回 ACK，退出前等待下游 ACK。
+- H0 走原有 chunk32 的 FP32 initial state 入口，AIC/AIV 继续执行原有的两槽流水和输出。H0 和末态的临时缓冲由执行器 workspace 提供。
 
-`TrySend` 会在目标仍无 credit 时立即返回。实际 put-with-signal 由专属通信 AIV 调用，具备该调用提供的同步完成语义。调用方必须在提交前发布完整本地 payload，并在 SHMEM 逻辑 rank 到 PE 映射已知后传对应 PE。调用方按侧路拓扑决定该设备 API 是否可用。
+## 构建与验证
 
-## 验证
+设置 `FLA_GDN_CP_SHMEM_SOURCE` 指向已构建的 SHMEM 源码树。用 `bash build.sh --pkg --soc=ascend950 --vendor_name=fla_npu --ops=flash_gdn_cp -j64` 构建。运行环境需加载 CANN、当前 OPP，并将同一版本 SHMEM 的动态库加入库路径。测试脚本集中在 `tests/atk/flash_gdn_cp/scripts`。
 
-- `tests/atk/flash_gdn_cp/scripts/test_flash_gdn_cp_contract.py` 在 CPU 校验 dense、packed 分片与仿射摘要。FP64 逐 token 公式验证非零入口、GVA 和跨片续算。
-- `smoke_flash_gdn_cp_shmem.cpp` 使用 SHMEM 仓库的 `aclshmem_add_fusion_example` 构建。通过 include 路径引用本目录的 `op_kernel/arch35`，测试同机四个 PE 的 payload 可见性、四次信号代次和 ACK。
-- `bench_flash_gdn_cp_baseline.py` 测量原有 chunk64 Prepare、CP 摘要、AllGather、CP 合并、FwdH、FwdO。每个 rank 单独采集 `msprof`。由 `report_baseline.py` 从最后一个完整调用取 Prepare 开始至 FwdO 完成的设备跨度，并报告各 rank 最大值。基准输入为 BF16、B=1、HK=16、HV=32、K=V=128。默认开启 Q/K L2Norm 和 beta sigmoid。
+- `smoke_gdn_cp_kernel.cpp` 通过 SHMEM 的 `aclshmem_add_fusion_example` 构建。include 路径加入本目录 `op_kernel/arch35` 和单卡 GDN chunk32 头文件目录。四个进程各传 `4 rank device tcp://IP:port 35`，检查两轮 epoch 的 FP64 H0 和输出。
+- `gcp_torch_smoke.py` 默认从 Torch NPU 张量直接调用两段式 ACLNN，加 `--stable` 验证 Stable-ABI 适配器。会话辅助库由 `flash_gdn_cp_test_session.cpp` 编译并链接 SHMEM 和 AscendCL。
+- 原基线脚本按 chunk64 Prepare、CP 摘要、AllGather、CP 合并、FwdH 和 FwdO 执行。
+
+原型的摘要仍含逐 token 状态更新。下一版需将摘要接入 chunk32 的块内因子和 Cube 更新，以减少计算和等待。公开接口中的多 batch、packed、训练缓存、完整数值开关和正式 session 绑定仍在开发中。

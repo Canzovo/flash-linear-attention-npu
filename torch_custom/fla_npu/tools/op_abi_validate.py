@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -310,6 +311,9 @@ def main() -> int:
     adapters = adapter_calls(Path(args.src_dir))
     adapters.update(hand_written_calls(Path(args.src_dir)))
     adapters = filter_adapters(adapters, args.ops)
+    if not args.ops and not os.environ.get("FLA_GDN_CP_SHMEM_SOURCE"):
+        # The default OPP omits Flash GDN CP when SHMEM was not configured.
+        KNOWN_HEADER_GAPS["aclnnFlashGdnCpFwd"] = "optional SHMEM backend"
     wanted = set(adapters)
 
     headers: dict[str, list[str]] = {}

@@ -26,6 +26,7 @@
 #include "stable_chunk_gated_delta_rule_bwd.cpp"
 #include "stable_chunk_gated_delta_rule_bwd_dhu.cpp"
 #include "stable_chunk_gated_delta_rule_bwd_finalize.cpp"
+#include "stable_flash_gdn_cp.cpp"
 #include "stable_chunk_gated_delta_rule_fwd.cpp"
 #include "stable_chunk_gated_delta_rule_fwd_h.cpp"
 #include "stable_chunk_gated_delta_rule_fwd_prepare.cpp"
@@ -125,6 +126,7 @@ static void register_schemas(StableLibrary& m) {
   m.def(kSchema_chunk_fwd_h);
   m.def(kSchema_chunk_gated_delta_rule_fwd_h);
   m.def(kSchema_chunk_gated_delta_rule_bwd_dhu);
+  m.def(kSchema_flash_gdn_cp);
   m.def(kSchema_chunk_gated_delta_rule_fwd);
   m.def(kSchema_solve_tri);
   m.def(kSchema_chunk_gated_delta_rule_fwd_prepare);
@@ -206,6 +208,7 @@ static void register_implementations(StableLibrary& m) {
       "npu_chunk_gated_delta_rule_bwd_dhu",
       &fla_npu_stable::stable::boxed_adapter<
           run_npu_chunk_gated_delta_rule_bwd_dhu>);
+  m.impl("npu_flash_gdn_cp", &fla_npu_stable::stable::boxed_adapter<run_npu_flash_gdn_cp>);
   m.impl(
       "npu_chunk_gated_delta_rule_fwd",
       &fla_npu_stable::stable::boxed_adapter<
