@@ -9,7 +9,7 @@
 - KKT、残差和状态增量由 AIC 的 Fixpipe 发给 AIV 的 V pipe。逆矩阵、已缩放残差和状态由 AIV 的 MTE3 发给 AIC 的 MTE1。E 的残差从 L0C bank 0 取走后，M 在写入同一 bank 前消费 `FIX_M(0)`。各 AIV 完成两条状态更新和上传后释放 UB 状态槽。
 - 两路投影发出后，AIC 可在已经释放的 bank 0 算下一块的 KKT。AIV 在等待当前增量期间解下一块的逆，或准备下下块。下下块沿用当前 chunk 的 L1 槽，在第二路增量读完当前 K 后发布。
 - 最后一组的 AIV0 独占 SHMEM 进展。所有 head 的两份摘要都写入 TX 并完成本地写出同步后，用 SHMEM put-with-signal 发布整片记录。每个 head 包含 64 KiB E 和 64 KiB M。
-- AIV0 按源 rank 顺序合成入口 H0。AIV1 等待本组 H0 走完本地递推前的准备。通信 AIV 在所有 H0 消费完 RX 内容后回 ACK，退出前等待下游 ACK。
+- H0 按源 rank 顺序合成。两条 AIV 分别拷首个 E 的 64 行。后续源由 AIC 做 FP32 `M @ H`，各 AIV 接收 64 行 FP32 乘积，与该源 E 相加后写回 H0。AIV 的 MTE3 写回发出下一次读取信号，Fixpipe 完成后通知对应 AIV。AIC 收齐末次写回再发布 H0 完成标志，通信 AIV 据此回 ACK。
 - H0 走原有 chunk32 的 FP32 initial state 入口，AIC/AIV 继续执行原有的两槽流水和输出。H0 和末态的临时缓冲由执行器 workspace 提供。
 
 ## 构建与验证

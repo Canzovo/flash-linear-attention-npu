@@ -13,6 +13,7 @@
 namespace AscendC { namespace MicroAPI = Reg; }
 #endif
 #include "chunk_gated_delta_rule_fwd_32.h"
+#include "flash_gdn_cp_prefix.h"
 
 namespace FlashGdnCp {
 struct DenseLaunch {
@@ -89,20 +90,31 @@ __aicore__ inline void BuildInitial(GM_ADDR arena, GM_ADDR flags, GM_ADDR initia
     if (p.rank == 0) {
         return;
     }
-    if (sub == 0) {
+    if ASCEND_IS_AIV {
         ShmemMailbox mailbox(arena, layout, p.rank);
         for (uint32_t source = 0; source < p.rank; ++source) {
             while (mailbox.TryReceive(source, 0, p.generation) == nullptr) {}
         }
-        for (uint32_t h = group; h < p.valueHeads; h += p.computeGroups) {
-            AffinePrefix(arena + layout.Rx(0, 0) + h * kRecordBytes, p.valueHeads * kRecordBytes, p.rank,
-                         initial + h * kSquare * sizeof(float));
+    }
+    const uint64_t sourceStride = p.valueHeads * kRecordBytes;
+    for (uint32_t h = group; h < p.valueHeads; h += p.computeGroups) {
+        GM_ADDR summary = arena + layout.Rx(0, 0) + h * kRecordBytes;
+        GM_ADDR state = initial + h * kSquare * sizeof(float);
+        if ASCEND_IS_AIV {
+            PrefixMoveRows(summary, sourceStride, p.rank, state, sub);
+        }
+        if ASCEND_IS_AIC {
+            for (uint32_t source = 1; source < p.rank; ++source) {
+                WaitForPrefixRows();
+                PrefixProduct(summary + source * sourceStride + kSquare * sizeof(float), state);
+            }
+            WaitForPrefixRows();
+            Fence<HardEvent::MTE2_S>();
             WriteGeneration(flags + H0Flag(h, p.valueHeads), p.generation);
         }
-    } else {
-        for (uint32_t h = group; h < p.valueHeads; h += p.computeGroups) {
-            WaitForLocalProducer(flags + H0Flag(h, p.valueHeads), p.generation);
-        }
+    }
+    if ASCEND_IS_AIV {
+        Fence<HardEvent::MTE3_S>();
     }
 }
 
@@ -150,7 +162,7 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
             }
         }
     }
-    if ASCEND_IS_AIV {
+    if (p.rank > 0) {
         AscendC::TPipe pipe;
         BuildInitial(arena, flags, initial, layout, p, group, sub);
     }
