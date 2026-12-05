@@ -82,23 +82,10 @@ __aicore__ inline void Progress(GM_ADDR arena, GM_ADDR flags, const ShmemWindow 
     }
 }
 
-__aicore__ inline void BuildInitial(GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta,
-                                   GM_ADDR arena, GM_ADDR flags, GM_ADDR initial,
+__aicore__ inline void BuildInitial(GM_ADDR arena, GM_ADDR flags, GM_ADDR initial,
                                    const ShmemWindow &layout, const DenseLaunch &p,
                                    uint32_t group, uint32_t sub)
 {
-    if (p.rank + 1 < p.ranks) {
-        AffineSummary summary;
-        for (uint32_t h = group; h < p.valueHeads; h += p.computeGroups) {
-            const uint64_t vToken = static_cast<uint64_t>(h) * p.tokens;
-            const uint64_t kToken = static_cast<uint64_t>(h / (p.valueHeads / p.keyHeads)) * p.tokens;
-            const uint64_t part = h * kRecordBytes + sub * (kRecordBytes / 2);
-            summary.Run(k + kToken * kDim * sizeof(bfloat16_t), v + vToken * kDim * sizeof(bfloat16_t),
-                        g + vToken * sizeof(float), beta + vToken * sizeof(bfloat16_t),
-                        arena + layout.Tx(0) + part, p.tokens, sub == 1);
-            WriteGeneration(flags + ProducerFlag(h, sub), p.generation);
-        }
-    }
     if (p.rank == 0) {
         return;
     }
@@ -123,19 +110,20 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
                                 GM_ADDR initial, GM_ADDR o, GM_ADDR finalScratch, const DenseLaunch &p)
 {
     uint32_t group = AscendC::GetBlockIdx();
+    uint32_t sub = 0;
     if ASCEND_IS_AIV {
         group /= AscendC::GetSubBlockNum();
-        const auto sub = AscendC::GetSubBlockIdx();
-        AscendC::TPipe pipe;
-        const ShmemWindow layout{p.ranks, 1, p.valueHeads};
-        GM_ADDR flags = arena + p.flagsOffset;
-        if (group == p.computeGroups) {
+        sub = AscendC::GetSubBlockIdx();
+    }
+    const ShmemWindow layout{p.ranks, 1, p.valueHeads};
+    GM_ADDR flags = arena + p.flagsOffset;
+    if (group == p.computeGroups) {
+        if ASCEND_IS_AIV {
             if (sub == 0) {
                 Progress(arena, flags, layout, p);
             }
-            return;
         }
-        BuildInitial(k, v, g, beta, arena, flags, initial, layout, p, group, sub);
+        return;
     }
     if (group >= p.computeGroups) {
         return;
@@ -146,12 +134,39 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
     tiling.HV = p.valueHeads;
     tiling.HK = p.keyHeads;
     tiling.T = p.tokens;
-    tiling.hasInitial = p.rank != 0;
     tiling.initialFp32 = 1;
     tiling.finalFp32 = 1;
     tiling.scale = p.scale;
     tiling.coreNum = p.computeGroups;
 
+    if (p.rank + 1 < p.ranks) {
+        GdnFwd32::Kernel<true, GdnFwd32::AffineReplay::Offset> summary;
+        summary.Init(q, k, v, g, beta, nullptr, nullptr, nullptr, arena + layout.Tx(0),
+                     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, tiling);
+        summary.Process();
+        if ASCEND_IS_AIV {
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+        }
+        GdnFwd32::Kernel<true, GdnFwd32::AffineReplay::Transition> transition;
+        transition.Init(q, k, v, g, beta, nullptr, nullptr, nullptr,
+                        arena + layout.Tx(0) + kSquare * sizeof(float),
+                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, tiling);
+        transition.Process();
+        if ASCEND_IS_AIV {
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+            for (uint32_t head = group; head < p.valueHeads; head += p.computeGroups) {
+                WriteGeneration(flags + ProducerFlag(head, sub), p.generation);
+            }
+        }
+    }
+    if ASCEND_IS_AIV {
+        AscendC::TPipe pipe;
+        BuildInitial(arena, flags, initial, layout, p, group, sub);
+    }
+
+    tiling.hasInitial = p.rank != 0;
     GdnFwd32::Kernel<true> op;
     op.Init(q, k, v, g, beta, initial, nullptr, o, finalScratch, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, tiling);

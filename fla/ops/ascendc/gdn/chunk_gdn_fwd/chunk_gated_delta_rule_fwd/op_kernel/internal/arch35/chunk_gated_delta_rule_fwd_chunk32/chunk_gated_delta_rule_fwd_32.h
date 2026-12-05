@@ -102,7 +102,10 @@ constexpr uint32_t kL1Vg = 168 * 1024;
 
 // Fast inference is stateVFirst=0, allowNegEigval=0, and no exported
 // intermediates. Those tests then disappear from the per-chunk loop.
-template <bool kFastInfer>
+// Affine replay keeps the chunk32 state pipeline, with zero V and identity H for M.
+enum class AffineReplay : uint8_t { Off, Offset, Transition };
+
+template <bool kFastInfer, AffineReplay replay = AffineReplay::Off>
 class Kernel {
 public:
     __aicore__ inline Kernel() {}
@@ -355,7 +358,19 @@ private:
     __aicore__ inline void InitState()
     {
         constexpr uint32_t nElem = 64 * 128;
-        if (hasInitial_ != 0) {
+        if constexpr (replay == AffineReplay::Transition) {
+            Duplicate(ubNdF_, 0.0f, nElem);
+            SetFlag<HardEvent::V_S>(0);
+            WaitFlag<HardEvent::V_S>(0);
+            for (uint32_t row = 0; row < 64U; ++row) {
+                ubNdF_.SetValue(row * kDim + sub_ * 64U + row, 1.0f);
+            }
+            SetFlag<HardEvent::S_V>(0);
+            WaitFlag<HardEvent::S_V>(0);
+            NdFp32ToPanels(ubStateF_, ubNdF_);
+            PipeBarrier<PIPE_V>();
+            Cast(ubState_, ubStateF_, RoundMode::CAST_RINT, nElem);
+        } else if (hasInitial_ != 0) {
             const int64_t elem = static_cast<int64_t>(
                 (static_cast<uint64_t>(batchIdx_) * valueHeadNum_ + headIdx_) * kDim * kDim +
                 static_cast<uint64_t>(sub_) * nElem);
@@ -603,6 +618,10 @@ private:
         } else {
             L2NormQAndQexpVF(ubQ_, ubQnz_, ubQexp_, ubEg_);
         }
+        if constexpr (replay == AffineReplay::Transition) {
+            Duplicate(ubV_, static_cast<bfloat16_t>(0.0f), static_cast<uint32_t>(kBt * kDim));
+            PipeBarrier<PIPE_V>();
+        }
         ScaleRowsVF(ubV_, ubBe_, reinterpret_cast<__ubuf__ bfloat16_t *>(ubVnz_.GetPhyAddr()));
     }
 
@@ -733,24 +752,26 @@ private:
         // The caller has waited kFlagO. The fixpipe already multiplied by scale_.
         // Public o is BSND [B,T,Hv,V]. UB holds this head's rows packed, so each
         // row is stored with a stride of (Hv-1)*V instead of an ACLNN transpose.
-        const uint32_t rows = ChunkRows(chunk);
-        const uint32_t row0 = sub_ * 16U;
-        if (row0 < rows) {
-            const uint32_t n = rows - row0 < 16U ? rows - row0 : 16U;
-            const int64_t local = vTokenBase_ - vHeadBase_ +
-                                  static_cast<int64_t>(chunk) * kBt + static_cast<int64_t>(row0);
-            const int64_t gm = ((static_cast<int64_t>(batchIdx_) * static_cast<int64_t>(seqLen_) + local) *
-                                    static_cast<int64_t>(valueHeadNum_) +
-                                static_cast<int64_t>(headIdx_)) *
-                               kDim;
-            DataCopyExtParams params;
-            params.blockCount = static_cast<uint16_t>(n);
-            params.blockLen = static_cast<uint32_t>(kDim * sizeof(bfloat16_t));
-            params.srcStride = 0;
-            params.dstStride =
-                static_cast<uint32_t>((valueHeadNum_ - 1U) * static_cast<uint32_t>(kDim) * sizeof(bfloat16_t));
-            params.rsv = 0;
-            DataCopyPad(oGm_[gm], ubO_, params);
+        if constexpr (replay == AffineReplay::Off) {
+            const uint32_t rows = ChunkRows(chunk);
+            const uint32_t row0 = sub_ * 16U;
+            if (row0 < rows) {
+                const uint32_t n = rows - row0 < 16U ? rows - row0 : 16U;
+                const int64_t local = vTokenBase_ - vHeadBase_ +
+                                      static_cast<int64_t>(chunk) * kBt + static_cast<int64_t>(row0);
+                const int64_t gm = ((static_cast<int64_t>(batchIdx_) * static_cast<int64_t>(seqLen_) + local) *
+                                        static_cast<int64_t>(valueHeadNum_) +
+                                    static_cast<int64_t>(headIdx_)) *
+                                   kDim;
+                DataCopyExtParams params;
+                params.blockCount = static_cast<uint16_t>(n);
+                params.blockLen = static_cast<uint32_t>(kDim * sizeof(bfloat16_t));
+                params.srcStride = 0;
+                params.dstStride =
+                    static_cast<uint32_t>((valueHeadNum_ - 1U) * static_cast<uint32_t>(kDim) * sizeof(bfloat16_t));
+                params.rsv = 0;
+                DataCopyPad(oGm_[gm], ubO_, params);
+            }
         }
         CrossCoreSetFlag<0x4, PIPE_MTE3>(static_cast<uint16_t>(kFlagOd + sub_ * kAiv1));
     }
@@ -1219,9 +1240,9 @@ private:
                 StoreO(c);
             }
             constexpr uint32_t nElem = 64 * 128;
-            const int64_t elem = static_cast<int64_t>(
-                (static_cast<uint64_t>(batchIdx_) * valueHeadNum_ + headIdx_) * kDim * kDim +
-                static_cast<uint64_t>(sub_) * nElem);
+            const auto batchHead = static_cast<uint64_t>(batchIdx_) * valueHeadNum_ + headIdx_;
+            constexpr uint64_t stateStride = replay == AffineReplay::Off ? kDim * kDim : 2 * kDim * kDim;
+            const int64_t elem = static_cast<int64_t>(batchHead * stateStride + static_cast<uint64_t>(sub_) * nElem);
             const uint32_t next = head + aicNum_;
             if (loadPrologue && next < totalHeads_) {
                 GetCurIdx(next);
