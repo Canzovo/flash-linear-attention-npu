@@ -102,10 +102,7 @@ constexpr uint32_t kL1Vg = 168 * 1024;
 
 // Fast inference is stateVFirst=0, allowNegEigval=0, and no exported
 // intermediates. Those tests then disappear from the per-chunk loop.
-// Affine replay keeps the chunk32 state pipeline, with zero V and identity H for M.
-enum class AffineReplay : uint8_t { Off, Offset, Transition };
-
-template <bool kFastInfer, AffineReplay replay = AffineReplay::Off>
+template <bool kFastInfer>
 class Kernel {
 public:
     __aicore__ inline Kernel() {}
@@ -248,6 +245,8 @@ public:
         ubEg2_ = buf.template GetBuffer<BufferType::ASCEND_UB, float>(kUbEg2);
     }
 
+    #include "chunk_gated_delta_rule_fwd_32_affine.inc"
+
     __aicore__ inline void Process()
     {
         if ASCEND_IS_AIV {
@@ -358,19 +357,7 @@ private:
     __aicore__ inline void InitState()
     {
         constexpr uint32_t nElem = 64 * 128;
-        if constexpr (replay == AffineReplay::Transition) {
-            Duplicate(ubNdF_, 0.0f, nElem);
-            SetFlag<HardEvent::V_S>(0);
-            WaitFlag<HardEvent::V_S>(0);
-            for (uint32_t row = 0; row < 64U; ++row) {
-                ubNdF_.SetValue(row * kDim + sub_ * 64U + row, 1.0f);
-            }
-            SetFlag<HardEvent::S_V>(0);
-            WaitFlag<HardEvent::S_V>(0);
-            NdFp32ToPanels(ubStateF_, ubNdF_);
-            PipeBarrier<PIPE_V>();
-            Cast(ubState_, ubStateF_, RoundMode::CAST_RINT, nElem);
-        } else if (hasInitial_ != 0) {
+        if (hasInitial_ != 0) {
             const int64_t elem = static_cast<int64_t>(
                 (static_cast<uint64_t>(batchIdx_) * valueHeadNum_ + headIdx_) * kDim * kDim +
                 static_cast<uint64_t>(sub_) * nElem);
@@ -427,6 +414,7 @@ private:
     }
 
     // GM loads only. Issued before the inverse VF so the L2 wait is not an MTE2 stall.
+    template <bool kAffine = false>
     __aicore__ inline void PrepareLoad(uint32_t chunk)
     {
         if constexpr (!kFastInfer) {
@@ -440,13 +428,17 @@ private:
         const uint32_t rows = ChunkRows(chunk);
         if (rows == static_cast<uint32_t>(kBt)) {
             const int32_t nRow = kBt * kDim;
-            DataCopy(ubQ_, qGm_[qToken * kDim], nRow);
+            if constexpr (!kAffine) {
+                DataCopy(ubQ_, qGm_[qToken * kDim], nRow);
+            }
             DataCopy(ubK_, kGm_[qToken * kDim], nRow);
             DataCopy(ubV_, vGm_[vToken * kDim], nRow);
             DataCopy(ubG_, gGm_[vToken], kBt);
             DataCopy(ubBeta_, betaGm_[vToken], kBt);
         } else {
-            Duplicate(ubQ_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt * kDim));
+            if constexpr (!kAffine) {
+                Duplicate(ubQ_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt * kDim));
+            }
             Duplicate(ubK_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt * kDim));
             Duplicate(ubV_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt * kDim));
             Duplicate(ubG_, 0.f, static_cast<uint32_t>(kBt));
@@ -454,7 +446,9 @@ private:
             SetFlag<HardEvent::V_MTE2>(0);
             WaitFlag<HardEvent::V_MTE2>(0);
             const uint32_t nRow = rows * static_cast<uint32_t>(kDim);
-            CopyGmToUb(ubQ_, qGm_, qToken * kDim, nRow);
+            if constexpr (!kAffine) {
+                CopyGmToUb(ubQ_, qGm_, qToken * kDim, nRow);
+            }
             CopyGmToUb(ubK_, kGm_, qToken * kDim, nRow);
             CopyGmToUb(ubV_, vGm_, vToken * kDim, nRow);
             CopyGmToUb(ubG_, gGm_, vToken, rows);
@@ -618,10 +612,6 @@ private:
         } else {
             L2NormQAndQexpVF(ubQ_, ubQnz_, ubQexp_, ubEg_);
         }
-        if constexpr (replay == AffineReplay::Transition) {
-            Duplicate(ubV_, static_cast<bfloat16_t>(0.0f), static_cast<uint32_t>(kBt * kDim));
-            PipeBarrier<PIPE_V>();
-        }
         ScaleRowsVF(ubV_, ubBe_, reinterpret_cast<__ubuf__ bfloat16_t *>(ubVnz_.GetPhyAddr()));
     }
 
@@ -694,15 +684,21 @@ private:
         CopyNdToL1(l1Attn_[slot], ubAttn_, kBt, kBt);
     }
 
-    __aicore__ inline void CopyStatePanels(uint32_t fc0, uint32_t nFc)
+    __aicore__ inline void CopyStatePanelsTo(LocalTensor<bfloat16_t> destination, LocalTensor<bfloat16_t> image,
+                                            uint32_t fc0, uint32_t nFc)
     {
         constexpr uint32_t kRows = 64;
         constexpr uint32_t kFull = 128;
         constexpr uint16_t kBurst = static_cast<uint16_t>(kRows * 16 * sizeof(bfloat16_t) / 32);
         for (uint32_t fc = fc0; fc < fc0 + nFc; ++fc) {
-            DataCopy(l1H_[fc * kFull * 16 + sub_ * kRows * 16], ubState_[fc * kRows * 16],
+            DataCopy(destination[fc * kFull * 16 + sub_ * kRows * 16], image[fc * kRows * 16],
                      DataCopyParams(1, kBurst, 0, 0));
         }
+    }
+
+    __aicore__ inline void CopyStatePanels(uint32_t fc0, uint32_t nFc)
+    {
+        CopyStatePanelsTo(l1H_, ubState_, fc0, nFc);
     }
 
     // Initial state is complete before either flag, so chunk 0's two N-halves
@@ -752,26 +748,24 @@ private:
         // The caller has waited kFlagO. The fixpipe already multiplied by scale_.
         // Public o is BSND [B,T,Hv,V]. UB holds this head's rows packed, so each
         // row is stored with a stride of (Hv-1)*V instead of an ACLNN transpose.
-        if constexpr (replay == AffineReplay::Off) {
-            const uint32_t rows = ChunkRows(chunk);
-            const uint32_t row0 = sub_ * 16U;
-            if (row0 < rows) {
-                const uint32_t n = rows - row0 < 16U ? rows - row0 : 16U;
-                const int64_t local = vTokenBase_ - vHeadBase_ +
-                                      static_cast<int64_t>(chunk) * kBt + static_cast<int64_t>(row0);
-                const int64_t gm = ((static_cast<int64_t>(batchIdx_) * static_cast<int64_t>(seqLen_) + local) *
-                                        static_cast<int64_t>(valueHeadNum_) +
-                                    static_cast<int64_t>(headIdx_)) *
-                                   kDim;
-                DataCopyExtParams params;
-                params.blockCount = static_cast<uint16_t>(n);
-                params.blockLen = static_cast<uint32_t>(kDim * sizeof(bfloat16_t));
-                params.srcStride = 0;
-                params.dstStride =
-                    static_cast<uint32_t>((valueHeadNum_ - 1U) * static_cast<uint32_t>(kDim) * sizeof(bfloat16_t));
-                params.rsv = 0;
-                DataCopyPad(oGm_[gm], ubO_, params);
-            }
+        const uint32_t rows = ChunkRows(chunk);
+        const uint32_t row0 = sub_ * 16U;
+        if (row0 < rows) {
+            const uint32_t n = rows - row0 < 16U ? rows - row0 : 16U;
+            const int64_t local = vTokenBase_ - vHeadBase_ +
+                                  static_cast<int64_t>(chunk) * kBt + static_cast<int64_t>(row0);
+            const int64_t gm = ((static_cast<int64_t>(batchIdx_) * static_cast<int64_t>(seqLen_) + local) *
+                                    static_cast<int64_t>(valueHeadNum_) +
+                                static_cast<int64_t>(headIdx_)) *
+                               kDim;
+            DataCopyExtParams params;
+            params.blockCount = static_cast<uint16_t>(n);
+            params.blockLen = static_cast<uint32_t>(kDim * sizeof(bfloat16_t));
+            params.srcStride = 0;
+            params.dstStride =
+                static_cast<uint32_t>((valueHeadNum_ - 1U) * static_cast<uint32_t>(kDim) * sizeof(bfloat16_t));
+            params.rsv = 0;
+            DataCopyPad(oGm_[gm], ubO_, params);
         }
         CrossCoreSetFlag<0x4, PIPE_MTE3>(static_cast<uint16_t>(kFlagOd + sub_ * kAiv1));
     }
@@ -1001,7 +995,7 @@ private:
 
     // Columns 0-63. Panels 0-3 are copied before the second saxpy, so this half
     // runs while columns 64-127 are still being updated. W stays the full K.
-    __aicore__ inline void MatmulWHCols0To63()
+    __aicore__ inline void MatmulWHCols0To63(bool init = false)
     {
         if constexpr (kFastInfer) {
             LoadL1NzHCols(l1H_, l0B_[0], 0);
@@ -1013,12 +1007,17 @@ private:
         SetFlag<HardEvent::MTE1_M>(1);
         WaitFlag<HardEvent::MTE1_M>(0);
         WaitFlag<HardEvent::MTE1_M>(1);
-        MmadL0ToL0C(l0A_[0], l0B_[0], l0C0_, kBt, 64, kDim, false);
+        MmadL0ToL0C(l0A_[0], l0B_[0], l0C0_, kBt, 64, kDim, init);
     }
 
     // Columns 64-127, then the fixpipe of u is v_new. L0C is n-major, so those
     // columns of a [32, 128] tile start at 2048 floats.
     __aicore__ inline void MatmulWHCols64To127WriteVnew()
+    {
+        MatmulWHCols64To127Write(false, ubU_, kFlagP);
+    }
+
+    __aicore__ inline void MatmulWHCols64To127Write(bool init, LocalTensor<bfloat16_t> residual, uint16_t readyFlag)
     {
         if constexpr (kFastInfer) {
             LoadL1NzHCols(l1H_, l0B_[1], 4);
@@ -1029,15 +1028,15 @@ private:
         }
         SetFlag<HardEvent::MTE1_M>(1);
         WaitFlag<HardEvent::MTE1_M>(1);
-        MmadL0ToL0C(l0A_[0], l0B_[1], l0C0_[2048], kBt, 64, kDim, false);
+        MmadL0ToL0C(l0A_[0], l0B_[1], l0C0_[2048], kBt, 64, kDim, init);
         SetFlag<HardEvent::M_MTE1>(0);
         SetFlag<HardEvent::M_MTE1>(1);
         SetFlag<HardEvent::M_FIX>(0);
         WaitFlag<HardEvent::M_FIX>(0);
-        FixpipeHalfBf16(ubU_, l0C0_, kBt, kDim);
+        FixpipeHalfBf16(residual, l0C0_, kBt, kDim);
         SetFlag<HardEvent::FIX_M>(0);
-        CrossCoreSetFlag<0x4, PIPE_FIX>(kFlagP);
-        CrossCoreSetFlag<0x4, PIPE_FIX>(static_cast<uint16_t>(kFlagP + kAiv1));
+        CrossCoreSetFlag<0x4, PIPE_FIX>(readyFlag);
+        CrossCoreSetFlag<0x4, PIPE_FIX>(static_cast<uint16_t>(readyFlag + kAiv1));
     }
 
     // Full H and q_exp. The MTE1_M(0) token is set in the caller, around kFlagV,
@@ -1240,9 +1239,9 @@ private:
                 StoreO(c);
             }
             constexpr uint32_t nElem = 64 * 128;
-            const auto batchHead = static_cast<uint64_t>(batchIdx_) * valueHeadNum_ + headIdx_;
-            constexpr uint64_t stateStride = replay == AffineReplay::Off ? kDim * kDim : 2 * kDim * kDim;
-            const int64_t elem = static_cast<int64_t>(batchHead * stateStride + static_cast<uint64_t>(sub_) * nElem);
+            const int64_t elem = static_cast<int64_t>(
+                (static_cast<uint64_t>(batchIdx_) * valueHeadNum_ + headIdx_) * kDim * kDim +
+                static_cast<uint64_t>(sub_) * nElem);
             const uint32_t next = head + aicNum_;
             if (loadPrologue && next < totalHeads_) {
                 GetCurIdx(next);

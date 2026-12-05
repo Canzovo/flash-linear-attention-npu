@@ -686,7 +686,7 @@ __aicore__ inline void InvertAVF(LocalTensor<float> lower, LocalTensor<float> a,
 // global row = rowBase + r, so the gate reads that lane of eg.
 // kUseDiff is chosen once per chunk, outside this scope. The fast body is the
 // original exp(last) * (1/exp(row)) multiply.
-template <bool kUseDiff>
+template <bool kUseDiff, bool kStoreUngated>
 __aicore__ inline void VnewHalfBody(LocalTensor<bfloat16_t> u, LocalTensor<float> eg, LocalTensor<bfloat16_t> vNew,
                                     LocalTensor<bfloat16_t> vNewG, uint32_t rowBase, uint16_t r0, uint16_t nRows)
 {
@@ -713,8 +713,10 @@ __aicore__ inline void VnewHalfBody(LocalTensor<bfloat16_t> u, LocalTensor<float
             RegTensor<float> even, odd;
             LoadAlign(a, uAddr + static_cast<uint32_t>(r) * kDim);
             // Panel height 16, plus one datablock so the 8 writes leave one bank group.
-            StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(nAddr + static_cast<uint32_t>(r) * 16, a,
-                                                                  static_cast<uint32_t>(kHalfNzBlkStride), m128);
+            if constexpr (kStoreUngated) {
+                StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(nAddr + static_cast<uint32_t>(r) * 16, a,
+                                                                      static_cast<uint32_t>(kHalfNzBlkStride), m128);
+            }
             if constexpr (kUseDiff) {
                 RegTensor<float> diff;
                 LoadAlign<float, LoadDist::DIST_BRC_B32>(ri, eAddr + kEgPrefix + rowBase + r);
@@ -737,14 +739,15 @@ __aicore__ inline void VnewHalfBody(LocalTensor<bfloat16_t> u, LocalTensor<float
     }
 }
 
+template <bool kStoreUngated = true>
 __aicore__ inline void VnewHalfVF(LocalTensor<bfloat16_t> u, LocalTensor<float> eg, LocalTensor<bfloat16_t> vNew,
                                   LocalTensor<bfloat16_t> vNewG, uint32_t rowBase, uint16_t r0, uint16_t nRows,
                                   bool useDiff)
 {
     if (useDiff) {
-        VnewHalfBody<true>(u, eg, vNew, vNewG, rowBase, r0, nRows);
+        VnewHalfBody<true, kStoreUngated>(u, eg, vNew, vNewG, rowBase, r0, nRows);
     } else {
-        VnewHalfBody<false>(u, eg, vNew, vNewG, rowBase, r0, nRows);
+        VnewHalfBody<false, kStoreUngated>(u, eg, vNew, vNewG, rowBase, r0, nRows);
     }
 }
 

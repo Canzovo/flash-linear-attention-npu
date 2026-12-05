@@ -140,22 +140,11 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
     tiling.coreNum = p.computeGroups;
 
     if (p.rank + 1 < p.ranks) {
-        GdnFwd32::Kernel<true, GdnFwd32::AffineReplay::Offset> summary;
+        GdnFwd32::Kernel<true> summary;
         summary.Init(q, k, v, g, beta, nullptr, nullptr, nullptr, arena + layout.Tx(0),
                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, tiling);
-        summary.Process();
+        summary.ProcessAffine();
         if ASCEND_IS_AIV {
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
-        }
-        GdnFwd32::Kernel<true, GdnFwd32::AffineReplay::Transition> transition;
-        transition.Init(q, k, v, g, beta, nullptr, nullptr, nullptr,
-                        arena + layout.Tx(0) + kSquare * sizeof(float),
-                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, tiling);
-        transition.Process();
-        if ASCEND_IS_AIV {
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
             for (uint32_t head = group; head < p.valueHeads; head += p.computeGroups) {
                 WriteGeneration(flags + ProducerFlag(head, sub), p.generation);
             }
