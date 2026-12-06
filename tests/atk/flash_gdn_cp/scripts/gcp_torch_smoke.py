@@ -111,6 +111,8 @@ def main():
     parser.add_argument("--endpoint", required=True)
     parser.add_argument("--bench", action="store_true")
     parser.add_argument("--stable", action="store_true")
+    parser.add_argument("--warmup", type=int, default=0)
+    parser.add_argument("--schedule", choices=("ag", "ptp", "balance", "ptp-balance"), default="ag")
     args = parser.parse_args()
     torch.npu.set_device(args.device)
     device = torch.device("npu", args.device)
@@ -122,12 +124,16 @@ def main():
     values = [x.to(device) for x in inputs(args.tokens, args.hk, args.hv, args.rank)]
     host = (I64 * (5 + args.ranks))()
     session = c.CDLL(os.environ["FLA_GDN_CP_SESSION_LIB"])
-    session.FlashGdnCpTestOpen.argtypes = [c.c_int, c.c_int, c.c_int, c.c_char_p, P]
+    session.FlashGdnCpTestOpenMode.argtypes = [c.c_int, c.c_int, c.c_int, c.c_char_p, P, c.c_int]
     session.FlashGdnCpTestClose.argtypes = [U64]
-    acl.check(session.FlashGdnCpTestOpen(args.rank, args.ranks, args.hv, args.endpoint.encode(), host))
+    session.FlashGdnCpTestBarrier.argtypes = []
+    mode = {"ag": 1, "ptp": 2, "balance": 3, "ptp-balance": 4}[args.schedule]
+    acl.check(session.FlashGdnCpTestOpenMode(args.rank, args.ranks, args.hv, args.endpoint.encode(), host, mode))
     try:
         context = torch.tensor(list(host), dtype=torch.int64, device=device)
-        for epoch in range(1, 2 if args.bench else 3):
+        for epoch in range(1, 2 + args.warmup if args.bench else 3):
+            if args.bench and args.warmup and epoch == args.warmup + 1:
+                acl.check(session.FlashGdnCpTestBarrier())
             print(f"rank={args.rank} calling epoch={epoch}", flush=True)
             if args.stable:
                 out = stable_launch(*values, context, args.rank, args.ranks, epoch,

@@ -63,5 +63,51 @@ constexpr uint64_t DenseWindowBytes(uint64_t ranks, uint64_t heads)
 {
     return DenseHeadWindow(ranks, heads).Bytes() + 3 * heads * kSignalStride;
 }
+
+struct ScanWindow {
+    uint64_t rounds;
+    uint64_t batches;
+    uint64_t headsPerBatch;
+
+    // READY, ACK, locally sent, locally acknowledged.
+    constexpr uint64_t Signal(uint64_t kind, uint64_t round, uint64_t batch) const
+    {
+        return ((kind * rounds + round) * batches + batch) * kSignalStride;
+    }
+    constexpr uint64_t Tx(uint64_t round, uint64_t batch) const
+    {
+        return 4 * rounds * batches * kSignalStride + (round * batches + batch) * headsPerBatch * kRecordBytes;
+    }
+    constexpr uint64_t Rx(uint64_t round, uint64_t batch) const
+    {
+        return Tx(round + rounds, batch);
+    }
+    constexpr uint64_t Bytes() const
+    {
+        return Rx(rounds, 0);
+    }
+};
+
+#if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
+__host__ __aicore__
+#endif
+constexpr ScanWindow ScanHeadWindow(uint64_t ranks, uint64_t heads)
+{
+    const auto dense = DenseHeadWindow(ranks, heads);
+    uint64_t rounds = 0;
+    for (uint64_t span = 1; span < ranks; span <<= 1) {
+        ++rounds;
+    }
+    return {rounds, dense.depth, dense.headsPerSlot};
+}
+
+#if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
+__host__ __aicore__
+#endif
+constexpr uint64_t ScanWindowBytes(uint64_t ranks, uint64_t heads)
+{
+    const auto window = ScanHeadWindow(ranks, heads);
+    return window.Bytes() + (2 * window.rounds + 1) * heads * kSignalStride;
+}
 }
 #endif

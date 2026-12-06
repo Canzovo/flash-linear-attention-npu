@@ -12,6 +12,19 @@
 - 某个 head 只等所属批的所有前驱 READY。两条 AIV 分工拷首个 E 的 64 行，随后 AIC 做 FP32 `M @ H`，各 AIV 加本前驱 E 后写回 H0。AIC 收齐该 head 的末次写回再标记完成，计算组接着跑该 head 的正式前向。每批所有 head 的 H0 合成完后单独回 ACK。退出前排空发出的各批 ACK，确保下一 epoch 复用安全。
 - H0 走原有 chunk32 的 FP32 initial state 入口，AIC/AIV 继续执行原有的两槽流水和输出。H0 和末态的临时缓冲由执行器 workspace 提供。
 
+## CP4/CP8 调度实验
+
+`gcp_torch_smoke.py --schedule` 通过测试 session 选择调度，默认是现有的 `ag`。
+
+| 调度 | 通信 | 正式前向分核 |
+| --- | --- | --- |
+| `ag` | 每批直接发送给所有后继 | 与摘要使用同一映射 |
+| `ptp` | 倍增 PTP scan | 与摘要使用同一映射 |
+| `balance` | 每批直接发送给所有后继 | 将多出的正式前向 head 分给只算一份摘要的组 |
+| `ptp-balance` | 倍增 PTP scan | 同 `balance` |
+
+PTP 每轮只向距本 rank `1 << round` 的后继发送。向下一轮发送前，用 FP32 合并左侧区间和本地记录。对较新的记录 `(E_b, M_b)` 和较旧的记录 `(E_a, M_a)`，合成得到 `E_b + M_b @ E_a` 和 `M_b @ M_a`。本地 H0 排除当前 rank，按从最远前驱区间到最近前驱区间的顺序合成。每轮、每批有独立的 RX/TX 和 READY/ACK，需按 `ScanWindowBytes(ranks, heads)` 分配会话。双头组在发完本组后续轮需要的摘要后进入正式前向。
+
 ## 构建与验证
 
 设置 `FLA_GDN_CP_SHMEM_SOURCE` 指向已构建的 SHMEM 源码树。用 `bash build.sh --pkg --soc=ascend950 --vendor_name=fla_npu --ops=flash_gdn_cp -j64` 构建。SHMEM 会话按 `DenseWindowBytes(ranks, heads)` 分配窗口。每批单独计入 READY/ACK 槽位，尾批只传有效 head。运行环境需加载 CANN、当前 OPP，并将同一版本 SHMEM 的动态库加入库路径。测试脚本集中在 `tests/atk/flash_gdn_cp/scripts`。

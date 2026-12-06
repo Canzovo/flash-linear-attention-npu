@@ -27,6 +27,7 @@ struct DenseLaunch {
     float scale;
     uint64_t flagsOffset;
     GM_ADDR rankToPe = nullptr;
+    bool balanceHeadOwners = false;
 };
 
 __aicore__ inline uint64_t ProducerFlag(uint32_t head, uint32_t sub)
@@ -140,6 +141,9 @@ __aicore__ inline void BuildInitial(GM_ADDR arena, GM_ADDR flags, GM_ADDR initia
     }
 }
 
+#include "flash_gdn_cp_scan.h"
+
+template <bool kScan = false>
 __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR arena,
                                 GM_ADDR initial, GM_ADDR o, GM_ADDR finalScratch, const DenseLaunch &p)
 {
@@ -150,11 +154,16 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
         sub = AscendC::GetSubBlockIdx();
     }
     const auto layout = DenseHeadWindow(p.ranks, p.valueHeads);
+    const auto scan = ScanHeadWindow(p.ranks, p.valueHeads);
     GM_ADDR flags = arena + p.flagsOffset;
     if (group == p.computeGroups) {
         if ASCEND_IS_AIV {
             if (sub == 0) {
-                Progress(arena, flags, layout, p);
+                if constexpr (kScan) {
+                    ScanProgress(arena, flags, scan, p);
+                } else {
+                    Progress(arena, flags, layout, p);
+                }
             }
         }
         return;
@@ -175,7 +184,7 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
 
     if (p.rank + 1 < p.ranks) {
         GdnFwd32::Kernel<true> summary;
-        summary.Init(q, k, v, g, beta, nullptr, nullptr, nullptr, arena + layout.Tx(0),
+        summary.Init(q, k, v, g, beta, nullptr, nullptr, nullptr, arena + (kScan ? scan.Tx(0, 0) : layout.Tx(0)),
                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, tiling);
         // Finish this worker's summaries without waiting for incoming H0.
         // Every completed head can contribute to a READY batch immediately.
@@ -188,14 +197,29 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
         }
     }
 
+    if constexpr (kScan) {
+        for (uint32_t head = group; head < p.valueHeads; head += p.computeGroups) {
+            ForwardScanSummary(arena, flags, scan, p, head, sub);
+        }
+    }
     tiling.hasInitial = p.rank != 0;
     GdnFwd32::Kernel<true> op;
     op.Init(q, k, v, g, beta, initial, nullptr, o, finalScratch, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, tiling);
-    for (uint32_t head = group; head < p.valueHeads; head += p.computeGroups) {
+    // Offset the extra formal heads when there are enough single-head
+    // groups. The logical head ID still indexes each payload and output.
+    const uint32_t excess = p.valueHeads % p.computeGroups;
+    const uint32_t swap = p.balanceHeadOwners && p.rank + 1 < p.ranks &&
+        p.valueHeads / p.computeGroups == 1 && excess <= p.computeGroups / 2 ? excess : 0;
+    const uint32_t firstHead = (group + p.computeGroups - swap) % p.computeGroups;
+    for (uint32_t head = firstHead; head < p.valueHeads; head += p.computeGroups) {
         if (p.rank > 0) {
             AscendC::TPipe pipe;
-            BuildInitial(arena, flags, initial, layout, p, head, sub);
+            if constexpr (kScan) {
+                BuildScanInitial(arena, flags, initial, scan, p, head, sub);
+            } else {
+                BuildInitial(arena, flags, initial, layout, p, head, sub);
+            }
         }
         op.BindDenseHead(head);
         op.Process();
