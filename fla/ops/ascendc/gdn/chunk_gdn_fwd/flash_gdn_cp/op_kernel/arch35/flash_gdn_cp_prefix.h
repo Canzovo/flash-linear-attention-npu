@@ -10,13 +10,13 @@ namespace FlashGdnCp {
 constexpr uint32_t kPrefixRows = kDim / 2;
 constexpr uint32_t kPrefixElements = kPrefixRows * kDim;
 // The summary has consumed these events before the prefix starts.
-constexpr uint16_t kPrefixInput = GdnFwd32::kFlagH;
-constexpr uint16_t kPrefixProduct = GdnFwd32::kFlagP;
+constexpr uint16_t kPrefixInput = Chunk32::kFlagH;
+constexpr uint16_t kPrefixProduct = Chunk32::kFlagP;
 
 __aicore__ inline void WaitForPrefixRows()
 {
     CrossCoreWaitFlag<4, PIPE_MTE2>(kPrefixInput);
-    CrossCoreWaitFlag<4, PIPE_MTE2>(kPrefixInput + GdnFwd32::kAiv1);
+    CrossCoreWaitFlag<4, PIPE_MTE2>(kPrefixInput + Chunk32::kAiv1);
 }
 
 __aicore__ inline void PrefixProduct(GM_ADDR matrix, GM_ADDR state)
@@ -49,8 +49,8 @@ __aicore__ inline void PrefixProduct(GM_ADDR matrix, GM_ADDR state)
         Mmad(tile, lhsL0, rhsL0, mm);
         Fence<HardEvent::M_MTE1>();
         Fence<HardEvent::M_FIX>();
-        GdnFwd32::FixpipeFp32Ub(product, tile, kPrefixRows, kDim, lane);
-        CrossCoreSetFlag<4, PIPE_FIX>(kPrefixProduct + lane * GdnFwd32::kAiv1);
+        Chunk32::FixpipeFp32Ub(product, tile, kPrefixRows, kDim, lane);
+        CrossCoreSetFlag<4, PIPE_FIX>(kPrefixProduct + lane * Chunk32::kAiv1);
         Fence<HardEvent::FIX_M>();
     }
 }

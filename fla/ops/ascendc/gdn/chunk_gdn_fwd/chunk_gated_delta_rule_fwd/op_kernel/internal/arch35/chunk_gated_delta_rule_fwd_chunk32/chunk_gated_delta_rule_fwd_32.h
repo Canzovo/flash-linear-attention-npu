@@ -245,14 +245,6 @@ public:
         ubEg2_ = buf.template GetBuffer<BufferType::ASCEND_UB, float>(kUbEg2);
     }
 
-    #include "chunk_gated_delta_rule_fwd_32_affine.inc"
-
-    __aicore__ inline void BindDenseHead(uint32_t head)
-    {
-        blockIdx_ = head;
-        totalHeads_ = head + 1;
-    }
-
     __aicore__ inline void Process()
     {
         if ASCEND_IS_AIV {
@@ -420,7 +412,6 @@ private:
     }
 
     // GM loads only. Issued before the inverse VF so the L2 wait is not an MTE2 stall.
-    template <bool kAffine = false>
     __aicore__ inline void PrepareLoad(uint32_t chunk)
     {
         if constexpr (!kFastInfer) {
@@ -434,17 +425,13 @@ private:
         const uint32_t rows = ChunkRows(chunk);
         if (rows == static_cast<uint32_t>(kBt)) {
             const int32_t nRow = kBt * kDim;
-            if constexpr (!kAffine) {
-                DataCopy(ubQ_, qGm_[qToken * kDim], nRow);
-            }
+            DataCopy(ubQ_, qGm_[qToken * kDim], nRow);
             DataCopy(ubK_, kGm_[qToken * kDim], nRow);
             DataCopy(ubV_, vGm_[vToken * kDim], nRow);
             DataCopy(ubG_, gGm_[vToken], kBt);
             DataCopy(ubBeta_, betaGm_[vToken], kBt);
         } else {
-            if constexpr (!kAffine) {
-                Duplicate(ubQ_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt * kDim));
-            }
+            Duplicate(ubQ_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt * kDim));
             Duplicate(ubK_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt * kDim));
             Duplicate(ubV_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt * kDim));
             Duplicate(ubG_, 0.f, static_cast<uint32_t>(kBt));
@@ -452,9 +439,7 @@ private:
             SetFlag<HardEvent::V_MTE2>(0);
             WaitFlag<HardEvent::V_MTE2>(0);
             const uint32_t nRow = rows * static_cast<uint32_t>(kDim);
-            if constexpr (!kAffine) {
-                CopyGmToUb(ubQ_, qGm_, qToken * kDim, nRow);
-            }
+            CopyGmToUb(ubQ_, qGm_, qToken * kDim, nRow);
             CopyGmToUb(ubK_, kGm_, qToken * kDim, nRow);
             CopyGmToUb(ubV_, vGm_, vToken * kDim, nRow);
             CopyGmToUb(ubG_, gGm_, vToken, rows);
@@ -690,21 +675,15 @@ private:
         CopyNdToL1(l1Attn_[slot], ubAttn_, kBt, kBt);
     }
 
-    __aicore__ inline void CopyStatePanelsTo(LocalTensor<bfloat16_t> destination, LocalTensor<bfloat16_t> image,
-                                            uint32_t fc0, uint32_t nFc)
+    __aicore__ inline void CopyStatePanels(uint32_t fc0, uint32_t nFc)
     {
         constexpr uint32_t kRows = 64;
         constexpr uint32_t kFull = 128;
         constexpr uint16_t kBurst = static_cast<uint16_t>(kRows * 16 * sizeof(bfloat16_t) / 32);
         for (uint32_t fc = fc0; fc < fc0 + nFc; ++fc) {
-            DataCopy(destination[fc * kFull * 16 + sub_ * kRows * 16], image[fc * kRows * 16],
+            DataCopy(l1H_[fc * kFull * 16 + sub_ * kRows * 16], ubState_[fc * kRows * 16],
                      DataCopyParams(1, kBurst, 0, 0));
         }
-    }
-
-    __aicore__ inline void CopyStatePanels(uint32_t fc0, uint32_t nFc)
-    {
-        CopyStatePanelsTo(l1H_, ubState_, fc0, nFc);
     }
 
     // Initial state is complete before either flag, so chunk 0's two N-halves
@@ -1001,7 +980,7 @@ private:
 
     // Columns 0-63. Panels 0-3 are copied before the second saxpy, so this half
     // runs while columns 64-127 are still being updated. W stays the full K.
-    __aicore__ inline void MatmulWHCols0To63(bool init = false)
+    __aicore__ inline void MatmulWHCols0To63()
     {
         if constexpr (kFastInfer) {
             LoadL1NzHCols(l1H_, l0B_[0], 0);
@@ -1013,17 +992,12 @@ private:
         SetFlag<HardEvent::MTE1_M>(1);
         WaitFlag<HardEvent::MTE1_M>(0);
         WaitFlag<HardEvent::MTE1_M>(1);
-        MmadL0ToL0C(l0A_[0], l0B_[0], l0C0_, kBt, 64, kDim, init);
+        MmadL0ToL0C(l0A_[0], l0B_[0], l0C0_, kBt, 64, kDim, false);
     }
 
     // Columns 64-127, then the fixpipe of u is v_new. L0C is n-major, so those
     // columns of a [32, 128] tile start at 2048 floats.
     __aicore__ inline void MatmulWHCols64To127WriteVnew()
-    {
-        MatmulWHCols64To127Write(false, ubU_, kFlagP);
-    }
-
-    __aicore__ inline void MatmulWHCols64To127Write(bool init, LocalTensor<bfloat16_t> residual, uint16_t readyFlag)
     {
         if constexpr (kFastInfer) {
             LoadL1NzHCols(l1H_, l0B_[1], 4);
@@ -1034,15 +1008,15 @@ private:
         }
         SetFlag<HardEvent::MTE1_M>(1);
         WaitFlag<HardEvent::MTE1_M>(1);
-        MmadL0ToL0C(l0A_[0], l0B_[1], l0C0_[2048], kBt, 64, kDim, init);
+        MmadL0ToL0C(l0A_[0], l0B_[1], l0C0_[2048], kBt, 64, kDim, false);
         SetFlag<HardEvent::M_MTE1>(0);
         SetFlag<HardEvent::M_MTE1>(1);
         SetFlag<HardEvent::M_FIX>(0);
         WaitFlag<HardEvent::M_FIX>(0);
-        FixpipeHalfBf16(residual, l0C0_, kBt, kDim);
+        FixpipeHalfBf16(ubU_, l0C0_, kBt, kDim);
         SetFlag<HardEvent::FIX_M>(0);
-        CrossCoreSetFlag<0x4, PIPE_FIX>(readyFlag);
-        CrossCoreSetFlag<0x4, PIPE_FIX>(static_cast<uint16_t>(readyFlag + kAiv1));
+        CrossCoreSetFlag<0x4, PIPE_FIX>(kFlagP);
+        CrossCoreSetFlag<0x4, PIPE_FIX>(static_cast<uint16_t>(kFlagP + kAiv1));
     }
 
     // Full H and q_exp. The MTE1_M(0) token is set in the caller, around kFlagV,

@@ -12,7 +12,7 @@ constexpr uint16_t kScanPeerReady = 12;
 __aicore__ inline void WaitForScanPeer()
 {
     CrossCoreWaitFlag<4, PIPE_MTE2>(kScanPeerReady);
-    CrossCoreWaitFlag<4, PIPE_MTE2>(kScanPeerReady + GdnFwd32::kAiv1);
+    CrossCoreWaitFlag<4, PIPE_MTE2>(kScanPeerReady + Chunk32::kAiv1);
 }
 
 __aicore__ inline uint64_t ScanProducerFlag(const DenseLaunch &p, uint32_t version, uint32_t head, uint32_t lane)

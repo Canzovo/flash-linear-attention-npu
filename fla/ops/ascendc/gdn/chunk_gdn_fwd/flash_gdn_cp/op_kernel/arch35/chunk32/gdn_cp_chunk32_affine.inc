@@ -22,6 +22,8 @@ private:
     static constexpr uint16_t kFlagAffineMP = kFlagO;
     static constexpr uint16_t kFlagAffineMV = kFlagQ;
     static constexpr uint16_t kFlagAffineMD = kFlagAttn;
+    static constexpr uint16_t kFlagAffineEReady = kFlagH0;
+    static constexpr uint16_t kFlagAffineMReady = kFlagOd;
 
     static constexpr uint32_t kAffineRows = 64;
     static constexpr uint32_t kAffineHalf = kAffineRows * kDim;
@@ -174,12 +176,17 @@ private:
                     SolveAffine(chunk + 1);
                 }
                 UpdateAffineState<kFlagD>(ubStateF_, ubState_, l1H_, decay, upload);
+                if (upload) {
+                    CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagAffineEReady + sub_ * kAiv1);
+                }
                 UpdateAffineState<kFlagAffineMD>(matrix, matrixImage, l1Matrix, decay, upload);
+                if (upload) {
+                    CrossCoreSetFlag<0x4, PIPE_MTE3>(kFlagAffineMReady + sub_ * kAiv1);
+                }
                 if (prefetch) {
                     // The second D has now finished consuming L1 K in this slot.
                     PublishAffineInputs(nextOwnChunk);
                 }
-                CrossCoreSetFlag<0x4, PIPE_MTE3>(static_cast<uint16_t>(kFlagOd + sub_ * kAiv1));
             }
 
             if (nzArmed_ != 0) {
@@ -198,8 +205,16 @@ private:
         constexpr uint32_t kHalfKStride = 4 * kBt * 16;
         for (uint8_t sub = 0; sub < 2; ++sub) {
             WaitFlag<HardEvent::M_MTE1>(1);
-            LoadL1ToL0AB(l1K_[slot][sub * kHalfKStride], l1Value, l0A_[1], l0B_[1], kAffineRows, kDim, kBt,
-                         true, true);
+            if (sub == 0) {
+                LoadL1ToL0AB(l1K_[slot], l1Value, l0A_[1], l0B_[1], kAffineRows, kDim, kBt, true, true);
+            } else {
+                // Same residual for both K panels. M_MTE1 protects the
+                // L0A overwrite, while L0B remains resident until both MADs.
+                constexpr uint16_t kTokenFracs = kBt / 16;
+                constexpr uint16_t kRowFracs = kAffineRows / 16;
+                LoadData(l0A_[1], l1K_[slot][kHalfKStride], LoadData2DParamsV2{
+                    0, 0, kTokenFracs, kRowFracs, kTokenFracs, kRowFracs, true, 0});
+            }
             SetFlag<HardEvent::MTE1_M>(1);
             WaitFlag<HardEvent::MTE1_M>(1);
             WaitFlag<HardEvent::FIX_M>(1);
@@ -241,7 +256,11 @@ private:
             for (uint32_t chunk = 0; chunk < nChunk_; ++chunk) {
                 const uint32_t slot = AivOf(chunk);
                 CrossCoreWaitFlag<0x4, PIPE_MTE1>(static_cast<uint16_t>(kFlagInv + slot * kAiv1));
+                // U and W depend on this chunk's prepared tiles only.
                 MatmulAvAndKbgLoadW(slot);
+                if (chunk > 0) {
+                    WaitForBothAivs<kFlagAffineEReady>();
+                }
                 MatmulWHCols0To63();
                 WaitFlag<HardEvent::M_MTE1>(1);
                 MatmulWHCols64To127Write(false, ubU_, kFlagP);
@@ -251,6 +270,9 @@ private:
                 WaitFlag<HardEvent::M_MTE1>(0);
                 SetFlag<HardEvent::MTE1_M>(0);
                 WaitFlag<HardEvent::FIX_M>(0);
+                if (chunk > 0) {
+                    WaitForBothAivs<kFlagAffineMReady>();
+                }
                 l1H_ = l1Matrix;
                 MatmulWHCols0To63(true);
                 WaitFlag<HardEvent::M_MTE1>(1);
@@ -265,7 +287,6 @@ private:
                 AffineD(slot, l1Vg_, ubState_, kFlagD);
                 WaitForBothAivs<kFlagAffineMV>();
                 AffineD(slot, l1Vn_, matrixImage, kFlagAffineMD);
-                WaitForBothAivs<kFlagOd>();
             }
         }
         WaitFlag<HardEvent::M_MTE1>(0);

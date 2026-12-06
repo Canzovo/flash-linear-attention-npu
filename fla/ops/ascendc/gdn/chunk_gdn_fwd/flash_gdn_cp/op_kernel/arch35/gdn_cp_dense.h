@@ -12,7 +12,7 @@
 #ifdef FLASH_GDN_CP_STANDALONE
 namespace AscendC { namespace MicroAPI = Reg; }
 #endif
-#include "chunk_gated_delta_rule_fwd_32.h"
+#include "chunk32/gdn_cp_chunk32.h"
 #include "flash_gdn_cp_prefix.h"
 
 namespace FlashGdnCp {
@@ -172,7 +172,7 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
         return;
     }
 
-    ChunkGatedDeltaRuleFwd32TilingData tiling{};
+    Chunk32Layout tiling{};
     tiling.B = 1;
     tiling.HV = p.valueHeads;
     tiling.HK = p.keyHeads;
@@ -182,8 +182,29 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
     tiling.scale = p.scale;
     tiling.coreNum = p.computeGroups;
 
+    if constexpr (!kScan) {
+        if (p.rank == 0) {
+            // The first shard starts at zero. Its FP32 final H is E_0,
+            // and prefix composition starts at E_0 without consuming M_0.
+            Chunk32::Kernel<true> seed;
+            seed.Init(q, k, v, g, beta, nullptr, nullptr, o, arena + layout.Tx(0),
+                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, tiling);
+            seed.SetFinalStateStride(2 * kSquare);
+            for (uint32_t head = group; head < p.valueHeads; head += p.computeGroups) {
+                seed.BindDenseHead(head);
+                seed.Process();
+                if ASCEND_IS_AIV {
+                    AscendC::TPipe pipe;
+                    Fence<HardEvent::MTE3_S>();
+                    WriteGeneration(flags + ProducerFlag(head, sub), p.generation);
+                }
+            }
+            return;
+        }
+    }
+
     if (p.rank + 1 < p.ranks) {
-        GdnFwd32::Kernel<true> summary;
+        Chunk32::Kernel<true> summary;
         summary.Init(q, k, v, g, beta, nullptr, nullptr, nullptr, arena + (kScan ? scan.Tx(0, 0) : layout.Tx(0)),
                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, tiling);
         // Finish this worker's summaries without waiting for incoming H0.
@@ -203,7 +224,7 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
         }
     }
     tiling.hasInitial = p.rank != 0;
-    GdnFwd32::Kernel<true> op;
+    Chunk32::Kernel<true> op;
     op.Init(q, k, v, g, beta, initial, nullptr, o, finalScratch, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, tiling);
     // Offset the extra formal heads when there are enough single-head
