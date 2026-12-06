@@ -15,10 +15,13 @@ public:
         this->Input("gate").ParamType(REQUIRED).DataType(fp32).Format(nd).UnknownShapeFormat(nd);
         this->Input("beta").ParamType(REQUIRED).DataType(bf16).Format(nd).UnknownShapeFormat(nd);
         this->Input("comm_context").ParamType(REQUIRED).DataType(int64).Format(nd).UnknownShapeFormat(nd);
+        this->Input("local_cu_seqlens").ParamType(OPTIONAL).DataType({ge::DT_INT32}).Format(nd).UnknownShapeFormat(nd);
         this->Output("out").ParamType(REQUIRED).DataType(bf16).Format(nd).UnknownShapeFormat(nd);
-        this->Attr("logical_rank").AttrType(REQUIRED).Int();
+        this->Attr("pre_ranks").AttrType(REQUIRED).Int();
         this->Attr("epoch").AttrType(REQUIRED).Int();
         this->Attr("scale").AttrType(REQUIRED).Float();
+
+        this->Attr("post_ranks").AttrType(REQUIRED).Int();
 
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true).DynamicShapeSupportFlag(true)

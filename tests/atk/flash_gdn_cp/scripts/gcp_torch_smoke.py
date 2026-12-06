@@ -34,7 +34,7 @@ class Acl:
     def tensor(self, tensor):
         shape = (I64 * tensor.ndim)(*tensor.shape)
         strides = (I64 * tensor.ndim)(*tensor.stride())
-        dtype = {torch.bfloat16: 27, torch.float32: 0, torch.int64: 9}[tensor.dtype]
+        dtype = {torch.bfloat16: 27, torch.float32: 0, torch.int64: 9, torch.int32: 3}[tensor.dtype]
         result = self.create_tensor(shape, tensor.ndim, dtype, strides, 0, 2, shape, tensor.ndim, tensor.data_ptr())
         if result is None:
             raise RuntimeError("aclCreateTensor failed")
@@ -47,24 +47,27 @@ class Acl:
             recent.restype = c.c_char_p
             raise RuntimeError(f"FlashGdnCpFwd ACL status {status}: {recent()}")
 
-    def launch(self, tensors, context, rank, ranks, epoch):
+    def launch(self, tensors, context, rank, ranks, epoch, cu=None, partition=None):
         v = tensors[2]
         b, hv, tokens, dim = v.shape
         out = torch.empty((b, tokens, hv, dim), dtype=v.dtype, device=v.device)
         args = [self.tensor(x) for x in (*tensors, context, out)]
-        pre = self.create_int((I64 * 1)(rank), 1)
-        post = self.create_int((I64 * 1)(ranks - 1 - rank), 1)
+        boundaries = self.tensor(cu) if cu is not None else None
+        pre = self.create_int((I64 * 1)(partition.pre if partition is not None else rank), 1)
+        post = self.create_int((I64 * 1)(partition.post if partition is not None else ranks - 1 - rank), 1)
         try:
             size = U64()
             executor = P()
             self.check(self.query(
-                *args[:5], None, None, None, pre, post, args[5], 0, 0, 1, epoch, b"BNSD", 1 / math.sqrt(128),
+                *args[:5], None, None, boundaries, pre, post, args[5], 0, 0, 1, epoch, b"BNSD", 1 / math.sqrt(128),
                 True, False, True, False, False, False, args[6], *([None] * 11), c.byref(size), c.byref(executor)
             ))
             workspace = torch.empty(size.value, dtype=torch.uint8, device=v.device)
             self.check(self.run(workspace.data_ptr(), size, executor, torch.npu.current_stream().npu_stream))
             return out
         finally:
+            if boundaries is not None:
+                self.destroy_tensor(boundaries)
             for tensor in args:
                 self.destroy_tensor(tensor)
             self.destroy_int(pre)
@@ -81,15 +84,18 @@ def inputs(tokens, hk, hv, rank):
     return q, k, v, g, beta
 
 
-def golden(tokens, hk, hv, rank):
+def golden(tokens, hk, hv, rank, cu_seqlens=None):
     state = torch.zeros((hv, 128, 128), dtype=torch.float64)
     mapping = torch.arange(hv) // (hv // hk)
+    starts = set(cu_seqlens or ())
     result = []
     for source in range(rank + 1):
         q, k, v, g, beta = (x[0].double() for x in inputs(tokens, hk, hv, source))
         q = (q / (q.square().sum(-1, keepdim=True) + 1e-6).sqrt()).bfloat16().double()[mapping]
         k = (k / (k.square().sum(-1, keepdim=True) + 1e-6).sqrt()).bfloat16().double()[mapping]
         for t in range(tokens):
+            if source * tokens + t in starts:
+                state.zero_()
             qt, kt = q[:, t], k[:, t]
             state = state * g[:, t, None, None].exp()
             predicted = torch.einsum("hk,hkv->hv", kt, state)
@@ -106,6 +112,7 @@ def main():
     parser.add_argument("--ranks", type=int, default=4)
     parser.add_argument("--device", type=int, required=True)
     parser.add_argument("--tokens", type=int, default=35, help="Local sequence length")
+    parser.add_argument("--cu-seqlens", nargs="+", type=int, help="Global packed sequence boundaries")
     parser.add_argument("--hk", type=int, default=1)
     parser.add_argument("--hv", type=int, default=2)
     parser.add_argument("--endpoint", required=True)
@@ -116,6 +123,14 @@ def main():
     args = parser.parse_args()
     torch.npu.set_device(args.device)
     device = torch.device("npu", args.device)
+    partition = None
+    cu = None
+    if args.cu_seqlens is not None:
+        from fla_npu.ops.ascendc._flash_gdn_cp_partition import build_partition
+        if args.cu_seqlens[-1] != args.tokens * args.ranks:
+            parser.error("cu-seqlens must cover all local shards")
+        partition = build_partition(args.cu_seqlens, rank=args.rank, world_size=args.ranks)
+        cu = torch.tensor(partition.local_cu_seqlens, dtype=torch.int32, device=device)
     acl = Acl()
     if args.stable:
         from fla_npu.ops.ascendc._stable import _op, _current_stream_ptr
@@ -136,15 +151,16 @@ def main():
                 acl.check(session.FlashGdnCpTestBarrier())
             print(f"rank={args.rank} calling epoch={epoch}", flush=True)
             if args.stable:
+                packed = (cu, partition.pre, partition.post) if partition is not None else ()
                 out = stable_launch(*values, context, args.rank, args.ranks, epoch,
-                                    1 / math.sqrt(128), _current_stream_ptr())
+                                    1 / math.sqrt(128), _current_stream_ptr(), *packed)
             else:
-                out = acl.launch(values, context, args.rank, args.ranks, epoch)
+                out = acl.launch(values, context, args.rank, args.ranks, epoch, cu, partition)
             torch.npu.synchronize()
             if args.bench:
                 assert torch.isfinite(out[0, -1]).all().item()
             else:
-                expected = golden(args.tokens, args.hk, args.hv, args.rank)
+                expected = golden(args.tokens, args.hk, args.hv, args.rank, args.cu_seqlens)
                 actual = out.cpu().double()
                 print(f"rank={args.rank} epoch={epoch} max_abs={(expected - actual).abs().max().item():.8g}", flush=True)
                 torch.testing.assert_close(actual, expected, atol=0.001, rtol=0.02)

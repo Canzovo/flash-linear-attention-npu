@@ -102,7 +102,7 @@ constexpr uint32_t kL1Vg = 168 * 1024;
 
 // Fast inference is stateVFirst=0, allowNegEigval=0, and no exported
 // intermediates. Those tests then disappear from the per-chunk loop.
-template <bool kFastInfer>
+template <bool kFastInfer, bool kPacked = false>
 class Kernel {
 public:
     __aicore__ inline Kernel() {}
@@ -247,6 +247,14 @@ public:
 
     #include "gdn_cp_chunk32_affine.inc"
 
+    __aicore__ inline void BindPackedRange(uint32_t begin, uint32_t end)
+    {
+        segmentBegin_ = begin;
+        const uint32_t length = end - begin;
+        tailRows_ = length % kBt;
+        nChunk_ = length / kBt + (tailRows_ != 0);
+    }
+
     __aicore__ inline void BindDenseHead(uint32_t head)
     {
         blockIdx_ = head;
@@ -289,6 +297,10 @@ private:
             (static_cast<uint64_t>(batchIdx_) * keyHeadNum_ + keyHead) * seqLen_);
         vTokenBase_ = vHeadBase_;
         qTokenBase_ = qHeadBase_;
+        if constexpr (kPacked) {
+            qTokenBase_ += segmentBegin_;
+            vTokenBase_ += segmentBegin_;
+        }
         hChunkBase_ = batchIdx_ * nChunk_;
     }
 
@@ -317,6 +329,16 @@ private:
         DataCopyParams params{1, static_cast<uint16_t>(bytes), 0, 0};
         DataCopyPadParams pad{true, 0, static_cast<uint8_t>(padElems), 0};
         DataCopyPad(dst, src[offset], params, pad);
+    }
+
+    template <typename T>
+    __aicore__ inline void CopyGate(LocalTensor<T> dst, GlobalTensor<T> src, int64_t offset, uint32_t count)
+    {
+        if constexpr (kPacked) {
+            CopyGmToUbRelaxed(dst, src, offset, count);
+        } else {
+            CopyGmToUb(dst, src, offset, count);
+        }
     }
 
     // Same bytes as CopyGmToUb, and also accepts a GM address that is not 32-byte aligned.
@@ -394,12 +416,12 @@ private:
         const int64_t token = vTokenBase_ + static_cast<int64_t>(chunk) * kBt;
         const uint32_t rows = ChunkRows(chunk);
         if (rows == static_cast<uint32_t>(kBt)) {
-            DataCopy(ubG2_, gGm_[token], kBt);
+            CopyGate(ubG2_, gGm_, token, kBt);
         } else {
             Duplicate(ubG2_, 0.f, static_cast<uint32_t>(kBt));
             SetFlag<HardEvent::V_MTE2>(1);
             WaitFlag<HardEvent::V_MTE2>(1);
-            CopyGmToUb(ubG2_, gGm_, token, rows);
+            CopyGate(ubG2_, gGm_, token, rows);
         }
         SetFlag<HardEvent::MTE2_V>(2);
         WaitFlag<HardEvent::MTE2_V>(2);
@@ -444,8 +466,8 @@ private:
             }
             DataCopy(ubK_, kGm_[qToken * kDim], nRow);
             DataCopy(ubV_, vGm_[vToken * kDim], nRow);
-            DataCopy(ubG_, gGm_[vToken], kBt);
-            DataCopy(ubBeta_, betaGm_[vToken], kBt);
+            CopyGate(ubG_, gGm_, vToken, kBt);
+            CopyGate(ubBeta_, betaGm_, vToken, kBt);
         } else {
             if constexpr (!kAffine) {
                 Duplicate(ubQ_, static_cast<bfloat16_t>(0), static_cast<uint32_t>(kBt * kDim));
@@ -462,8 +484,8 @@ private:
             }
             CopyGmToUb(ubK_, kGm_, qToken * kDim, nRow);
             CopyGmToUb(ubV_, vGm_, vToken * kDim, nRow);
-            CopyGmToUb(ubG_, gGm_, vToken, rows);
-            CopyGmToUb(ubBeta_, betaGm_, vToken, rows);
+            CopyGate(ubG_, gGm_, vToken, rows);
+            CopyGate(ubBeta_, betaGm_, vToken, rows);
         }
         SetFlag<HardEvent::MTE2_V>(0);
     }
@@ -1721,6 +1743,7 @@ private:
     uint32_t keyHeadNum_ = 0;
     uint32_t group_ = 1;
     uint32_t seqLen_ = 0;
+    uint32_t segmentBegin_ = 0;
     uint32_t nChunk_ = 0;
     uint32_t tailRows_ = 0;
     uint32_t totalHeads_ = 0;

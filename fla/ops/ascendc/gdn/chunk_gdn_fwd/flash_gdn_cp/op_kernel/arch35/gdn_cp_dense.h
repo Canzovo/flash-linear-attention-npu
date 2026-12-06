@@ -28,6 +28,9 @@ struct DenseLaunch {
     uint64_t flagsOffset;
     GM_ADDR rankToPe = nullptr;
     bool balanceHeadOwners = false;
+    uint32_t pre = rank;
+    uint32_t post = ranks - rank - 1;
+    uint32_t tailPre = rank;
 };
 
 __aicore__ inline uint64_t ProducerFlag(uint32_t head, uint32_t sub)
@@ -77,8 +80,8 @@ __aicore__ inline bool BatchReady(GM_ADDR flags, const DenseLaunch &p, uint32_t 
 __aicore__ inline void Progress(GM_ADDR arena, GM_ADDR flags, const ShmemWindow &layout, const DenseLaunch &p)
 {
     ShmemMailbox mailbox(arena, layout, p.rank);
-    uint32_t sendLeft = p.rank + 1 < p.ranks ? layout.depth : 0;
-    uint32_t ackLeft = p.rank > 0 ? layout.depth : 0;
+    uint32_t sendLeft = p.post != 0 ? layout.depth : 0;
+    uint32_t ackLeft = p.pre != 0 ? layout.depth : 0;
     while (sendLeft > 0 || ackLeft > 0) {
         for (uint32_t batch = 0; batch < layout.depth; ++batch) {
             const uint32_t begin = batch * layout.headsPerSlot;
@@ -89,14 +92,14 @@ __aicore__ inline void Progress(GM_ADDR arena, GM_ADDR flags, const ShmemWindow 
             GM_ADDR sent = arena + layout.Ready(p.rank, batch);
             GM_ADDR acked = arena + layout.Ack(p.rank, batch);
             if (sendLeft > 0 && !HasGeneration(sent, p.generation) && BatchReady(flags, p, begin, end, true)) {
-                for (uint32_t peer = p.rank + 1; peer < p.ranks; ++peer) {
+                for (uint32_t peer = p.rank + 1; peer <= p.rank + p.post; ++peer) {
                     mailbox.TrySend(peer, GetPe(p, peer), batch, end - begin, p.generation, 0);
                 }
                 WriteGeneration(sent, p.generation);
                 --sendLeft;
             }
             if (ackLeft > 0 && !HasGeneration(acked, p.generation) && BatchReady(flags, p, begin, end, false)) {
-                for (uint32_t source = 0; source < p.rank; ++source) {
+                for (uint32_t source = p.rank - p.pre; source < p.rank; ++source) {
                     mailbox.Acknowledge(GetPe(p, source), batch, p.generation);
                 }
                 WriteGeneration(acked, p.generation);
@@ -105,7 +108,7 @@ __aicore__ inline void Progress(GM_ADDR arena, GM_ADDR flags, const ShmemWindow 
         }
     }
     // Drain the send credits before the next epoch can reuse the same slots.
-    for (uint32_t peer = p.rank + 1; peer < p.ranks; ++peer) {
+    for (uint32_t peer = p.rank + 1; peer <= p.rank + p.post; ++peer) {
         for (uint32_t batch = 0; batch < layout.depth; ++batch) {
             while (!mailbox.HasAck(peer, batch, p.generation)) {}
         }
@@ -119,19 +122,19 @@ __aicore__ inline void BuildInitial(GM_ADDR arena, GM_ADDR flags, GM_ADDR initia
     const uint32_t batch = head / layout.headsPerSlot;
     if ASCEND_IS_AIV {
         ShmemMailbox mailbox(arena, layout, p.rank);
-        for (uint32_t source = 0; source < p.rank; ++source) {
+        for (uint32_t source = p.rank - p.pre; source < p.rank; ++source) {
             while (mailbox.TryReceive(source, batch, p.generation) == nullptr) {}
         }
     }
     const uint64_t sourceStride = layout.depth * layout.headsPerSlot * kRecordBytes;
-    GM_ADDR summary = arena + layout.Rx(0, batch) + head % layout.headsPerSlot * kRecordBytes;
+    GM_ADDR summary = arena + layout.Rx(p.rank - p.pre, batch) + head % layout.headsPerSlot * kRecordBytes;
     GM_ADDR state = initial + head * kSquare * sizeof(float);
     if ASCEND_IS_AIV {
-        PrefixMoveRows(summary, sourceStride, p.rank, state, sub);
+        PrefixMoveRows(summary, sourceStride, p.pre, state, sub);
         Fence<HardEvent::MTE3_S>();
     }
     if ASCEND_IS_AIC {
-        for (uint32_t source = 1; source < p.rank; ++source) {
+        for (uint32_t source = 1; source < p.pre; ++source) {
             WaitForPrefixRows();
             PrefixProduct(summary + source * sourceStride + kSquare * sizeof(float), state);
         }
@@ -143,9 +146,10 @@ __aicore__ inline void BuildInitial(GM_ADDR arena, GM_ADDR flags, GM_ADDR initia
 
 #include "flash_gdn_cp_scan.h"
 
-template <bool kScan = false>
+template <bool kScan = false, bool kPacked = false>
 __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR arena,
-                                GM_ADDR initial, GM_ADDR o, GM_ADDR finalScratch, const DenseLaunch &p)
+                                GM_ADDR initial, GM_ADDR o, GM_ADDR finalScratch, const DenseLaunch &p,
+                                GM_ADDR localCu = nullptr, uint32_t segments = 0)
 {
     uint32_t group = AscendC::GetBlockIdx();
     uint32_t sub = 0;
@@ -182,13 +186,20 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
     tiling.scale = p.scale;
     tiling.coreNum = p.computeGroups;
 
+    const auto cu = reinterpret_cast<__gm__ const int32_t *>(localCu);
+    // A tail starting on this rank has zero incoming state. Its final state
+    // is the first E used by every successor, even if our first segment continued.
+    const bool seedTail = kPacked ? (p.post != 0 && p.tailPre == 0) : p.rank == 0;
     if constexpr (!kScan) {
-        if (p.rank == 0) {
+        if (seedTail) {
             // The first shard starts at zero. Its FP32 final H is E_0,
             // and prefix composition starts at E_0 without consuming M_0.
-            Chunk32::Kernel<true> seed;
+            Chunk32::Kernel<true, kPacked> seed;
             seed.Init(q, k, v, g, beta, nullptr, nullptr, o, arena + layout.Tx(0),
                       nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, tiling);
+            if constexpr (kPacked) {
+                seed.BindPackedRange(cu[segments - 1], p.tokens);
+            }
             seed.SetFinalStateStride(2 * kSquare);
             for (uint32_t head = group; head < p.valueHeads; head += p.computeGroups) {
                 seed.BindDenseHead(head);
@@ -199,14 +210,19 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
                     WriteGeneration(flags + ProducerFlag(head, sub), p.generation);
                 }
             }
-            return;
+            if constexpr (!kPacked) {
+                return;
+            }
         }
     }
 
-    if (p.rank + 1 < p.ranks) {
-        Chunk32::Kernel<true> summary;
+    if (p.post != 0 && (kScan || !seedTail)) {
+        Chunk32::Kernel<true, kPacked> summary;
         summary.Init(q, k, v, g, beta, nullptr, nullptr, nullptr, arena + (kScan ? scan.Tx(0, 0) : layout.Tx(0)),
                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, tiling);
+        if constexpr (kPacked) {
+            summary.BindPackedRange(cu[segments - 1], p.tokens);
+        }
         // Finish this worker's summaries without waiting for incoming H0.
         // Every completed head can contribute to a READY batch immediately.
         for (uint32_t head = group; head < p.valueHeads; head += p.computeGroups) {
@@ -223,18 +239,45 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
             ForwardScanSummary(arena, flags, scan, p, head, sub);
         }
     }
-    tiling.hasInitial = p.rank != 0;
-    Chunk32::Kernel<true> op;
+    tiling.hasInitial = p.pre != 0;
+    Chunk32::Kernel<true, kPacked> op;
     op.Init(q, k, v, g, beta, initial, nullptr, o, finalScratch, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, tiling);
     // Offset the extra formal heads when there are enough single-head
     // groups. The logical head ID still indexes each payload and output.
     const uint32_t excess = p.valueHeads % p.computeGroups;
-    const uint32_t swap = p.balanceHeadOwners && p.rank + 1 < p.ranks &&
+    const uint32_t swap = p.balanceHeadOwners && p.post != 0 &&
         p.valueHeads / p.computeGroups == 1 && excess <= p.computeGroups / 2 ? excess : 0;
     const uint32_t firstHead = (group + p.computeGroups - swap) % p.computeGroups;
+    if constexpr (kPacked) {
+        // A fresh state for each locally starting sequence. Keep the original
+        // packed offsets and finish these outputs before waiting on the prefix.
+        const uint32_t stop = segments - ((!kScan && seedTail) ? 1 : 0);
+        if ((p.pre != 0 ? 1U : 0U) < stop) {
+            auto localTiling = tiling;
+            localTiling.hasInitial = 0;
+            Chunk32::Kernel<true, true> local;
+            local.Init(q, k, v, g, beta, nullptr, nullptr, o, finalScratch, nullptr, nullptr,
+                       nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, localTiling);
+            for (uint32_t seg = p.pre != 0 ? 1 : 0; seg < stop; ++seg) {
+                local.BindPackedRange(cu[seg], cu[seg + 1]);
+                for (uint32_t head = firstHead; head < p.valueHeads; head += p.computeGroups) {
+                    local.BindDenseHead(head);
+                    local.Process();
+                    if ASCEND_IS_AIV {
+                        AscendC::TPipe pipe;
+                        Fence<HardEvent::MTE3_S>();
+                    }
+                }
+            }
+        }
+        if (p.pre == 0) {
+            return;
+        }
+        op.BindPackedRange(0, cu[1]);
+    }
     for (uint32_t head = firstHead; head < p.valueHeads; head += p.computeGroups) {
-        if (p.rank > 0) {
+        if (p.pre != 0) {
             AscendC::TPipe pipe;
             if constexpr (kScan) {
                 BuildScanInitial(arena, flags, initial, scan, p, head, sub);

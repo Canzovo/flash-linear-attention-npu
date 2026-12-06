@@ -39,20 +39,20 @@ __aicore__ inline void ScanProgress(GM_ADDR arena, GM_ADDR flags, const ScanWind
     uint32_t sends = 0;
     uint32_t acks = 0;
     for (uint32_t r = 0; r < window.rounds; ++r) {
-        sends += p.rank + (1U << r) < p.ranks ? window.batches : 0;
-        acks += p.rank >= (1U << r) ? window.batches : 0;
+        sends += (1U << r) <= p.post ? window.batches : 0;
+        acks += p.pre >= (1U << r) ? window.batches : 0;
     }
     while (sends || acks) {
         for (uint32_t r = 0; r < window.rounds; ++r) {
             const uint32_t distance = 1U << r;
-            const uint32_t version = ScanTxVersion(p.rank, r);
+            const uint32_t version = ScanTxVersion(p.tailPre, r);
             for (uint32_t batch = 0; batch < window.batches; ++batch) {
                 const uint32_t begin = batch * window.headsPerBatch;
                 const uint32_t stop = begin + window.headsPerBatch;
                 const uint32_t end = stop < p.valueHeads ? stop : p.valueHeads;
                 GM_ADDR sent = arena + window.Signal(2, r, batch);
                 GM_ADDR acked = arena + window.Signal(3, r, batch);
-                if (sends && p.rank + distance < p.ranks && !HasGeneration(sent, p.generation) &&
+                if (sends && distance <= p.post && !HasGeneration(sent, p.generation) &&
                     BatchReady(flags + 2ULL * version * p.valueHeads * kSignalStride, p, begin, end, true)) {
                     aclshmem_putmem_signal(arena + window.Rx(r, batch), arena + window.Tx(version, batch),
                         (end - begin) * kRecordBytes,
@@ -61,7 +61,7 @@ __aicore__ inline void ScanProgress(GM_ADDR arena, GM_ADDR flags, const ScanWind
                     WriteGeneration(sent, p.generation);
                     --sends;
                 }
-                if (acks && p.rank >= distance && !HasGeneration(acked, p.generation) &&
+                if (acks && p.pre >= distance && !HasGeneration(acked, p.generation) &&
                     BatchReady(flags + 2ULL * (window.rounds - 1) * p.valueHeads * kSignalStride,
                                p, begin, end, false)) {
                     aclshmemx_signal_op(
@@ -74,7 +74,7 @@ __aicore__ inline void ScanProgress(GM_ADDR arena, GM_ADDR flags, const ScanWind
         }
     }
 
-    for (uint32_t r = 0; r < window.rounds && p.rank + (1U << r) < p.ranks; ++r) {
+    for (uint32_t r = 0; r < window.rounds && (1U << r) <= p.post; ++r) {
         for (uint32_t batch = 0; batch < window.batches; ++batch) {
             while (!HasGeneration(arena + window.Signal(1, r, batch), p.generation)) {}
         }
@@ -114,14 +114,14 @@ __aicore__ inline void ScanReadOffset(GM_ADDR offset, GM_ADDR result, uint32_t l
 __aicore__ inline void ForwardScanSummary(GM_ADDR arena, GM_ADDR flags, const ScanWindow &window,
                                           const DenseLaunch &p, uint32_t head, uint32_t lane)
 {
-    if (p.rank == 0 || p.rank + 2 >= p.ranks) {
+    if (p.tailPre == 0 || p.post < 2) {
         return;
     }
     AscendC::TPipe pipe;
     constexpr uint64_t kMatrixBytes = kSquare * sizeof(float);
     const uint32_t batch = head / window.headsPerBatch;
     const uint32_t row = head % window.headsPerBatch;
-    for (uint32_t r = 1; r < window.rounds && p.rank + (1U << r) < p.ranks && (1U << (r - 1)) <= p.rank; ++r) {
+    for (uint32_t r = 1; r < window.rounds && (1U << r) <= p.post && (1U << (r - 1)) <= p.tailPre; ++r) {
         GM_ADDR older = ScanWait(arena, window, p, r - 1, head);
         GM_ADDR newer = arena + window.Tx(r - 1, batch) + row * kRecordBytes;
         GM_ADDR out = arena + window.Tx(r, batch) + row * kRecordBytes;
@@ -154,7 +154,7 @@ __aicore__ inline void BuildScanInitial(GM_ADDR arena, GM_ADDR flags, GM_ADDR in
     // The largest hop is the oldest block. Compose toward the local rank.
     for (uint32_t remaining = window.rounds; remaining > 0; --remaining) {
         const uint32_t round = remaining - 1;
-        if ((1U << round) > p.rank) {
+        if ((1U << round) > p.pre) {
             continue;
         }
         GM_ADDR input = ScanWait(arena, window, p, round, head);

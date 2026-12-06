@@ -1,6 +1,10 @@
 # Flash GDN CP 前向开发
 
-`FlashGdnCp` 是 A5 GDN chunk32 的同机 SHMEM 前向原型。每个 rank 一次混合 kernel 启动完成 FP32 E/M 摘要、跨卡前缀合成和本地递推。当前范围为定长单序列、连续等长切分、BNSD 输入和 BSND 输出、K=V=128，支持 GVA。Q/K/V 和 beta logits 为 BF16，gate 为已处理的 FP32 log decay。核内完成 Q/K L2Norm 与 beta sigmoid。
+`FlashGdnCp` 是 A5 GDN chunk32 的同机 SHMEM 前向原型。每个 rank 一次混合 kernel 启动完成 FP32 E/M 摘要、跨卡前缀合成和本地递推。支持定长单序列和多序列 packed 的连续等长切分、BNSD 输入和 BSND 输出、K=V=128，支持 GVA。Q/K/V 和 beta logits 为 BF16，gate 为已处理的 FP32 log decay。核内完成 Q/K L2Norm 与 beta sigmoid。
+
+连续 packed 推理支持四维 BNSD 输入，物理 B 为 1。每个 rank 为同一批次调用一次算子。传设备 INT32 的本地序列边界 `localCuSeqlens`，首项为 0，末项为本卡 token 数。首段的前驱数和尾段的后继数分别由 `preNumRanksByPart`、`postNumRanksByPart` 指定。组内 rank 编号来自通信 context。每个本地起始段使用零态，仅首个续接段接收前缀。Torch Stable 入口可在 stream 后依次传 `local_cu_seqlens, pre_ranks, post_ranks`。
+
+例如全局边界 `[0,8192,24576,106496,131072]` 按四卡连续切分，每卡 32768 token。rank 0 的本地边界为 `[0,8192,24576,32768]`，rank 3 为 `[0,8192,32768]`。两张中间卡均为 `[0,32768]`。正式前向把输出写回原本地 token 位置。
 
 ## 核内数据流
 
@@ -38,4 +42,4 @@ PTP 每轮只向距本 rank `1 << round` 的后继发送。向下一轮发送前
 - `gcp_torch_smoke.py` 默认从 Torch NPU 张量直接调用两段式 ACLNN，加 `--stable` 验证 Stable-ABI 适配器。会话辅助库由 `flash_gdn_cp_test_session.cpp` 编译并链接 SHMEM 和 AscendCL。
 - 原基线脚本按 chunk64 Prepare、CP 摘要、AllGather、CP 合并、FwdH 和 FwdO 执行。同机 SHMEM 对照使用 `gcp_baseline_mailbox_kernel.cpp`，在 SHMEM 源码树中将它加入 `aclshmem_add_collective_example(gcp_baseline_mailbox)` 并链接 `shmem`。原基线脚本用 `--shmem-bridge` 指定生成的动态库，用 `--shmem-endpoint` 指定同组 endpoint，用 `--match-bf16-beta` 对齐输入值。
 
-中间 rank 先生成摘要，取得 H0 后运行正式前向。公开接口中的多 batch、packed、训练缓存、完整数值开关和正式 session 绑定仍在开发中。
+中间 rank 先生成摘要，取得 H0 后运行正式前向。公开接口中的定长多 batch、训练缓存、完整数值开关和正式 session 绑定仍在开发中。

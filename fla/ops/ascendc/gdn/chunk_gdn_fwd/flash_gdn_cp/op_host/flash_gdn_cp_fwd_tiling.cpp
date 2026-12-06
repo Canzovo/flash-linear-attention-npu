@@ -23,9 +23,11 @@ ge::graphStatus TileFlashGdnCp(gert::TilingContext *context)
     const auto &v = context->GetInputShape(2)->GetStorageShape();
     const auto &comm = context->GetInputShape(5)->GetStorageShape();
     const auto *attrs = context->GetAttrs();
-    const auto rank = *attrs->GetInt(0);
+    const auto pre = *attrs->GetInt(0);
     const auto epoch = *attrs->GetInt(1);
     const auto scale = *attrs->GetFloat(2);
+    const auto *cu = context->GetOptionalInputShape(6);
+    const uint32_t segments = cu ? static_cast<uint32_t>(cu->GetStorageShape().GetDim(0) - 1) : 0;
     auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     uint32_t cores = platform.GetCoreNumAic();
     if (cores < 2) {
@@ -44,8 +46,9 @@ ge::graphStatus TileFlashGdnCp(gert::TilingContext *context)
     const uint32_t heads = static_cast<uint32_t>(v.GetDim(1));
     const uint32_t computeGroups = std::min(heads, cores - 1);
     FlashGdnCpTilingData tiling{heads, static_cast<uint32_t>(q.GetDim(1)),
-        static_cast<uint32_t>(v.GetDim(2)), computeGroups, static_cast<uint32_t>(rank),
-        static_cast<uint32_t>(comm.GetDim(0) - 5), static_cast<int32_t>(epoch), scale};
+        static_cast<uint32_t>(v.GetDim(2)), computeGroups, static_cast<uint32_t>(pre),
+        static_cast<uint32_t>(comm.GetDim(0) - 5), static_cast<int32_t>(epoch), scale,
+        static_cast<uint32_t>(*attrs->GetInt(3)), segments};
     auto *raw = context->GetRawTilingData();
     if (raw->GetCapacity() < sizeof(tiling)) {
         return ge::GRAPH_FAILED;
@@ -53,7 +56,7 @@ ge::graphStatus TileFlashGdnCp(gert::TilingContext *context)
     std::memcpy(raw->GetData(), &tiling, sizeof(tiling));
     raw->SetDataSize(sizeof(tiling));
     context->SetBlockDim(computeGroups + 1);
-    context->SetTilingKey(GET_TPL_TILING_KEY(1));
+    context->SetTilingKey(GET_TPL_TILING_KEY(segments == 0));
     context->GetWorkspaceSizes(1)[0] =
         platform.GetLibApiWorkSpaceSize() + 2 * heads * FlashGdnCp::kMatrixElements * sizeof(float);
     return ge::GRAPH_SUCCESS;
