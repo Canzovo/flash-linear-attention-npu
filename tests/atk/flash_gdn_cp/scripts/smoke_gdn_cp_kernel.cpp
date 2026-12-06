@@ -173,8 +173,8 @@ int main(int argc, char **argv)
         CHECK(aclshmemx_init_attr(ACLSHMEMX_INIT_WITH_DEFAULT, &attr));
         aclrtStream stream = nullptr;
         CHECK(aclrtCreateStream(&stream));
-        const FlashGdnCp::ShmemWindow layout{ranks, 1, valueHeads};
-        const uint64_t bytes = layout.Bytes() + 3 * valueHeads * FlashGdnCp::kSignalStride;
+        const auto layout = FlashGdnCp::DenseHeadWindow(ranks, valueHeads);
+        const uint64_t bytes = FlashGdnCp::DenseWindowBytes(ranks, valueHeads);
         auto arena = static_cast<uint8_t *>(aclshmem_malloc(bytes));
         if (arena == nullptr) {
             throw std::runtime_error("SHMEM allocation failed");

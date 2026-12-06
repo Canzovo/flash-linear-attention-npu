@@ -247,6 +247,12 @@ public:
 
     #include "chunk_gated_delta_rule_fwd_32_affine.inc"
 
+    __aicore__ inline void BindDenseHead(uint32_t head)
+    {
+        blockIdx_ = head;
+        totalHeads_ = head + 1;
+    }
+
     __aicore__ inline void Process()
     {
         if ASCEND_IS_AIV {

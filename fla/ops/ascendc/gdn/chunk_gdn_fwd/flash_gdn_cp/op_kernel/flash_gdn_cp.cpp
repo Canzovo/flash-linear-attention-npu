@@ -11,13 +11,12 @@ __global__ __aicore__ void flash_gdn_cp(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR
     REGISTER_TILING_DEFAULT(FlashGdnCpTilingData);
     auto data = reinterpret_cast<__gm__ const FlashGdnCpTilingData *>(tiling);
     auto comm = reinterpret_cast<__gm__ const int64_t *>(context);
-    const uint64_t flagsOffset = 2 * data->ranks * FlashGdnCp::kSignalStride +
-        (1 + static_cast<uint64_t>(data->ranks)) * data->valueHeads * FlashGdnCp::kRecordBytes;
+    const auto layout = FlashGdnCp::DenseHeadWindow(data->ranks, data->valueHeads);
     const FlashGdnCp::DenseLaunch p{data->valueHeads, data->keyHeads, data->tokens, data->computeGroups,
-                                  data->rank, data->ranks, data->generation, data->scale, flagsOffset,
+                                  data->rank, data->ranks, data->generation, data->scale, layout.Bytes(),
                                   context + 5 * sizeof(int64_t)};
     if (comm[0] != 1 || comm[1] != p.rank || comm[2] == 0 || comm[4] != p.valueHeads ||
-        comm[3] < static_cast<int64_t>(flagsOffset + 3 * p.valueHeads * FlashGdnCp::kSignalStride)) {
+        comm[3] < static_cast<int64_t>(FlashGdnCp::DenseWindowBytes(p.ranks, p.valueHeads))) {
         return;
     }
     GM_ADDR arena = reinterpret_cast<GM_ADDR>(comm[2]);

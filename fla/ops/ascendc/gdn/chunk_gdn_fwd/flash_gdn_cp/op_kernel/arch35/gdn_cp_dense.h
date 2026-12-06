@@ -39,10 +39,10 @@ __aicore__ inline uint64_t H0Flag(uint32_t head, uint32_t heads)
     return (2 * static_cast<uint64_t>(heads) + head) * kSignalStride;
 }
 
-__aicore__ inline void WaitForLocalProducer(GM_ADDR address, int32_t generation)
+__aicore__ inline bool HasGeneration(GM_ADDR address, int32_t generation)
 {
     auto signal = reinterpret_cast<__gm__ int32_t *>(address);
-    while (!aclshmem_int32_test(signal, ACLSHMEM_CMP_EQ, generation)) {}
+    return aclshmem_int32_test(signal, ACLSHMEM_CMP_EQ, generation);
 }
 
 __aicore__ inline int32_t GetPe(const DenseLaunch &p, uint32_t logicalRank)
@@ -57,64 +57,86 @@ __aicore__ inline int32_t GetPe(const DenseLaunch &p, uint32_t logicalRank)
 #endif
 }
 
+__aicore__ inline bool BatchReady(GM_ADDR flags, const DenseLaunch &p, uint32_t begin, uint32_t end,
+                                    bool outgoing)
+{
+    for (uint32_t head = begin; head < end; ++head) {
+        if (outgoing) {
+            if (!HasGeneration(flags + ProducerFlag(head, 0), p.generation) ||
+                !HasGeneration(flags + ProducerFlag(head, 1), p.generation)) {
+                return false;
+            }
+        } else if (!HasGeneration(flags + H0Flag(head, p.valueHeads), p.generation)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 __aicore__ inline void Progress(GM_ADDR arena, GM_ADDR flags, const ShmemWindow &layout, const DenseLaunch &p)
 {
     ShmemMailbox mailbox(arena, layout, p.rank);
-    if (p.rank + 1 < p.ranks) {
-        for (uint32_t h = 0; h < p.valueHeads; ++h) {
-            WaitForLocalProducer(flags + ProducerFlag(h, 0), p.generation);
-            WaitForLocalProducer(flags + ProducerFlag(h, 1), p.generation);
-        }
-        for (uint32_t peer = p.rank + 1; peer < p.ranks; ++peer) {
-            mailbox.TrySend(peer, GetPe(p, peer), 0, p.valueHeads, p.generation, 0);
+    uint32_t sendLeft = p.rank + 1 < p.ranks ? layout.depth : 0;
+    uint32_t ackLeft = p.rank > 0 ? layout.depth : 0;
+    while (sendLeft > 0 || ackLeft > 0) {
+        for (uint32_t batch = 0; batch < layout.depth; ++batch) {
+            const uint32_t begin = batch * layout.headsPerSlot;
+            const uint32_t stop = begin + layout.headsPerSlot;
+            const uint32_t end = stop < p.valueHeads ? stop : p.valueHeads;
+            // A rank does not send to itself. Its own READY and ACK cells
+            // record the progress AIV's two independent operations for this batch.
+            GM_ADDR sent = arena + layout.Ready(p.rank, batch);
+            GM_ADDR acked = arena + layout.Ack(p.rank, batch);
+            if (sendLeft > 0 && !HasGeneration(sent, p.generation) && BatchReady(flags, p, begin, end, true)) {
+                for (uint32_t peer = p.rank + 1; peer < p.ranks; ++peer) {
+                    mailbox.TrySend(peer, GetPe(p, peer), batch, end - begin, p.generation, 0);
+                }
+                WriteGeneration(sent, p.generation);
+                --sendLeft;
+            }
+            if (ackLeft > 0 && !HasGeneration(acked, p.generation) && BatchReady(flags, p, begin, end, false)) {
+                for (uint32_t source = 0; source < p.rank; ++source) {
+                    mailbox.Acknowledge(GetPe(p, source), batch, p.generation);
+                }
+                WriteGeneration(acked, p.generation);
+                --ackLeft;
+            }
         }
     }
-    if (p.rank != 0) {
-        for (uint32_t h = 0; h < p.valueHeads; ++h) {
-            WaitForLocalProducer(flags + H0Flag(h, p.valueHeads), p.generation);
-        }
-        for (uint32_t source = 0; source < p.rank; ++source) {
-            mailbox.Acknowledge(GetPe(p, source), 0, p.generation);
-        }
-    }
-    // Flush every credit before another invocation can reuse the window.
+    // Drain the send credits before the next epoch can reuse the same slots.
     for (uint32_t peer = p.rank + 1; peer < p.ranks; ++peer) {
-        while (!mailbox.HasAck(peer, 0, p.generation)) {}
+        for (uint32_t batch = 0; batch < layout.depth; ++batch) {
+            while (!mailbox.HasAck(peer, batch, p.generation)) {}
+        }
     }
 }
 
 __aicore__ inline void BuildInitial(GM_ADDR arena, GM_ADDR flags, GM_ADDR initial,
                                    const ShmemWindow &layout, const DenseLaunch &p,
-                                   uint32_t group, uint32_t sub)
+                                   uint32_t head, uint32_t sub)
 {
-    if (p.rank == 0) {
-        return;
-    }
+    const uint32_t batch = head / layout.headsPerSlot;
     if ASCEND_IS_AIV {
         ShmemMailbox mailbox(arena, layout, p.rank);
         for (uint32_t source = 0; source < p.rank; ++source) {
-            while (mailbox.TryReceive(source, 0, p.generation) == nullptr) {}
+            while (mailbox.TryReceive(source, batch, p.generation) == nullptr) {}
         }
     }
-    const uint64_t sourceStride = p.valueHeads * kRecordBytes;
-    for (uint32_t h = group; h < p.valueHeads; h += p.computeGroups) {
-        GM_ADDR summary = arena + layout.Rx(0, 0) + h * kRecordBytes;
-        GM_ADDR state = initial + h * kSquare * sizeof(float);
-        if ASCEND_IS_AIV {
-            PrefixMoveRows(summary, sourceStride, p.rank, state, sub);
-        }
-        if ASCEND_IS_AIC {
-            for (uint32_t source = 1; source < p.rank; ++source) {
-                WaitForPrefixRows();
-                PrefixProduct(summary + source * sourceStride + kSquare * sizeof(float), state);
-            }
-            WaitForPrefixRows();
-            Fence<HardEvent::MTE2_S>();
-            WriteGeneration(flags + H0Flag(h, p.valueHeads), p.generation);
-        }
-    }
+    const uint64_t sourceStride = layout.depth * layout.headsPerSlot * kRecordBytes;
+    GM_ADDR summary = arena + layout.Rx(0, batch) + head % layout.headsPerSlot * kRecordBytes;
+    GM_ADDR state = initial + head * kSquare * sizeof(float);
     if ASCEND_IS_AIV {
+        PrefixMoveRows(summary, sourceStride, p.rank, state, sub);
         Fence<HardEvent::MTE3_S>();
+    }
+    if ASCEND_IS_AIC {
+        for (uint32_t source = 1; source < p.rank; ++source) {
+            WaitForPrefixRows();
+            PrefixProduct(summary + source * sourceStride + kSquare * sizeof(float), state);
+        }
+        WaitForPrefixRows();
+        Fence<HardEvent::MTE2_S>();
+        WriteGeneration(flags + H0Flag(head, p.valueHeads), p.generation);
     }
 }
 
@@ -127,7 +149,7 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
         group /= AscendC::GetSubBlockNum();
         sub = AscendC::GetSubBlockIdx();
     }
-    const ShmemWindow layout{p.ranks, 1, p.valueHeads};
+    const auto layout = DenseHeadWindow(p.ranks, p.valueHeads);
     GM_ADDR flags = arena + p.flagsOffset;
     if (group == p.computeGroups) {
         if ASCEND_IS_AIV {
@@ -155,23 +177,34 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
         GdnFwd32::Kernel<true> summary;
         summary.Init(q, k, v, g, beta, nullptr, nullptr, nullptr, arena + layout.Tx(0),
                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, tiling);
-        summary.ProcessAffine();
-        if ASCEND_IS_AIV {
-            for (uint32_t head = group; head < p.valueHeads; head += p.computeGroups) {
+        // Finish this worker's summaries without waiting for incoming H0.
+        // Every completed head can contribute to a READY batch immediately.
+        for (uint32_t head = group; head < p.valueHeads; head += p.computeGroups) {
+            summary.BindDenseHead(head);
+            summary.ProcessAffine();
+            if ASCEND_IS_AIV {
                 WriteGeneration(flags + ProducerFlag(head, sub), p.generation);
             }
         }
-    }
-    if (p.rank > 0) {
-        AscendC::TPipe pipe;
-        BuildInitial(arena, flags, initial, layout, p, group, sub);
     }
 
     tiling.hasInitial = p.rank != 0;
     GdnFwd32::Kernel<true> op;
     op.Init(q, k, v, g, beta, initial, nullptr, o, finalScratch, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, tiling);
-    op.Process();
+    for (uint32_t head = group; head < p.valueHeads; head += p.computeGroups) {
+        if (p.rank > 0) {
+            AscendC::TPipe pipe;
+            BuildInitial(arena, flags, initial, layout, p, head, sub);
+        }
+        op.BindDenseHead(head);
+        op.Process();
+        if ASCEND_IS_AIV {
+            // End the previous head's output and scratch stores before reusing UB.
+            AscendC::TPipe pipe;
+            Fence<HardEvent::MTE3_S>();
+        }
+    }
 }
 }
 #endif

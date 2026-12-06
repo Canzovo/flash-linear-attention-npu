@@ -8,13 +8,13 @@
 - 两条状态在每个 AIV 上各占 64 行 FP32 UB，并使用独立 BF16 L1 影子。E 和 M 的投影及缩放残差各用一份槽位。AIC 用 L0 bank 1 计算两条状态增量，Fixpipe 回写到各自已释放的 UB 状态影子。尾块只读有效 token。
 - KKT、残差和状态增量由 AIC 的 Fixpipe 发给 AIV 的 V pipe。逆矩阵、已缩放残差和状态由 AIV 的 MTE3 发给 AIC 的 MTE1。E 的残差从 L0C bank 0 取走后，M 在写入同一 bank 前消费 `FIX_M(0)`。各 AIV 完成两条状态更新和上传后释放 UB 状态槽。
 - 两路投影发出后，AIC 可在已经释放的 bank 0 算下一块的 KKT。AIV 在等待当前增量期间解下一块的逆，或准备下下块。下下块沿用当前 chunk 的 L1 槽，在第二路增量读完当前 K 后发布。
-- 最后一组的 AIV0 独占 SHMEM 进展。所有 head 的两份摘要都写入 TX 并完成本地写出同步后，用 SHMEM put-with-signal 发布整片记录。每个 head 包含 64 KiB E 和 64 KiB M。
-- H0 按源 rank 顺序合成。两条 AIV 分别拷首个 E 的 64 行。后续源由 AIC 做 FP32 `M @ H`，各 AIV 接收 64 行 FP32 乘积，与该源 E 相加后写回 H0。AIV 的 MTE3 写回发出下一次读取信号，Fixpipe 完成后通知对应 AIV。AIC 收齐末次写回再发布 H0 完成标志，通信 AIV 据此回 ACK。
+- 每批包含至多 4 个连续 value head。计算组完成一个 head 的两路摘要并写入 TX 后分别置生产标志。本组后续有待算的摘要时继续计算。最后一组的 AIV0 扫描各批，发现一批所有 head 都就绪后立即用 SHMEM put-with-signal 向下游发送。每个 head 包含 64 KiB E 和 64 KiB M。
+- 某个 head 只等所属批的所有前驱 READY。两条 AIV 分工拷首个 E 的 64 行，随后 AIC 做 FP32 `M @ H`，各 AIV 加本前驱 E 后写回 H0。AIC 收齐该 head 的末次写回再标记完成，计算组接着跑该 head 的正式前向。每批所有 head 的 H0 合成完后单独回 ACK。退出前排空发出的各批 ACK，确保下一 epoch 复用安全。
 - H0 走原有 chunk32 的 FP32 initial state 入口，AIC/AIV 继续执行原有的两槽流水和输出。H0 和末态的临时缓冲由执行器 workspace 提供。
 
 ## 构建与验证
 
-设置 `FLA_GDN_CP_SHMEM_SOURCE` 指向已构建的 SHMEM 源码树。用 `bash build.sh --pkg --soc=ascend950 --vendor_name=fla_npu --ops=flash_gdn_cp -j64` 构建。运行环境需加载 CANN、当前 OPP，并将同一版本 SHMEM 的动态库加入库路径。测试脚本集中在 `tests/atk/flash_gdn_cp/scripts`。
+设置 `FLA_GDN_CP_SHMEM_SOURCE` 指向已构建的 SHMEM 源码树。用 `bash build.sh --pkg --soc=ascend950 --vendor_name=fla_npu --ops=flash_gdn_cp -j64` 构建。SHMEM 会话按 `DenseWindowBytes(ranks, heads)` 分配窗口。每批单独计入 READY/ACK 槽位，尾批只传有效 head。运行环境需加载 CANN、当前 OPP，并将同一版本 SHMEM 的动态库加入库路径。测试脚本集中在 `tests/atk/flash_gdn_cp/scripts`。
 
 - `smoke_gdn_cp_kernel.cpp` 通过 SHMEM 的 `aclshmem_add_fusion_example` 构建。include 路径加入本目录 `op_kernel/arch35` 和单卡 GDN chunk32 头文件目录。四个进程各传 `4 rank device tcp://IP:port 35`，检查两轮 epoch 的 FP64 H0 和输出。
 - `gcp_torch_smoke.py` 默认从 Torch NPU 张量直接调用两段式 ACLNN，加 `--stable` 验证 Stable-ABI 适配器。会话辅助库由 `flash_gdn_cp_test_session.cpp` 编译并链接 SHMEM 和 AscendCL。

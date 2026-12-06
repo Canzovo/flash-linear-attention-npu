@@ -9,8 +9,7 @@
 extern "C" int FlashGdnCpTestOpen(int32_t rank, int32_t ranks, int32_t heads,
                                   const char *endpoint, int64_t *context)
 {
-    const FlashGdnCp::ShmemWindow layout{static_cast<uint64_t>(ranks), 1, static_cast<uint64_t>(heads)};
-    const auto bytes = layout.Bytes() + 3 * heads * FlashGdnCp::kSignalStride;
+    const auto bytes = FlashGdnCp::DenseWindowBytes(ranks, heads);
     aclshmemx_init_attr_t attrs{};
     aclshmemx_uniqueid_t uid{};
     if (std::strlen(endpoint) >= sizeof(attrs.ip_port)) {

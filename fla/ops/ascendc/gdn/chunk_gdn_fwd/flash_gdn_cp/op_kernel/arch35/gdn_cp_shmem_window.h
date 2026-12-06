@@ -42,5 +42,26 @@ struct ShmemWindow {
         return Rx(rankCount, 0);
     }
 };
+
+// Keep head records in logical order and give each batch one pair of
+// independently credited cells per rank. Only the final batch can be short.
+constexpr uint64_t kDenseHeadsPerBatch = 4;
+
+#if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
+__host__ __aicore__
+#endif
+constexpr ShmemWindow DenseHeadWindow(uint64_t ranks, uint64_t heads)
+{
+    const uint64_t size = heads > 0 && heads < kDenseHeadsPerBatch ? heads : kDenseHeadsPerBatch;
+    return {ranks, (heads + size - 1) / size, size};
+}
+
+#if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
+__host__ __aicore__
+#endif
+constexpr uint64_t DenseWindowBytes(uint64_t ranks, uint64_t heads)
+{
+    return DenseHeadWindow(ranks, heads).Bytes() + 3 * heads * kSignalStride;
+}
 }
 #endif
