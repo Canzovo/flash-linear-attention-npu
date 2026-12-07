@@ -115,38 +115,56 @@ __aicore__ inline void Progress(GM_ADDR arena, GM_ADDR flags, const ShmemWindow 
     }
 }
 
-// For the one-group-per-head schedule a batch has one owner. Subcore 0
-// submits its transfers, while every group still computes its own head.
+struct BatchRange {
+    uint32_t begin;
+    uint32_t end;
+};
+
+// Exclude groups with extra summary or formal heads when the other groups
+// can cover all batches. Divide the batch indices among the selected groups.
+__aicore__ inline BatchRange OwnedBatches(uint32_t group, uint32_t groups, uint32_t busy, uint32_t batches)
+{
+    const uint32_t first = groups - busy >= batches ? busy : 0;
+    if (group < first) {
+        return {0, 0};
+    }
+    const uint32_t eligible = groups - first;
+    const uint64_t pos = group - first;
+    return {static_cast<uint32_t>(pos * batches / eligible),
+            static_cast<uint32_t>((pos + 1) * batches / eligible)};
+}
+
 enum class BatchAction { Send, Ack, Drain };
 
 template <BatchAction action>
-__aicore__ inline void ServiceHeadBatch(GM_ADDR arena, GM_ADDR flags, const ShmemWindow &layout,
-                                        const DenseLaunch &p, uint32_t head, uint32_t sub)
+__aicore__ inline void ServiceBatches(GM_ADDR arena, GM_ADDR flags, const ShmemWindow &layout,
+                                     const DenseLaunch &p, BatchRange owned, uint32_t sub)
 {
     if ASCEND_IS_AIV {
-        const uint32_t batch = head / layout.headsPerSlot;
-        const uint32_t begin = batch * layout.headsPerSlot;
-        const uint32_t limit = begin + layout.headsPerSlot;
-        const uint32_t end = limit < p.valueHeads ? limit : p.valueHeads;
-        if (sub != 0 || head + 1 != end) {
+        if (sub != 0 || owned.begin == owned.end) {
             return;
         }
         ShmemMailbox mailbox(arena, layout, p.rank);
-        if constexpr (action == BatchAction::Send) {
-            if (p.post != 0) {
-                while (!BatchReady(flags, p, begin, end, true)) {}
-                for (uint32_t peer = p.rank + 1; peer <= p.rank + p.post; ++peer) {
-                    mailbox.TrySend(peer, GetPe(p, peer), batch, end - begin, p.generation, 0);
+        for (uint32_t batch = owned.begin; batch < owned.end; ++batch) {
+            const uint32_t begin = batch * layout.headsPerSlot;
+            const uint32_t limit = begin + layout.headsPerSlot;
+            const uint32_t end = limit < p.valueHeads ? limit : p.valueHeads;
+            if constexpr (action == BatchAction::Send) {
+                if (p.post != 0) {
+                    while (!BatchReady(flags, p, begin, end, true)) {}
+                    for (uint32_t peer = p.rank + 1; peer <= p.rank + p.post; ++peer) {
+                        mailbox.TrySend(peer, GetPe(p, peer), batch, end - begin, p.generation, 0);
+                    }
                 }
-            }
-        } else if constexpr (action == BatchAction::Ack) {
-            while (!BatchReady(flags, p, begin, end, false)) {}
-            for (uint32_t source = p.rank - p.pre; source < p.rank; ++source) {
-                mailbox.Acknowledge(GetPe(p, source), batch, p.generation);
-            }
-        } else {
-            for (uint32_t peer = p.rank + 1; peer <= p.rank + p.post; ++peer) {
-                while (!mailbox.HasAck(peer, batch, p.generation)) {}
+            } else if constexpr (action == BatchAction::Ack) {
+                while (!BatchReady(flags, p, begin, end, false)) {}
+                for (uint32_t source = p.rank - p.pre; source < p.rank; ++source) {
+                    mailbox.Acknowledge(GetPe(p, source), batch, p.generation);
+                }
+            } else {
+                for (uint32_t peer = p.rank + 1; peer <= p.rank + p.post; ++peer) {
+                    while (!mailbox.HasAck(peer, batch, p.generation)) {}
+                }
             }
         }
     }
@@ -213,6 +231,15 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
         return;
     }
 
+    // Offset the extra formal heads when there are enough single-head
+    // groups. The logical head ID still indexes each payload and output.
+    const uint32_t excess = p.valueHeads % p.computeGroups;
+    const uint32_t swap = p.balanceHeadOwners && p.post != 0 &&
+        p.valueHeads / p.computeGroups == 1 && excess <= p.computeGroups / 2 ? excess : 0;
+    const uint32_t firstHead = (group + p.computeGroups - swap) % p.computeGroups;
+    const BatchRange owned = kShareBatch ?
+        OwnedBatches(group, p.computeGroups, excess + swap, layout.depth) : BatchRange{0, 0};
+
     Chunk32Layout tiling{};
     tiling.B = 1;
     tiling.HV = p.valueHeads;
@@ -272,9 +299,9 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
     }
 
     if constexpr (kShareBatch) {
-        ServiceHeadBatch<BatchAction::Send>(arena, flags, layout, p, group, sub);
+        ServiceBatches<BatchAction::Send>(arena, flags, layout, p, owned, sub);
         if (!kPacked && seedTail) {
-            ServiceHeadBatch<BatchAction::Drain>(arena, flags, layout, p, group, sub);
+            ServiceBatches<BatchAction::Drain>(arena, flags, layout, p, owned, sub);
             return;
         }
     }
@@ -287,12 +314,6 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
     Chunk32::Kernel<true, kPacked> op;
     op.Init(q, k, v, g, beta, initial, nullptr, o, finalScratch, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, tiling);
-    // Offset the extra formal heads when there are enough single-head
-    // groups. The logical head ID still indexes each payload and output.
-    const uint32_t excess = p.valueHeads % p.computeGroups;
-    const uint32_t swap = p.balanceHeadOwners && p.post != 0 &&
-        p.valueHeads / p.computeGroups == 1 && excess <= p.computeGroups / 2 ? excess : 0;
-    const uint32_t firstHead = (group + p.computeGroups - swap) % p.computeGroups;
     if constexpr (kPacked) {
         // A fresh state for each locally starting sequence. Keep the original
         // packed offsets and finish these outputs before waiting on the prefix.
@@ -317,7 +338,7 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
         }
         if (p.pre == 0) {
             if constexpr (kShareBatch) {
-                ServiceHeadBatch<BatchAction::Drain>(arena, flags, layout, p, group, sub);
+                ServiceBatches<BatchAction::Drain>(arena, flags, layout, p, owned, sub);
             }
             return;
         }
@@ -333,8 +354,10 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
             }
         }
         if constexpr (kShareBatch) {
-            if (p.pre != 0) {
-                ServiceHeadBatch<BatchAction::Ack>(arena, flags, layout, p, group, sub);
+            // An owner can have several formal heads. Publish its final H0
+            // before waiting for other groups, so batch ACKs cannot form a cycle.
+            if (p.pre != 0 && p.valueHeads - head <= p.computeGroups) {
+                ServiceBatches<BatchAction::Ack>(arena, flags, layout, p, owned, sub);
             }
         }
         op.BindDenseHead(head);
@@ -346,7 +369,7 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
         }
     }
     if constexpr (kShareBatch) {
-        ServiceHeadBatch<BatchAction::Drain>(arena, flags, layout, p, group, sub);
+        ServiceBatches<BatchAction::Drain>(arena, flags, layout, p, owned, sub);
     }
 }
 }

@@ -36,13 +36,13 @@ __global__ __aicore__ void flash_gdn_cp(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR
     GM_ADDR finalScratch = initial + p.valueHeads * FlashGdnCp::kMatrixElements * sizeof(float);
     if (scan) {
         FlashGdnCp::RunDense<true, !DENSE_ALL_GATHER>(q, k, v, gate, beta, arena, initial, out, finalScratch, p, cu, data->segments);
-    } else if (data->computeGroups + 1 == data->valueHeads) {
-        // The launched block dimension includes the former communication group.
+    } else {
+        // Tiling includes an extra launch group for the scan protocol.
+        // AllGather uses every launched group that has a head to compute.
         auto shared = p;
-        shared.computeGroups = data->valueHeads;
+        const uint32_t launched = p.computeGroups + 1;
+        shared.computeGroups = launched < p.valueHeads ? launched : p.valueHeads;
         FlashGdnCp::RunDense<false, !DENSE_ALL_GATHER, true>(
             q, k, v, gate, beta, arena, initial, out, finalScratch, shared, cu, data->segments);
-    } else {
-        FlashGdnCp::RunDense<false, !DENSE_ALL_GATHER>(q, k, v, gate, beta, arena, initial, out, finalScratch, p, cu, data->segments);
     }
 }
