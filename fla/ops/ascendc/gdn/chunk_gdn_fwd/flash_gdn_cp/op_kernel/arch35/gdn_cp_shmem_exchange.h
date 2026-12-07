@@ -10,7 +10,7 @@
 #include "shmem.h"
 
 namespace FlashGdnCp {
-// A single progress AIV owns each peer/mailbox. This synchronous transport
+// One AIV owns each (peer, batch) mailbox. This synchronous transport
 // relies on put-with-signal's payload-before-notification contract.
 class ShmemMailbox {
 public:

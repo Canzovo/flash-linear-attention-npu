@@ -115,6 +115,43 @@ __aicore__ inline void Progress(GM_ADDR arena, GM_ADDR flags, const ShmemWindow 
     }
 }
 
+// For the one-group-per-head schedule a batch has one owner. Subcore 0
+// submits its transfers, while every group still computes its own head.
+enum class BatchAction { Send, Ack, Drain };
+
+template <BatchAction action>
+__aicore__ inline void ServiceHeadBatch(GM_ADDR arena, GM_ADDR flags, const ShmemWindow &layout,
+                                        const DenseLaunch &p, uint32_t head, uint32_t sub)
+{
+    if ASCEND_IS_AIV {
+        const uint32_t batch = head / layout.headsPerSlot;
+        const uint32_t begin = batch * layout.headsPerSlot;
+        const uint32_t limit = begin + layout.headsPerSlot;
+        const uint32_t end = limit < p.valueHeads ? limit : p.valueHeads;
+        if (sub != 0 || head + 1 != end) {
+            return;
+        }
+        ShmemMailbox mailbox(arena, layout, p.rank);
+        if constexpr (action == BatchAction::Send) {
+            if (p.post != 0) {
+                while (!BatchReady(flags, p, begin, end, true)) {}
+                for (uint32_t peer = p.rank + 1; peer <= p.rank + p.post; ++peer) {
+                    mailbox.TrySend(peer, GetPe(p, peer), batch, end - begin, p.generation, 0);
+                }
+            }
+        } else if constexpr (action == BatchAction::Ack) {
+            while (!BatchReady(flags, p, begin, end, false)) {}
+            for (uint32_t source = p.rank - p.pre; source < p.rank; ++source) {
+                mailbox.Acknowledge(GetPe(p, source), batch, p.generation);
+            }
+        } else {
+            for (uint32_t peer = p.rank + 1; peer <= p.rank + p.post; ++peer) {
+                while (!mailbox.HasAck(peer, batch, p.generation)) {}
+            }
+        }
+    }
+}
+
 __aicore__ inline void BuildInitial(GM_ADDR arena, GM_ADDR flags, GM_ADDR initial,
                                    const ShmemWindow &layout, const DenseLaunch &p,
                                    uint32_t head, uint32_t sub)
@@ -146,7 +183,7 @@ __aicore__ inline void BuildInitial(GM_ADDR arena, GM_ADDR flags, GM_ADDR initia
 
 #include "flash_gdn_cp_scan.h"
 
-template <bool kScan = false, bool kPacked = false>
+template <bool kScan = false, bool kPacked = false, bool kShareBatch = false>
 __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR arena,
                                 GM_ADDR initial, GM_ADDR o, GM_ADDR finalScratch, const DenseLaunch &p,
                                 GM_ADDR localCu = nullptr, uint32_t segments = 0)
@@ -160,7 +197,7 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
     const auto layout = DenseHeadWindow(p.ranks, p.valueHeads);
     const auto scan = ScanHeadWindow(p.ranks, p.valueHeads);
     GM_ADDR flags = arena + p.flagsOffset;
-    if (group == p.computeGroups) {
+    if (!kShareBatch && group == p.computeGroups) {
         if ASCEND_IS_AIV {
             if (sub == 0) {
                 if constexpr (kScan) {
@@ -210,7 +247,7 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
                     WriteGeneration(flags + ProducerFlag(head, sub), p.generation);
                 }
             }
-            if constexpr (!kPacked) {
+            if constexpr (!kPacked && !kShareBatch) {
                 return;
             }
         }
@@ -234,6 +271,13 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
         }
     }
 
+    if constexpr (kShareBatch) {
+        ServiceHeadBatch<BatchAction::Send>(arena, flags, layout, p, group, sub);
+        if (!kPacked && seedTail) {
+            ServiceHeadBatch<BatchAction::Drain>(arena, flags, layout, p, group, sub);
+            return;
+        }
+    }
     if constexpr (kScan) {
         for (uint32_t head = group; head < p.valueHeads; head += p.computeGroups) {
             ForwardScanSummary(arena, flags, scan, p, head, sub);
@@ -272,6 +316,9 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
             }
         }
         if (p.pre == 0) {
+            if constexpr (kShareBatch) {
+                ServiceHeadBatch<BatchAction::Drain>(arena, flags, layout, p, group, sub);
+            }
             return;
         }
         op.BindPackedRange(0, cu[1]);
@@ -285,6 +332,11 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
                 BuildInitial(arena, flags, initial, layout, p, head, sub);
             }
         }
+        if constexpr (kShareBatch) {
+            if (p.pre != 0) {
+                ServiceHeadBatch<BatchAction::Ack>(arena, flags, layout, p, group, sub);
+            }
+        }
         op.BindDenseHead(head);
         op.Process();
         if ASCEND_IS_AIV {
@@ -292,6 +344,9 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
             AscendC::TPipe pipe;
             Fence<HardEvent::MTE3_S>();
         }
+    }
+    if constexpr (kShareBatch) {
+        ServiceHeadBatch<BatchAction::Drain>(arena, flags, layout, p, group, sub);
     }
 }
 }
