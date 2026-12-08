@@ -120,7 +120,7 @@ struct BatchRange {
     uint32_t end;
 };
 
-// Exclude groups with extra summary or formal heads when the other groups
+// For ACK and drain, exclude groups with extra heads when the other groups
 // can cover all batches. Divide the batch indices among the selected groups.
 __aicore__ inline BatchRange OwnedBatches(uint32_t group, uint32_t groups, uint32_t busy, uint32_t batches)
 {
@@ -167,6 +167,17 @@ __aicore__ inline void ServiceBatches(GM_ADDR arena, GM_ADDR flags, const ShmemW
                 }
             }
         }
+    }
+}
+
+// The producer of the highest head in each batch sends it. Producers visit
+// heads in increasing order, including when a batch spans compute waves.
+__aicore__ inline void SendHeadBatch(GM_ADDR arena, GM_ADDR flags, const ShmemWindow &layout,
+                                     const DenseLaunch &p, uint32_t head, uint32_t sub)
+{
+    if (sub == 0 && ((head + 1) % layout.headsPerSlot == 0 || head + 1 == p.valueHeads)) {
+        const uint32_t batch = head / layout.headsPerSlot;
+        ServiceBatches<BatchAction::Send>(arena, flags, layout, p, {batch, batch + 1}, sub);
     }
 }
 
@@ -240,12 +251,6 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
     const BatchRange owned = kShareBatch ?
         OwnedBatches(group, p.computeGroups, excess + swap, layout.depth) : BatchRange{0, 0};
 
-    // Every group publishes its first head before any sender waits. Only
-    // complete batches within that first wave can be sent at this point.
-    const uint32_t firstWaveBatches = p.valueHeads > p.computeGroups ? p.computeGroups / layout.headsPerSlot : 0;
-    const uint32_t sendSplit = firstWaveBatches <= owned.begin ? owned.begin :
-        (firstWaveBatches < owned.end ? firstWaveBatches : owned.end);
-
     Chunk32Layout tiling{};
     tiling.B = 1;
     tiling.HV = p.valueHeads;
@@ -280,9 +285,7 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
                     WriteGeneration(flags + ProducerFlag(head, sub), p.generation);
                 }
                 if constexpr (kShareBatch) {
-                    if (head == group && owned.begin < sendSplit) {
-                        ServiceBatches<BatchAction::Send>(arena, flags, layout, p, {owned.begin, sendSplit}, sub);
-                    }
+                    SendHeadBatch(arena, flags, layout, p, head, sub);
                 }
             }
             if constexpr (!kPacked && !kShareBatch) {
@@ -307,15 +310,12 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
                 WriteGeneration(flags + ProducerFlag(head, sub), p.generation);
             }
             if constexpr (kShareBatch) {
-                if (head == group && owned.begin < sendSplit) {
-                    ServiceBatches<BatchAction::Send>(arena, flags, layout, p, {owned.begin, sendSplit}, sub);
-                }
+                SendHeadBatch(arena, flags, layout, p, head, sub);
             }
         }
     }
 
     if constexpr (kShareBatch) {
-        ServiceBatches<BatchAction::Send>(arena, flags, layout, p, {sendSplit, owned.end}, sub);
         if (!kPacked && seedTail) {
             ServiceBatches<BatchAction::Drain>(arena, flags, layout, p, owned, sub);
             return;
