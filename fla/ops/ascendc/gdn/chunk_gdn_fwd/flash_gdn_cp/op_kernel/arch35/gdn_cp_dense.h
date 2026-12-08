@@ -240,6 +240,12 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
     const BatchRange owned = kShareBatch ?
         OwnedBatches(group, p.computeGroups, excess + swap, layout.depth) : BatchRange{0, 0};
 
+    // Every group publishes its first head before any sender waits. Only
+    // complete batches within that first wave can be sent at this point.
+    const uint32_t firstWaveBatches = p.valueHeads > p.computeGroups ? p.computeGroups / layout.headsPerSlot : 0;
+    const uint32_t sendSplit = firstWaveBatches <= owned.begin ? owned.begin :
+        (firstWaveBatches < owned.end ? firstWaveBatches : owned.end);
+
     Chunk32Layout tiling{};
     tiling.B = 1;
     tiling.HV = p.valueHeads;
@@ -273,6 +279,11 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
                     Fence<HardEvent::MTE3_S>();
                     WriteGeneration(flags + ProducerFlag(head, sub), p.generation);
                 }
+                if constexpr (kShareBatch) {
+                    if (head == group && owned.begin < sendSplit) {
+                        ServiceBatches<BatchAction::Send>(arena, flags, layout, p, {owned.begin, sendSplit}, sub);
+                    }
+                }
             }
             if constexpr (!kPacked && !kShareBatch) {
                 return;
@@ -295,11 +306,16 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
             if ASCEND_IS_AIV {
                 WriteGeneration(flags + ProducerFlag(head, sub), p.generation);
             }
+            if constexpr (kShareBatch) {
+                if (head == group && owned.begin < sendSplit) {
+                    ServiceBatches<BatchAction::Send>(arena, flags, layout, p, {owned.begin, sendSplit}, sub);
+                }
+            }
         }
     }
 
     if constexpr (kShareBatch) {
-        ServiceBatches<BatchAction::Send>(arena, flags, layout, p, owned, sub);
+        ServiceBatches<BatchAction::Send>(arena, flags, layout, p, {sendSplit, owned.end}, sub);
         if (!kPacked && seedTail) {
             ServiceBatches<BatchAction::Drain>(arena, flags, layout, p, owned, sub);
             return;
