@@ -231,11 +231,11 @@ __aicore__ inline void RunDense(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_A
         return;
     }
 
-    // Offset the extra formal heads when there are enough single-head
-    // groups. The logical head ID still indexes each payload and output.
+    // Summary owners with an extra head occupy [0, excess). Rotate formal
+    // owners to minimize overlap, keeping their union in [0, excess + swap).
     const uint32_t excess = p.valueHeads % p.computeGroups;
-    const uint32_t swap = p.balanceHeadOwners && p.post != 0 &&
-        p.valueHeads / p.computeGroups == 1 && excess <= p.computeGroups / 2 ? excess : 0;
+    const uint32_t spare = p.computeGroups - excess;
+    const uint32_t swap = p.balanceHeadOwners && p.post != 0 ? (excess < spare ? excess : spare) : 0;
     const uint32_t firstHead = (group + p.computeGroups - swap) % p.computeGroups;
     const BatchRange owned = kShareBatch ?
         OwnedBatches(group, p.computeGroups, excess + swap, layout.depth) : BatchRange{0, 0};

@@ -29,7 +29,7 @@ CP 的 chunk32 实现位于 op_kernel/arch35/chunk32。其中矩阵搬运、Vect
 | --- | --- | --- |
 | `ag` | 每批直接发送给所有后继 | 与摘要使用同一映射 |
 | `ptp` | 倍增 PTP scan | 与摘要使用同一映射 |
-| `balance` | 每批直接发送给所有后继 | 将多出的正式前向 head 分给只算一份摘要的组 |
+| `balance` | 每批直接发送给所有后继 | 有后继时将正式前向分核轮转 `min(r, G-r)` 组，其中 `G` 为本次计算组数，`r = Hv % G`。多算一个摘要和多算一个正式前向的核组重叠数降至 `max(0, 2r-G)` |
 | `ptp-balance` | 倍增 PTP scan | 同 `balance` |
 
 PTP 每轮只向距本 rank `1 << round` 的后继发送。向下一轮发送前，用 FP32 合并左侧区间和本地记录。对较新的记录 `(E_b, M_b)` 和较旧的记录 `(E_a, M_a)`，合成得到 `E_b + M_b @ E_a` 和 `M_b @ M_a`。本地 H0 排除当前 rank，按从最远前驱区间到最近前驱区间的顺序合成。每轮、每批有独立的 RX/TX 和 READY/ACK，需按 `ScanWindowBytes(ranks, heads)` 分配会话。双头组在发完本组后续轮需要的摘要后进入正式前向。
