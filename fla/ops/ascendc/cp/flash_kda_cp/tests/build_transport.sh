@@ -18,7 +18,7 @@ prepare="$here/../../../kda/chunk_kda_fwd_prepare/op_kernel"
 groups=${TEST_GROUPS:-20}
 [[ "$groups" =~ ^([1-9]|1[0-9]|20)$ ]] || exit 2
 scan=${TEST_SCAN:-0}
-[[ "$scan" == 0 || "$scan" == 1 ]] || exit 2
+[[ "$scan" == 0 || "$scan" == 1 || "$scan" == 2 || "$scan" == 3 ]] || exit 2
 compile=(-DTEST_SCAN="$scan")
 link=()
 target=$name

@@ -21,3 +21,59 @@ def scan_links(plan, rank):
                 else:
                     peers.append(-1)
     return peers
+
+
+LOCAL_LEVELS = 4
+
+
+def tree_links(plan, rank):
+    """Encode adjacent runs on each host, then scan just their representatives."""
+    if plan.layout != "contiguous":
+        raise ValueError("the device tree needs one logical slot per rank")
+    table = []
+    for segment in plan.partitions[rank].segments:
+        runs = plan.groups[segment.seq]
+        if len(runs) > 8 or any(len(run) > 16 for run in runs):
+            raise ValueError("tree supports at most eight contiguous runs of up to sixteen ranks")
+        me = plan.rank_to_pe[rank]
+        left, right = [-1] * LEVELS, [-1] * LEVELS
+        roots = []
+        for run in runs:
+            nodes = [plan.rank_to_pe[x.rank] for x in run]
+            roots.append(nodes[-1])
+            if me not in nodes:
+                continue
+            for depth in range(LOCAL_LEVELS):
+                for first, second in zip(nodes[::2], nodes[1::2]):
+                    if me == first:
+                        right[depth] = second
+                    elif me == second:
+                        left[depth] = first
+                nodes = nodes[1::2] + (nodes[-1:] if len(nodes) % 2 else [])
+        prev_root = next_root = -1
+        if me in roots:
+            index = roots.index(me)
+            if index:
+                prev_root = roots[index - 1]
+            if index + 1 < len(roots):
+                next_root = roots[index + 1]
+            for depth in range(LOCAL_LEVELS, LEVELS):
+                distance = 1 << (depth - LOCAL_LEVELS)
+                if index >= distance:
+                    left[depth] = roots[index - distance]
+                if index + distance < len(roots):
+                    right[depth] = roots[index + distance]
+        table.extend(left + right + [int(me in roots), prev_root, next_root])
+    return table
+
+
+def fixed_cuts(plan, rank, quarter):
+    """Only interior segments can expedite a handoff by applying a summary."""
+    if plan.layout != "contiguous" or quarter not in range(4):
+        raise ValueError("invalid fixed cut")
+    cuts = []
+    for seg in plan.partitions[rank].segments:
+        chain = plan.chains[seg.seq]
+        interior = chain[0].slot < seg.slot < chain[-1].slot
+        cuts.append(seg.chunks * quarter // 4 if interior else 0)
+    return cuts

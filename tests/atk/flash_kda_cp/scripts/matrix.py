@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
-"""Reconstruct the original single-node G0 shapes separately from new CP cases."""
+"""Generate the three requested HV configurations for each G0 suite."""
 
 import argparse
 import json
@@ -7,7 +7,7 @@ from itertools import product
 
 import torch
 
-HEADS = (20, 28, 32, 40, 56, 60, 64, 80, 84, 96)
+HEADS = (32, 64, 96)
 
 
 def cases(suite="main"):

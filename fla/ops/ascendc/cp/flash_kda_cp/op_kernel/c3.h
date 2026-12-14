@@ -222,14 +222,17 @@ __aicore__ inline void Exchange(GM_ADDR slot, GM_ADDR src, GM_ADDR dst, int left
     }
 }
 
-__aicore__ inline void Compose(__gm__ ScanGroup& group)
+template<bool StateOnly>
+__aicore__ inline void Combine(__gm__ ScanGroup& group, __gm__ Summary& right, __gm__ Summary& left)
 {
     if ASCEND_IS_AIC {
         TPipe pipe;
         CrossCoreWaitFlag<2, PIPE_MTE2>(0);
         // R after L. Consume A_R twice before overwriting it.
-        MatFp32<K, K>(pipe, Bytes(group.right.a), Bytes(group.left.b), Bytes(group.cache.delta));
-        MatFp32<K, K>(pipe, Bytes(group.right.a), Bytes(group.left.a), Bytes(group.right.a));
+        MatFp32<K, K>(pipe, Bytes(right.a), Bytes(left.b), Bytes(group.cache.delta));
+        if constexpr (!StateOnly) {
+            MatFp32<K, K>(pipe, Bytes(right.a), Bytes(left.a), Bytes(right.a));
+        }
         CrossCoreSetFlag<2, PIPE_FIX>(1);
     }
     if ASCEND_IS_AIV {
@@ -238,48 +241,103 @@ __aicore__ inline void Compose(__gm__ ScanGroup& group)
         LocalTensor<float> b(TPosition::VECCALC, 0, HALF_H);
         LocalTensor<float> product(TPosition::VECCALC, 32768, HALF_H);
         CrossCoreSetFlag<2, PIPE_MTE3>(0);
-        DataCopy(b, Gm<float>(Bytes(group.right.b))[row], HALF_H);
+        DataCopy(b, Gm<float>(Bytes(right.b))[row], HALF_H);
         CrossCoreWaitFlag<2, PIPE_MTE2>(1);
         DataCopy(product, Gm<float>(Bytes(group.cache.delta))[row], HALF_H);
         Fence<HardEvent::MTE2_V>(pipe);
         Add(b, b, product, HALF_H);
         Fence<HardEvent::V_MTE3>(pipe);
-        DataCopy(Gm<float>(Bytes(group.right.b))[row], b, HALF_H);
+        auto dst = StateOnly ? Bytes(left.b) : Bytes(right.b);
+        DataCopy(Gm<float>(dst)[row], b, HALF_H);
         Fence<HardEvent::MTE3_MTE2>(pipe);
         Fence<HardEvent::MTE3_V>(pipe);
     }
 }
 
-__aicore__ inline void Prefix(__gm__ ScanGroup& group, const __gm__ Links& links, Segment seg, int ticket)
+constexpr int LOCAL_LEVELS = 4;
+struct TreeLinks {
+    Links peers;
+    int root;
+    int previous;
+    int next;
+};
+
+struct TreeScratch {
+    Summary saved[LOCAL_LEVELS];
+    uint8_t down[LOCAL_LEVELS][2][LANE_BYTES];
+};
+static_assert((sizeof(ScanGroup) + sizeof(TreeScratch)) * MAX_GROUPS < (192ULL << 20));
+
+// A local parent is the rightmost leaf of the interval. Only that PE
+// consumes the incoming left subtree. Keep it through the root scan.
+__aicore__ inline void MergeLevel(__gm__ ScanGroup& group, __gm__ Summary& incoming,
+                                   int d, int left, int right, int ticket)
 {
-    // The final segment only receives its exclusive prefix. It never needs to
-    // build its own summary. The other segments form a scan of length N-1.
-    for (int d = 0; d < LEVELS; ++d) {
-        int left = links.left[d], right = links.right[d];
-        if (left < 0 && right < 0) {
-            continue;
-        }
-        if ASCEND_IS_AIV {
-            const int lane = GetSubBlockIdx();
-            int offset = lane * STATE_BYTES / 2;
-            auto* error = group.error[lane];
-            Exchange(group.slots[d][lane][0], Bytes(group.right.b) + offset, Bytes(group.left.b) + offset,
-                     left, right, ticket, error);
-            Exchange(group.slots[d][lane][1], Bytes(group.right.a) + offset, Bytes(group.left.a) + offset,
-                     left, right, ticket, error);
-        }
-        if (left >= 0) {
-            Compose(group);
-        }
+    if (left < 0 && right < 0) {
+        return;
     }
     if ASCEND_IS_AIV {
         const int lane = GetSubBlockIdx();
         int offset = lane * STATE_BYTES / 2;
-        // Keep the outgoing B live until the receiving PE has acknowledged it.
+        auto* error = group.error[lane];
+        Exchange(group.slots[d][lane][0], Bytes(group.right.b) + offset, Bytes(incoming.b) + offset,
+                 left, right, ticket, error);
+        Exchange(group.slots[d][lane][1], Bytes(group.right.a) + offset, Bytes(incoming.a) + offset,
+                 left, right, ticket, error);
+    }
+    if (left >= 0) {
+        Combine<false>(group, group.right, incoming);
+    }
+}
+
+__aicore__ inline void Shift(__gm__ ScanGroup& group, int previous, int next, int ticket)
+{
+    if ASCEND_IS_AIV {
+        const int lane = GetSubBlockIdx();
+        int offset = lane * STATE_BYTES / 2;
         Exchange(group.shift[lane], Bytes(group.right.b) + offset, Bytes(group.left.b) + offset,
-                 seg.from, seg.to, ticket, group.error[lane]);
-        if (seg.from < 0) {
+                 previous, next, ticket, group.error[lane]);
+        if (previous < 0) {
             CopyHalf(Bytes(group.left.b) + offset, Bytes(group.zeros) + offset);
+        }
+    }
+}
+
+__aicore__ inline void Prefix(__gm__ ScanGroup& group, const __gm__ Links& links, Segment seg, int ticket)
+{
+    for (int d = 0; d < LEVELS; ++d) {
+        MergeLevel(group, group.left, d, links.left[d], links.right[d], ticket);
+    }
+    Shift(group, seg.from, seg.to, ticket);
+}
+
+__aicore__ inline void TreePrefix(__gm__ ScanGroup& group, __gm__ TreeScratch& tree,
+                                  const __gm__ TreeLinks& links, int ticket)
+{
+    for (int d = 0; d < LOCAL_LEVELS; ++d) {
+        MergeLevel(group, tree.saved[d], d, links.peers.left[d], links.peers.right[d], ticket);
+    }
+    if (links.root) {
+        for (int d = LOCAL_LEVELS; d < LEVELS; ++d) {
+            MergeLevel(group, group.left, d, links.peers.left[d], links.peers.right[d], ticket);
+        }
+        Shift(group, links.previous, links.next, ticket);
+    }
+    // Reverse each local edge. The left child inherits the parent entry.
+    // The right child takes F_left(entry), with no further A multiplication.
+    for (int d = LOCAL_LEVELS - 1; d >= 0; --d) {
+        const int child = links.peers.left[d];
+        const int parent = links.peers.right[d];
+        if (parent < 0 && child < 0) {
+            continue;
+        }
+        if ASCEND_IS_AIV {
+            const int lane = GetSubBlockIdx();
+            auto entry = Bytes(group.left.b) + lane * STATE_BYTES / 2;
+            Exchange(tree.down[d][lane], entry, entry, parent, child, ticket, group.error[lane]);
+        }
+        if (child >= 0) {
+            Combine<true>(group, tree.saved[d], group.left);
         }
     }
 }
@@ -288,7 +346,7 @@ __aicore__ inline void Prefix(__gm__ ScanGroup& group, const __gm__ Links& links
 // then accumulate Aqk X in the same L0C and issue just one output Fixpipe.
 // The two vectors retain the FP32 state throughout this batch.
 __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int stride, int span,
-                              int count, bool carry)
+                              int count, bool carry, int offset = 0)
 {
     auto& s = group.cache;
     TPipe pipe;
@@ -297,14 +355,14 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
             int valid = span - tile * BT < BT ? span - tile * BT : BT;
             auto out = output + tile * BT * stride * 2;
             CrossCoreWaitFlag<2, PIPE_MTE2>(0);
-            Multiply<BT, K>(pipe, Bytes(s.w + tile * TILE), Bytes(s.shadow));
+            Multiply<BT, K>(pipe, Bytes(s.w + (tile + offset) * TILE), Bytes(s.shadow));
             Store<float, BT>(pipe, Bytes(s.product), BT);
             CrossCoreSetFlag<2, PIPE_FIX>(1);
-            Multiply<BT, K>(pipe, Bytes(s.qg + tile * TILE), Bytes(s.shadow));
+            Multiply<BT, K>(pipe, Bytes(s.qg + (tile + offset) * TILE), Bytes(s.shadow));
             CrossCoreWaitFlag<2, PIPE_MTE2>(2);
-            Multiply<BT, BT>(pipe, Bytes(s.aqk + tile * BT * BT), Bytes(s.x), false);
+            Multiply<BT, BT>(pipe, Bytes(s.aqk + (tile + offset) * BT * BT), Bytes(s.x), false);
             Store<bfloat16_t, BT>(pipe, out, valid, stride);
-            Multiply<K, BT, true>(pipe, Bytes(s.kg + tile * TILE), Bytes(s.x));
+            Multiply<K, BT, true>(pipe, Bytes(s.kg + (tile + offset) * TILE), Bytes(s.x));
             Store<float, K>(pipe, Bytes(s.delta), K);
             CrossCoreSetFlag<2, PIPE_FIX>(3);
         }
@@ -328,9 +386,9 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
             Fence<HardEvent::V_MTE3>(pipe);
             DataCopy(Gm<bfloat16_t>(Bytes(s.shadow))[row], tmp, HALF_H);
             CrossCoreSetFlag<2, PIPE_MTE3>(0);
-            DataCopy(u, Gm<bfloat16_t>(Bytes(s.u))[tile * TILE + tok], HALF_X);
+            DataCopy(u, Gm<bfloat16_t>(Bytes(s.u))[(tile + offset) * TILE + tok], HALF_X);
             int last = (tile + 1) * BT < span ? (tile + 1) * BT - 1 : span - 1;
-            DataCopy(decay, Gm<float>(Bytes(s.gk))[last * K + lane * K / 2], K / 2);
+            DataCopy(decay, Gm<float>(Bytes(s.gk))[(last + offset * BT) * K + lane * K / 2], K / 2);
             Fence<HardEvent::MTE2_V>(pipe);
             Cast(residual, u, RoundMode::CAST_NONE, HALF_X);
             CrossCoreWaitFlag<2, PIPE_MTE2>(1);
@@ -348,7 +406,7 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
                 PipeBarrier<PIPE_V>();
                 Duplicate(u[n], bfloat16_t(0), HALF_X - n);
                 Fence<HardEvent::V_MTE3>(pipe);
-                DataCopy(Gm<bfloat16_t>(Bytes(s.kg))[tile * TILE + tok + n], u[n], HALF_X - n);
+                DataCopy(Gm<bfloat16_t>(Bytes(s.kg))[(tile + offset) * TILE + tok + n], u[n], HALF_X - n);
             }
             Fence<HardEvent::V_MTE3>(pipe);
             DataCopy(Gm<bfloat16_t>(Bytes(s.x))[tok], u, HALF_X);
@@ -375,8 +433,104 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
     }
 }
 
+struct Inputs {
+    GM_ADDR q;
+    GM_ADDR k;
+    GM_ADDR v;
+    GM_ADDR gate;
+    GM_ADDR beta;
+    GM_ADDR aLog;
+};
+
 template<uint32_t Gate>
-__global__ __mix__(1, 2) void KdaC3(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k,
+__aicore__ inline void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, int span)
+{
+    const int count = (span + BT - 1) / BT;
+    KdaPrepare::PrepareKernelArgs a{};
+    Bind(a, group.cache, span);
+    a.tiling.gateMode = Gate;
+    a.tiling.totalChunks = count;
+    // For an even number of full chunks, reinterpret the
+    // two halves of this one head as independent work for
+    // the two AIVs. Both still use the same physical A_log.
+    if (span % (2 * BT) == 0) {
+        a.tiling.seqLen = span / 2;
+        a.tiling.totalChunks = count / 2;
+        a.tiling.qkHeadNum = a.tiling.valueHeadNum = 2;
+        a.tiling.headsPerPartition = 2;
+    }
+    a.q = src.q + pos * K * 2;
+    a.k = src.k + pos * K * 2;
+    a.v = src.v + pos * K * 2;
+    a.rawGate = src.gate + pos * K * 2;
+    a.beta = src.beta + pos * 2;
+    a.aLog = src.aLog + h * 4;
+    Prepare<Gate, true>(a);
+}
+
+// The host chooses one immutable cut per segment. Only a nonempty
+// prefix is summarized. Preserve its original entry for the final pass.
+template<uint32_t Gate>
+__aicore__ inline void RunCut(__gm__ ScanGroup& group, const Inputs& inputs, Segment seg,
+                              int h, int n, int heads, GM_ADDR output, int ticket, int tiles)
+{
+    const int len = seg.stop - seg.start;
+    const int capacity = CACHE_TILES * BT;
+    const bool resident = len <= capacity;
+    const int prefix = tiles * BT;
+    const int index = h * n + seg.start;
+    auto dst = output + (seg.start * heads + h) * K * 2;
+    if (resident) {
+        PrepareBatch<Gate>(group, inputs, h, index, len);
+    }
+    for (int start = 0; start < prefix; start += capacity) {
+        const int span = prefix - start < capacity ? prefix - start : capacity;
+        if (!resident) {
+            PrepareBatch<Gate>(group, inputs, h, index + start, span);
+        }
+        AdvanceSummary(group, start, span / BT, span);
+    }
+    for (int start = prefix; start < len; start += capacity) {
+        const int span = len - start < capacity ? len - start : capacity;
+        if (!resident) {
+            PrepareBatch<Gate>(group, inputs, h, index + start, span);
+        }
+        if (start == prefix) {
+            Shift(group, seg.from, -1, ticket);
+            if (prefix) {
+                if ASCEND_IS_AIV {
+                    int offset = GetSubBlockIdx() * STATE_BYTES / 2;
+                    CopyHalf(Bytes(group.left.a) + offset, Bytes(group.left.b) + offset);
+                }
+                Combine<true>(group, group.right, group.left);
+            }
+        }
+        Finish(group, dst + start * heads * K * 2, heads * K, span, (span + BT - 1) / BT,
+               start + span < len || seg.to >= 0, resident ? tiles : 0);
+    }
+    if ASCEND_IS_AIV {
+        const int lane = GetSubBlockIdx();
+        int offset = lane * STATE_BYTES / 2;
+        auto state = Bytes(group.left.b) + offset;
+        if (seg.to >= 0) {
+            Exchange(group.shift[lane], state, state, -1, seg.to, ticket, group.error[lane]);
+        }
+        // The outgoing state is acknowledged before its local slot is reused.
+        if (prefix) {
+            CopyHalf(state, Bytes(group.left.a) + offset);
+        }
+    }
+    for (int start = 0; start < prefix; start += capacity) {
+        const int span = prefix - start < capacity ? prefix - start : capacity;
+        if (!resident) {
+            PrepareBatch<Gate>(group, inputs, h, index + start, span);
+        }
+        Finish(group, dst + start * heads * K * 2, heads * K, span, span / BT, start + span < prefix);
+    }
+}
+
+template<uint32_t Gate, int TreeGroups = 0, bool Cut = false>
+__global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k,
                                    GM_ADDR v, GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output,
                                    GM_ADDR meta, int epoch, int groups)
 {
@@ -388,7 +542,7 @@ __global__ __mix__(1, 2) void KdaC3(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_
         worker /= GetSubBlockNum();
     }
     auto& group = reinterpret_cast<__gm__ ScanGroup*>(arena)[worker];
-    auto& cache = group.cache;
+    Inputs inputs{q, k, v, gate, beta, aLog};
     const int n = view.tokens, heads = view.heads;
     for (int h = worker; h < heads; h += groups) {
         const int ticket = (epoch - 1) * 128 + h + 1;
@@ -396,41 +550,33 @@ __global__ __mix__(1, 2) void KdaC3(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_
             const auto& desc = view.parts[i];
             Segment seg{desc.start, desc.stop, desc.from, desc.to, desc.part};
             const int len = seg.stop - seg.start;
-            // An ordered contiguous segment sends one summary at most. Endpoints
-            // with no successor can skip both A and B construction altogether.
+            if constexpr (Cut) {
+                const auto cuts = reinterpret_cast<__gm__ int32_t*>(meta + sizeof(View));
+                RunCut<Gate>(group, inputs, seg, h, n, heads, output, ticket, cuts[i]);
+                continue;
+            }
+            // Every participating leaf of the local tree contributes a summary.
+            const bool summarize = seg.to >= 0 || (TreeGroups != 0 && seg.from >= 0);
             // On long segments using summaries, recompute only
             // Prepare (not the state or output) when the full cache does not fit.
-            for (int pass = seg.to >= 0 ? 0 : 1; pass <= 1; ++pass) {
+            for (int pass = summarize ? 0 : 1; pass <= 1; ++pass) {
                 for (int start = 0; start < len; start += CACHE_TILES * BT) {
                     const int span = len - start < CACHE_TILES * BT ? len - start : CACHE_TILES * BT;
                     const int count = (span + BT - 1) / BT;
                     // Prepare does not read H. The last PE works on its own
                     // first batch before waiting for its exclusive prefix.
-                    if (pass == 0 || seg.to < 0 || len > CACHE_TILES * BT) {
-                        KdaPrepare::PrepareKernelArgs a{};
-                        Bind(a, cache, span);
-                        a.tiling.gateMode = Gate;
-                        a.tiling.totalChunks = count;
-                        // For an even number of full chunks, reinterpret the
-                        // two halves of this one head as independent work for
-                        // the two AIVs. Both still use the same physical A_log.
-                        if (span % (2 * BT) == 0) {
-                            a.tiling.seqLen = span / 2;
-                            a.tiling.totalChunks = count / 2;
-                            a.tiling.qkHeadNum = a.tiling.valueHeadNum = 2;
-                            a.tiling.headsPerPartition = 2;
-                        }
-                        const int pos = h * n + seg.start + start;
-                        a.q = q + pos * K * 2;
-                        a.k = k + pos * K * 2;
-                        a.v = v + pos * K * 2;
-                        a.rawGate = gate + pos * K * 2;
-                        a.beta = beta + pos * 2;
-                        a.aLog = aLog + h * 4;
-                        Prepare<Gate, true>(a);
+                    if (pass == 0 || !summarize || len > CACHE_TILES * BT) {
+                        PrepareBatch<Gate>(group, inputs, h, h * n + seg.start + start, span);
                     }
                     if (pass == 1 && start == 0) {
-                        Prefix(group, links[i], seg, ticket);
+                        if constexpr (TreeGroups > 0) {
+                            auto* extra = reinterpret_cast<__gm__ TreeScratch*>(
+                                arena + sizeof(ScanGroup) * TreeGroups);
+                            auto* nodes = reinterpret_cast<__gm__ TreeLinks*>(meta + sizeof(View));
+                            TreePrefix(group, extra[worker], nodes[i], ticket);
+                        } else {
+                            Prefix(group, links[i], seg, ticket);
+                        }
                     }
                     if (pass == 0) {
                         AdvanceSummary(group, start, count, span);

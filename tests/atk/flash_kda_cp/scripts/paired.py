@@ -14,7 +14,7 @@ from fla_npu.ops import ascendc as ops
 
 from _kda_cp_plan import build_plan
 from matrix import cases, g0_npu_inputs
-from scan_links import scan_links
+from scan_links import fixed_cuts, scan_links, tree_links
 
 
 def baseline(inputs, case, rank):
@@ -53,7 +53,9 @@ def check(rc):
 class Bridge:
     """One device and one stream. The input tensors are owned by the caller."""
 
-    def __init__(self, rank, world, scan):
+    def __init__(self, rank, world, scan, hosts_by_pe=None, cut=None):
+        self.cut = cut
+        self.hosts_by_pe = hosts_by_pe
         self.scan = scan
         self.rank, self.world = rank, world
         self.lib = ct.CDLL(os.environ["KDA_BRIDGE"])
@@ -64,10 +66,11 @@ class Bridge:
 
     def view(self, case, device):
         n, heads = case["tokens"], case["heads"]
-        key = (tuple(case["cu_seqlens"]), heads, n, case["partition_layout"], case["gate"])
+        key = (tuple(case["cu_seqlens"]), heads, n, case["partition_layout"], case["gate"],
+               self.world, self.hosts_by_pe, self.scan, self.cut)
         meta = self.cache.get(key)
         if meta is None:
-            plan = build_plan(key[0], range(self.world), layout=key[3])
+            plan = build_plan(key[0], range(self.world), layout=key[3], hosts_by_pe=self.hosts_by_pe)
             part = plan.partitions[self.rank]
             if len(part.segments) > 64 or part.cu_seqlens[-1] != n:
                 raise ValueError("invalid local partition")
@@ -80,7 +83,11 @@ class Bridge:
                              chain[j+1].rank if j+1 < len(chain) else -1,
                              int(i >= part.front_num_seqs)])
             data.extend([0] * (323 - len(data)))
-            if self.scan:
+            if self.scan == 3:
+                data.extend(fixed_cuts(plan, self.rank, self.cut))
+            elif self.scan == 2:
+                data.extend(tree_links(plan, self.rank))
+            elif self.scan:
                 data.extend(scan_links(plan, self.rank))
             meta = torch.tensor(data, dtype=torch.int32, device=device)
             self.cache[key] = meta
@@ -120,11 +127,21 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--select", nargs="+", type=int, required=True)
     parser.add_argument("--repeat", type=int, default=3)
-    parser.add_argument("--scan", action="store_true")
+    strategy = parser.add_mutually_exclusive_group()
+    strategy.add_argument("--scan", action="store_const", dest="scan", const=1, default=0)
+    strategy.add_argument("--tree", action="store_const", dest="scan", const=2)
+    strategy.add_argument("--cut", type=int, choices=range(4), help="Fixed prefix in quarters")
+    parser.add_argument("--hosts-by-pe", type=int, nargs="+",
+                        help="Physical host index of each SHMEM PE in launcher order")
     parser.add_argument("--gate", choices=("G0", "G6"), default="G0")
     parser.add_argument("--suite", choices=("main", "extended", "16k"), default="main")
     args = parser.parse_args()
     rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
+    if args.cut is not None:
+        args.scan = 3
+    topology = tuple(args.hosts_by_pe) if args.hosts_by_pe else None
+    if args.scan == 2 and (not topology or len(topology) != world or min(topology) < 0):
+        parser.error("tree benchmark requires one nonnegative host index per PE")
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     print("start", rank, world, ops.__file__, flush=True)
     dist.init_process_group(backend="hccl")
@@ -132,7 +149,7 @@ def main():
     # Prime the process group only. Neither path's KDA operators nor plans run here.
     dist.barrier()
     torch.npu.synchronize()
-    fused = Bridge(rank, world, args.scan)
+    fused = Bridge(rank, world, args.scan, topology, args.cut)
     sync = ct.CDLL("libascendcl.so").aclrtSynchronizeDeviceWithTimeout
     sync.argtypes = [ct.c_int32]
     matrix = list(cases(args.suite))
@@ -140,7 +157,6 @@ def main():
         case = matrix[index]
         if world != case["cp"]:
             raise ValueError("the selected case belongs to another CP group")
-        print("case", index, case, flush=True)
         inputs = g0_npu_inputs(case, rank)
         if args.gate == "G6":
             import math
@@ -148,6 +164,7 @@ def main():
             prob = -math.log(0.9999) / 5
             inputs[3].fill_(math.log(prob / (1-prob)))
             case = dict(case, gate=args.gate)
+        print("case", index, case, flush=True)
         fingerprint = digest(inputs)
         first = {}
         for iteration in range(args.repeat + 1):
@@ -172,7 +189,9 @@ def main():
                 first = current
             a, b = (outputs[name].float() for name in ("base", "fused"))
             delta = b - a
-            row = dict(index=index, suite=args.suite, gate=args.gate, scan=args.scan, rank=rank, iteration=iteration, order=[v for v, _ in pair],
+            row = dict(index=index, suite=args.suite, gate=args.gate, scan=args.scan, cut=args.cut,
+                       heads=case["heads"], tokens=case["tokens"], layout=case["layout"],
+                       rank=rank, iteration=iteration, order=[v for v, _ in pair],
                        inputs=fingerprint, outputs=current, stable=current == first,
                        abs_max=delta.abs().max().item(), l2_diff=delta.norm().item(),
                        l2_base=a.norm().item(), finite=bool(torch.isfinite(delta).all()))

@@ -108,7 +108,7 @@ def rows(root, world, host_only=False):
             if data["rank"] != rank or not data["finite"] or not data["stable"]:
                 raise ValueError(f"invalid output {data}")
             index, iteration = data["index"], data["iteration"]
-            metadata.add((data["suite"], data["gate"], data["scan"]))
+            metadata.add((data["suite"], data["gate"], data["scan"], data.get("cut")))
             expected = ["base", "fused"] if iteration % 2 == 0 else ["fused", "base"]
             if data["order"] != expected:
                 raise ValueError("unexpected dispatch order")
@@ -147,6 +147,12 @@ def report(root, world, host_only=False):
         if iters != list(range(len(iters))) or len(iters) < 2:
             raise ValueError("incomplete rounds")
         result = {"index": i, "world": world}
+        for field in ("heads", "tokens", "layout"):
+            values = {r.get(field) for j in iters for r in measurements[i, j, "base"].values()}
+            if len(values) > 1:
+                raise ValueError(f"inconsistent {field} in the same case")
+            if None not in values:
+                result[field], = values
         for name in ("base", "fused"):
             group = [list(measurements[i, j, name].values()) for j in iters]
             for rank in range(world):

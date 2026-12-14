@@ -11,11 +11,13 @@ export REPO="$PWD"
 export PYTHONPATH="$REPO/torch_custom/fla_npu/fla_npu:${PYTHONPATH:-}"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 scripts="$REPO/tests/atk/flash_kda_cp/scripts"
-python -m pytest -q "$scripts/test_scan.py"
+python -m pytest -q "$scripts"/test*.py
 python "$scripts/matrix.py" main
 python "$scripts/matrix.py" 16k
 python "$scripts/matrix.py" extended
 ```
+
+三套性能矩阵仅使用 HV 32、64、96。主表共 54 例，扩展表共 72 例，16K 专项共 18 例。下标从零开始，每套独立编号，依次按 CP、HV、长度、dense / packed 排列。历史用例须用形状和布局关联，不直接使用旧下标。
 
 `matrix.py` 的 G0 构造器使用原始 Rank 级 NPU 随机数顺序和种子。主矩阵的 packed 边界为总长的 0、1/16、3/16、13/16 和 1。开发期 `device_case.py` 使用可跨设备复现的 CPU 全序列输入，packed 烟测包含首尾短序列。两者不能混算。
 
@@ -59,7 +61,7 @@ python "$scripts/device_case.py" compare case --world 2 --tokens 100 --gate G6
 - 生成、对比时保持形状、布局、PE 置换及门控选项相同。可用 `--world 8 --heads 28 --tokens 130 --layout zigzag --packed --reverse --gate G7` 覆盖余头和折返点。直接程序连续调用三次，保存最后一次的全部有效输出、入口和末态。比较脚本严格检查同序列交接的 FP32 位模式与重置，输出各项误差，不据此替代 ATK。
 - 采集时在每个 PE 的程序前加 `msprof --output="$PROFILE"` 并分别指定独立输出位置。按每次发射的 Task Duration(us) 统计，初始化、分配和释放不能并入 Kernel 耗时。端到端对照按下节另行执行。
 
-## C3 与三段式 CP 配对采集
+## 单 Kernel 与三段式 CP 配对采集
 
 使用同一 CANN、PyTorch 和 SHMEM 版本。为基线单独编译固定提交的五个算子，确保 `fla_npu.ops.ascendc`、OPP 和 op_api 来自同一份构建。把源码中的 `torch_custom/fla_npu/fla_npu` 加入 Python 搜索路径以加载私有计划模块。指定 `SHMEM_ROOT` 后，在独立构建目录运行以下命令。
 
@@ -69,11 +71,20 @@ export KDA_BRIDGE="$PWD/libkda_cp.so"
 scripts="$repo/tests/atk/flash_kda_cp/scripts"
 ```
 
-每个 Rank 单独设置 `RANK`、`LOCAL_RANK`、`WORLD_SIZE`、`MASTER_ADDR`、`MASTER_PORT` 和 SHMEM 的 `BOOTSTRAP`，各 Rank 在同一结果目录下写入不同文件。以下示例要求已经启动完整的 128 个进程，且每个进程绑定不同的物理卡。扩展表 CP128 的下标为 180 至 239，可按头数分成每批 6 例。主表 CP2、CP4、CP8 分别取 0～59、60～119、120～179，改用 `--suite main`。
+桥接库只供测试，构建和运行必须选用同一种策略。下表中的选项只作用于测试脚本。
+
+| 路径 | 编译时 TEST_SCAN | 运行时选项 |
+| --- | ---: | --- |
+| 真实状态交接 | 0 | 无 |
+| 固定切点 | 3 | `--cut 0`、`--cut 1`、`--cut 2` 或 `--cut 3` |
+| 分层扫描 | 2 | `--tree --hosts-by-pe` 后按 PE 逐项列出实际主机编号 |
+| 递归倍增 | 1 | `--scan` |
+
+每个 Rank 单独设置 `RANK`、`LOCAL_RANK`、`WORLD_SIZE`、`MASTER_ADDR`、`MASTER_PORT` 和 SHMEM 的 `BOOTSTRAP`，各 Rank 在同一结果目录下写入不同文件。以下示例要求已经启动完整的 128 个进程，且每个进程绑定不同的物理卡。扩展表 CP128 的下标为 54 至 71，可按头数分成每批 6 例。主表 CP2、CP4、CP8 分别取 0～17、18～35、36～53，改用 `--suite main`。
 
 ```bash
 msprof --output="profile$RANK" python -u "$scripts/paired.py" \
-    --suite extended --scan --select 180 181 182 183 184 185 --repeat 3 >"rank$RANK" 2>&1
+    --suite extended --scan --select 54 55 56 57 58 59 --repeat 5 >"rank$RANK" 2>&1
 # 所有 Rank 完成后汇总
 python "$scripts/paired_report.py" . 128
 python "$scripts/paired_report.py" . 128 --host-only
