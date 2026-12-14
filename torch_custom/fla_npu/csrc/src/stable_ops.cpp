@@ -38,6 +38,7 @@
 #include "stable_chunk_kda_fwd.cpp"
 #include "stable_chunk_kda_fwd_finalize.cpp"
 #include "stable_chunk_kda_fwd_prepare.cpp"
+#include "stable_flash_kda_cp_fwd.cpp"
 #include "stable_chunk_local_cumsum.cpp"
 #include "stable_chunk_scaled_dot_kkt.cpp"
 #include "stable_fast_gelu_custom.cpp"
@@ -108,6 +109,10 @@ static void register_schemas(StableLibrary& m) {
   m.def(kSchema_chunk_kda_fwd);
   m.def(kSchema_chunk_kda_fwd_finalize);
   m.def(kSchema_chunk_kda_fwd_prepare);
+  m.def(kSchema_flash_kda_cp_fwd);
+  m.def(kSchema_flash_kda_cp_prime);
+  m.def(kSchema_flash_kda_cp_bnsd);
+  m.def(kSchema_flash_kda_cp_bnsd_checked);
   m.def(kSchema_chunk_bwd_dv_local);
   m.def(kSchema_chunk_local_cumsum);
   m.def(kSchema_chunk_scaled_dot_kkt);
@@ -164,6 +169,10 @@ static void register_implementations(StableLibrary& m) {
   m.impl("npu_chunk_kda_fwd_finalize",
          &fla_npu_stable::stable::boxed_adapter<
              run_npu_chunk_kda_fwd_finalize>);
+  m.impl("npu_flash_kda_cp_prime", &fla_npu_stable::stable::boxed_adapter<run_npu_flash_kda_cp_prime>);
+  m.impl("npu_flash_kda_cp_bnsd", &boxed_kcp_bnsd<false>);
+  m.impl("npu_flash_kda_cp_bnsd_checked", &boxed_kcp_bnsd<true>);
+  m.impl("npu_flash_kda_cp_fwd", &fla_npu_stable::stable::boxed_adapter<run_npu_flash_kda_cp_fwd>);
   m.impl("npu_chunk_kda_fwd_prepare",
          &fla_npu_stable::stable::boxed_adapter<
              run_npu_chunk_kda_fwd_prepare>);
