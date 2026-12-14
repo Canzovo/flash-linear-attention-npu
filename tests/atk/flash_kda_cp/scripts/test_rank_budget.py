@@ -34,6 +34,25 @@ def test_rank_first_and_strict_budget():
     assert result["shortfall_us"] == Decimal("2.5")
 
 
+def test_slowest_host_and_device_on_different_ranks():
+    result = inspect_case(reversed(list(sample())), 2, 2)
+    assert result["slowest_ranks"] == "1 0"
+    assert result["slowest_host_us"] == "13 12"
+    assert result["same_rank_device_us"] == "9 11"
+    assert result["same_rank_gap_us"] == "4 1"
+    assert result["median_same_rank_gap_us"] == Decimal("2.5")
+
+
+def test_slowest_ties_are_deterministic_and_gaps_are_signed():
+    rows = list(sample())
+    for row in rows:
+        if row["round"] == 1 and row["variant"] == "fused":
+            row["duration_us"] = "9.5"
+    result = inspect_case(reversed(rows), 2, 2)
+    assert result["slowest_ranks"] == "0 0"
+    assert result["same_rank_gap_us"] == "-0.5 1"
+
+
 @pytest.mark.parametrize("edit", [
     dict(rank=2), dict(round=-1), dict(variant="x"), dict(duration_us="NaN"),
     dict(device_us="-1"), dict(kernel="0"), dict(tasks=2),

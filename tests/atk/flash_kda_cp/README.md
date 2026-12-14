@@ -111,6 +111,12 @@ python "$scripts/suite_report.py" --suite extended --worlds 128 --out "$OUT" "$B
 
 脚本逐例复核 Rank 数量、形状、布局、策略、同一 Rank 的输入输出哈希和计时区间。每轮取最慢 Rank，随后按各路中位数计算加速比。用例遗漏或跨批次重复均终止汇总。没有完整设备任务的批次只保留端到端结果。汇总同时生成未达两倍的用例、退化用例和逐调用压缩 CSV。
 
+## 最慢 Rank 和预算核对
+
+将逐例 `coverage.csv` 及同批次的逐卡任务 `tasks/<sample>.csv.gz` 放在同一实验目录，执行 `python "$scripts/rank_budget.py" "$OUT"`。所有时长以 us 为单位。每个形状先用三段式各轮最慢 Rank 的时长中位数计算 2× 的时间上限。首次调用不参与中位数。计时缺失、Rank 重复、融合发射多次或报告与实际时长不一致时停止汇总。
+
+`rank_budget.csv` 的 `slowest_ranks`、`slowest_host_us`、`same_rank_device_us` 和 `same_rank_gap_us` 按热轮对应，保留每轮最慢 Rank 及其同卡设备时长和差值。并列时采用较小的 Rank。`median_same_rank_gap_us` 先计算同卡差值再取中位数。该差值可能含发射和等待等开销，无法单独测量计划查询成本。
+
 ## C1 与 C3 缓存复访
 
 使用同一个桥接库配置、相同 PE 映射和相同切点，对比两个独立构建。每个 PE 独立写记录，运行环境设置同配对测试。C1 按四分之一为单位传入切点，并对独立发送段优先排序。省略 `--cut` 时使用原有 C3 检查。C1 的零切点需要显式传入 `--cut 0`。

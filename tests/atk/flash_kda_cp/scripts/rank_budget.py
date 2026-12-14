@@ -44,6 +44,16 @@ def inspect_case(rows, world, rounds):
         result[label + "_ranks_over"] = median(counts)
         result[label + "_rounds_over"] = sum(p > target for p in peaks)
         result[label + "_counts"] = " ".join(map(str, counts))
+    # Pick the lowest rank on ties. Keep the per-round pairs, including
+    # any signed measurement gap, to distinguish them from device maxima.
+    slowest = [max(range(world), key=lambda r: step[r][0]) for step in group]
+    pairs = [step[r] for step, r in zip(group, slowest)]
+    gaps = [host - device for host, device in pairs]
+    result["slowest_ranks"] = " ".join(map(str, slowest))
+    result["slowest_host_us"] = " ".join(str(x[0]) for x in pairs)
+    result["same_rank_device_us"] = " ".join(str(x[1]) for x in pairs)
+    result["same_rank_gap_us"] = " ".join(map(str, gaps))
+    result["median_same_rank_gap_us"] = median(gaps)
     result["shortfall_us"] = max(Decimal(0), result["host_us"] - target)
     return result
 
