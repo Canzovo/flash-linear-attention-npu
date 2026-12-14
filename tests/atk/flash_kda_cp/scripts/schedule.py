@@ -4,7 +4,9 @@
 Supply one validated calibration for a fixed SoC, gate, dtype, version and
 topology. Stage latencies are *elapsed* microseconds for a complete head wave,
 including overlapping pipes, launch skew within the wave and cache policy.
-Link latencies include ready and acknowledgement. No calibration is bundled.
+Blocking link latencies include ready and acknowledgement. Deferred sends use
+separate timings for the put, receiver and returned acknowledgement. No calibration
+is bundled.
 """
 from dataclasses import dataclass
 from decimal import Decimal
@@ -18,6 +20,7 @@ class Candidate:
     quarter: int = 0
     workers: int = 0  # zero uses the caller's available core count
     helpers: int = 0
+    state_slots: int = 0  # zero uses the original blocking handoff
 
     def __post_init__(self):
         if self.kind not in {"C0", "C1", "C2", "C3"}:
@@ -30,6 +33,10 @@ class Candidate:
             raise ValueError("invalid helper count")
         if self.helpers and (self.kind not in ("C1", "C2", "C3") or self.workers != 16):
             raise ValueError("four helpers require 16 workers and a cached kernel")
+        if type(self.state_slots) is not int or self.state_slots not in (0, 2, 3, 4):
+            raise ValueError("invalid state ring depth")
+        if self.state_slots and self.kind not in ("C1", "C3"):
+            raise ValueError("state rings require C1 or C3")
 
 
 @dataclass(frozen=True)
@@ -66,6 +73,67 @@ def _latency(table, key):
     return value
 
 
+@dataclass(frozen=True)
+class LinkTiming:
+    """Microseconds. Send through Ready, receiver acquisition, then Ack propagation.
+
+    Acquisition includes copying H for a shift. A doubling receiver consumes
+    the two incoming matrices in place, so its compose cost is charged separately.
+    """
+    send: float
+    receive: float
+    ack: float
+
+    def __post_init__(self):
+        if not all(isfinite(t) and t >= 0 for t in (self.send, self.receive, self.ack)):
+            raise ValueError("invalid deferred link timing")
+
+
+class _Window:
+    """One sequence. Logical ranks keep private progress across head waves."""
+
+    def __init__(self, depth, pes, links):
+        self.depth = depth
+        self.pes = pes
+        self.links = links
+        self.release = {}
+        self.drain = 0.0
+        self.wave = 0
+
+    def send(self, source, target, matrices, active, at):
+        # Summary channels have one slot per distance. The final H shift
+        # has a separate ring even when it uses the very same pair of PEs.
+        slot = self.wave % self.depth if matrices == 1 else 0
+        edge = self.pes[source], self.pes[target], matrices
+        key = (*edge, active, "deferred")
+        timing = self.links.get(key)
+        if not isinstance(timing, LinkTiming):
+            raise Uncalibrated(key)
+        lease = (*edge, slot)
+        ready = max(at, self.release.get(lease, 0.0)) + timing.send
+        return ready, timing, lease
+
+    def consume(self, message, at, compose=0):
+        ready, timing, lease = message
+        done = max(at, ready) + timing.receive + compose
+        self.release[lease] = done + timing.ack
+        self.drain = max(self.drain, self.release[lease])
+        return done
+
+    def exchange(self, clock, edges, matrices, active, compose=0):
+        # Issue *all* puts using pre-merge timestamps. Do not let the
+        # destination forward its new prefix in the same doubling round.
+        result = clock.copy()
+        messages = {}
+        for source, target in edges:
+            message = self.send(source, target, matrices, active, clock[source])
+            result[source] = message[0]
+            messages[target] = message
+        for target, message in messages.items():
+            result[target] = self.consume(message, result[target], compose)
+        return result
+
+
 def prepare_suffix(tokens, segments, cache_tiles=128):
     """Return the helper's token count, matching two-lane Prepare in KdaCpScan."""
     if cache_tiles not in (64, 128):
@@ -83,7 +151,7 @@ def prepare_front(tokens, segments, cache_tiles=128):
     return tokens // (8 * 128) * 128
 
 
-def _wave(chain, runs, pes, variant, active, stages, links, available, assisted):
+def _wave(chain, runs, pes, variant, active, stages, links, available, assisted, window=None):
     def cost(stage, length=0):
         return _latency(stages, (stage, length, active))
 
@@ -108,6 +176,7 @@ def _wave(chain, runs, pes, variant, active, stages, links, available, assisted)
     if direct:
         done = []
         sent = 0
+        message = None
         for i, size in enumerate(sizes):
             cut = chain[i].chunks * variant.quarter // 4 * 64 if 0 < i < n-1 else 0
             prep = "direct_prepare" if variant.kind == "C0" else "cut_prepare"
@@ -118,11 +187,17 @@ def _wave(chain, runs, pes, variant, active, stages, links, available, assisted)
                 at += cost("summary", cut)
             # Previous rank can be in flight while this rank prepares.
             if i:
-                at = max(sent, at) + transfer(i-1, i)
-                done[i-1] += at - sent
+                if window is None:
+                    at = max(sent, at) + transfer(i-1, i)
+                    done[i-1] += at - sent
+                else:
+                    at = window.consume(message, at)
             if cut:
                 at += cost("apply")
             sent = at + cost("direct_finish" if variant.kind == "C0" else "finish", size-cut)
+            if window is not None and i + 1 < n:
+                message = window.send(i, i+1, 1, active, sent)
+                sent = message[0]
             done.append(sent + (cost("replay", cut) if cut else 0))
         return done
 
@@ -154,11 +229,15 @@ def _wave(chain, runs, pes, variant, active, stages, links, available, assisted)
     distance = 1
     while distance < len(scan):
         edges = list(zip(scan, scan[distance:]))
-        clock = exchange(clock, edges, 2)
-        for _, b in edges:
-            clock[b] += cost("compose")
+        if window is None:
+            clock = exchange(clock, edges, 2)
+            for _, b in edges:
+                clock[b] += cost("compose")
+        else:
+            clock = window.exchange(clock, edges, 2, active, cost("compose"))
         distance *= 2
-    clock = exchange(clock, zip(roots, roots[1:]), 1)
+    shifts = zip(roots, roots[1:])
+    clock = exchange(clock, shifts, 1) if window is None else window.exchange(clock, shifts, 1, active)
     for edges in reversed(levels):
         clock = exchange(clock, ((b, a) for a, b in edges), 1)
         for _, b in edges:
@@ -189,17 +268,26 @@ def select(plan, seq, heads, cores, stages, links, evidence, incumbent, budget=2
             if not any(assisted):
                 continue
         done = [0.0] * len(chain)
+        window = None
+        if candidate.state_slots:
+            window = _Window(candidate.state_slots, [plan.rank_to_pe[s.rank] for s in chain], links)
         try:
             for start in range(0, heads, workers):
                 modes = following if start and candidate.helpers else assisted
                 done = _wave(chain, plan.groups[seq], plan.rank_to_pe, candidate,
-                             min(workers, heads-start), stages, links, done, modes)
+                             min(workers, heads-start), stages, links, done, modes, window)
+                if window is not None:
+                    window.wave += 1
         except Uncalibrated:
             continue
-        scores[candidate] = max(done)
+        scores[candidate] = max(max(done), window.drain) if window is not None else max(done)
     if not scores:
         raise Uncalibrated("no eligible, fully calibrated path")
-    best = min(scores, key=lambda c: (scores[c], c != incumbent, c.kind, c.quarter, c.workers, c.helpers))
+
+    def priority(c):
+        return (scores[c], c != incumbent, c.kind, c.quarter, c.workers, c.helpers, c.state_slots)
+
+    best = min(scores, key=priority)
     if incumbent in scores and scores[best] > 0.98 * scores[incumbent]:
         best = incumbent
     return best, scores
