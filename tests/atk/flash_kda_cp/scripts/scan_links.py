@@ -69,7 +69,7 @@ def tree_links(plan, rank):
 
 def fixed_cuts(plan, rank, quarter):
     """Only interior segments can expedite a handoff by applying a summary."""
-    if plan.layout != "contiguous" or quarter not in range(4):
+    if quarter not in range(4):
         raise ValueError("invalid fixed cut")
     cuts = []
     for seg in plan.partitions[rank].segments:

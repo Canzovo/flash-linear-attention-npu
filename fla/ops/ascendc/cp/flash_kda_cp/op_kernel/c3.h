@@ -468,6 +468,29 @@ __aicore__ inline void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, 
     Prepare<Gate, true>(a);
 }
 
+// Cut mode never performs a doubling exchange. Reuse its unused symmetric
+// slots for the return half of Zigzag and for the local turn, respectively.
+// The saved turn must outlive prefix replay and the next segment's summary.
+__aicore__ inline void CutTransfer(__gm__ ScanGroup& group, Segment seg, int ticket, bool receive)
+{
+    const int lane = GetSubBlockIdx();
+    const int peer = receive ? seg.from : seg.to;
+    const int offset = lane * STATE_BYTES / 2;
+    auto state = Bytes(group.left.b) + offset;
+    if (peer < 0) {
+        if (receive) {
+            CopyHalf(state, Bytes(group.zeros) + offset);
+        }
+    } else if (peer == aclshmem_my_pe()) {
+        auto local = group.slots[1][lane][0];
+        CopyHalf(receive ? state : local, receive ? local : state);
+    } else {
+        auto channel = seg.part ? group.slots[0][lane][0] : group.shift[lane];
+        Exchange(channel, state, state, receive ? peer : -1, receive ? -1 : peer,
+                 ticket, group.error[lane]);
+    }
+}
+
 // The host chooses one immutable cut per segment. Only a nonempty
 // prefix is summarized. Preserve its original entry for the final pass.
 template<uint32_t Gate>
@@ -496,7 +519,9 @@ __aicore__ inline void RunCut(__gm__ ScanGroup& group, const Inputs& inputs, Seg
             PrepareBatch<Gate>(group, inputs, h, index + start, span);
         }
         if (start == prefix) {
-            Shift(group, seg.from, -1, ticket);
+            if ASCEND_IS_AIV {
+                CutTransfer(group, seg, ticket, true);
+            }
             if (prefix) {
                 if ASCEND_IS_AIV {
                     int offset = GetSubBlockIdx() * STATE_BYTES / 2;
@@ -512,9 +537,7 @@ __aicore__ inline void RunCut(__gm__ ScanGroup& group, const Inputs& inputs, Seg
         const int lane = GetSubBlockIdx();
         int offset = lane * STATE_BYTES / 2;
         auto state = Bytes(group.left.b) + offset;
-        if (seg.to >= 0) {
-            Exchange(group.shift[lane], state, state, -1, seg.to, ticket, group.error[lane]);
-        }
+        CutTransfer(group, seg, ticket, false);
         // The outgoing state is acknowledged before its local slot is reused.
         if (prefix) {
             CopyHalf(state, Bytes(group.left.a) + offset);

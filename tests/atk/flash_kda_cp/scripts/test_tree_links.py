@@ -83,3 +83,12 @@ def test_fixed_positions():
         assert max(segment.cuts()) * 64 < n
     with pytest.raises(ValueError):
         fixed_cuts(plan, 1, 4)
+
+
+def test_cut_turn():
+    plan = build_plan((0, 4*512), (3, 2, 1, 0), layout="zigzag")
+    assert fixed_cuts(plan, 0, 3) == [0, 0]
+    assert fixed_cuts(plan, 3, 3) == [3, 3]
+    # A packed reset at the turn breaks the physical self-edge.
+    plan = build_plan((0, 1024, 2048), (3, 2, 1, 0), layout="zigzag")
+    assert fixed_cuts(plan, 3, 3) == [0, 0]

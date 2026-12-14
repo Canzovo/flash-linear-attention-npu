@@ -53,7 +53,10 @@ def check(rc):
 class Bridge:
     """One device and one stream. The input tensors are owned by the caller."""
 
-    def __init__(self, rank, world, scan, hosts_by_pe=None, cut=None):
+    def __init__(self, rank, world, scan, hosts_by_pe=None, cut=None, rank_to_pe=None):
+        self.rank_to_pe = tuple(range(world)) if rank_to_pe is None else tuple(rank_to_pe)
+        if sorted(self.rank_to_pe) != list(range(world)):
+            raise ValueError("invalid SHMEM PE mapping")
         self.cut = cut
         self.hosts_by_pe = hosts_by_pe
         self.scan = scan
@@ -61,16 +64,16 @@ class Bridge:
         self.lib = ct.CDLL(os.environ["KDA_BRIDGE"])
         self.lib.kda_init.argtypes = [ct.c_int, ct.c_int, ct.c_char_p]
         self.lib.kda_forward.argtypes = [ct.c_void_p, ct.c_int, ct.c_uint32, ct.c_uint32] + [ct.c_void_p] * 8
-        check(self.lib.kda_init(rank, world, os.environ["BOOTSTRAP"].encode()))
+        check(self.lib.kda_init(self.rank_to_pe[rank], world, os.environ["BOOTSTRAP"].encode()))
         self.cache = {}
 
     def view(self, case, device):
         n, heads = case["tokens"], case["heads"]
         key = (tuple(case["cu_seqlens"]), heads, n, case["partition_layout"], case["gate"],
-               self.world, self.hosts_by_pe, self.scan, self.cut)
+               self.rank_to_pe, self.hosts_by_pe, self.scan, self.cut)
         meta = self.cache.get(key)
         if meta is None:
-            plan = build_plan(key[0], range(self.world), layout=key[3], hosts_by_pe=self.hosts_by_pe)
+            plan = build_plan(key[0], self.rank_to_pe, layout=key[3], hosts_by_pe=self.hosts_by_pe)
             part = plan.partitions[self.rank]
             if len(part.segments) > 64 or part.cu_seqlens[-1] != n:
                 raise ValueError("invalid local partition")
@@ -79,8 +82,8 @@ class Bridge:
                 chain = plan.chains[seg.seq]
                 j = seg.slot - chain[0].slot
                 data.extend([seg.local_start, part.cu_seqlens[i+1],
-                             chain[j-1].rank if j else -1,
-                             chain[j+1].rank if j+1 < len(chain) else -1,
+                             self.rank_to_pe[chain[j-1].rank] if j else -1,
+                             self.rank_to_pe[chain[j+1].rank] if j+1 < len(chain) else -1,
                              int(i >= part.front_num_seqs)])
             data.extend([0] * (323 - len(data)))
             if self.scan == 3:
