@@ -33,7 +33,11 @@ pipeline=${TEST_SCAN_PIPELINE:-0}
 if [[ "$pipeline" != 0 ]]; then
     [[ "$pipeline" == 1 && ( "$scan" == 1 || "$scan" == 2 ) && "$name" == bridge ]] || exit 2
 fi
-compile=(-DTEST_SCAN_PIPELINE="$pipeline" -DTEST_CUT_PARTS="$parts" -DTEST_SCAN="$scan" -DTEST_CACHE_TILES="$tiles" -DTEST_PREP_HELPERS="$helpers")
+local_x=${TEST_LOCAL_X:-0}
+if [[ "$local_x" != 0 ]]; then
+    [[ "$local_x" == 1 && "$scan" != 0 && "$name" == bridge ]] || exit 2
+fi
+compile=(-DTEST_LOCAL_X="$local_x" -DTEST_SCAN_PIPELINE="$pipeline" -DTEST_CUT_PARTS="$parts" -DTEST_SCAN="$scan" -DTEST_CACHE_TILES="$tiles" -DTEST_PREP_HELPERS="$helpers")
 link=()
 target=$name
 if [[ $name == bridge ]]; then

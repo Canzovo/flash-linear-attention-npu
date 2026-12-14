@@ -22,7 +22,24 @@ def cases(world):
                        gate="G0", seed=413, partition_layout="contiguous")
 
 
-def run(reverse):
+DEFAULT_GATES = ("G0", "G6")
+ALL_GATES = ("G0", "G3", "G4", "G5", "G6", "G7", "G8")
+
+
+def set_gate(raw, gate):
+    """Change only the input distribution. All cases run Safe Gate."""
+    if gate == "G0":
+        return
+    if gate == "G8":
+        raw[..., ::2] = -100
+        raw[..., 1::2] = 100
+        return
+    retention = dict(G3=0.9, G4=0.99, G5=0.999, G6=0.9999, G7=0.9999)[gate]
+    step = -math.log(retention) / 5
+    raw[..., ::2 if gate == "G7" else 1] = math.log(step / (1 - step))
+
+
+def run(reverse, gates=DEFAULT_GATES):
     import torch
     from matrix import g0_npu_inputs
     from paired import Bridge, digest
@@ -39,11 +56,9 @@ def run(reverse):
         # segment layouts have reused both the cache and the communication slots.
         for visit, sequence in enumerate((shapes, reversed(shapes))):
             for case in sequence:
-                for gate in ("G0", "G6"):
+                for gate in gates:
                     inputs = g0_npu_inputs(case, rank)
-                    if gate == "G6":
-                        step = -math.log(0.9999) / 5
-                        inputs[3].fill_(math.log(step / (1 - step)))
+                    set_gate(inputs[3], gate)
                     fingerprint = digest(inputs)
                     y = session(inputs, dict(case, gate=gate), rank)
                     if session.last_scan != 1 or not torch.isfinite(y).all().item():
@@ -58,7 +73,7 @@ def run(reverse):
                     elif records[key] != record:
                         raise ValueError(f"cache revisit changed at {key}")
                     del inputs, y
-        if len(session.cache) != len(shapes) or len(records) != 2 * len(shapes):
+        if len(session.cache) != len(shapes) or len(records) != len(gates) * len(shapes):
             raise ValueError("unexpected plan or record count")
     finally:
         session.close()
@@ -68,9 +83,9 @@ def run(reverse):
     print("validated", pe, flush=True)
 
 
-def audit(directory, world, reverse):
+def audit(directory, world, reverse, gates=DEFAULT_GATES):
     expected = [(x["heads"], x["tokens"], x["layout"], gate)
-                for x in cases(world) for gate in ("G0", "G6")]
+                for x in cases(world) for gate in gates]
     rows = []
     for pe in range(world):
         if f"validated {pe}" not in (directory / f"rank{pe}").read_text().splitlines():
@@ -93,14 +108,16 @@ if __name__ == "__main__":
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--compare", type=Path, nargs=2, metavar=("CONTROL", "CANDIDATE"))
     parser.add_argument("--world", type=int)
+    parser.add_argument("--all-gates", action="store_true", help="Also check G3, G4, G5, G7 and G8")
     args = parser.parse_args()
+    gates = ALL_GATES if args.all_gates else DEFAULT_GATES
     if args.compare:
         if not args.world or args.compare[0].resolve() == args.compare[1].resolve():
             parser.error("supply a world and distinct measurements")
-        a, b = (audit(d, args.world, args.reverse) for d in args.compare)
+        a, b = (audit(d, args.world, args.reverse, gates) for d in args.compare)
         if a != b:
             mismatch = next(i for i, (x, y) in enumerate(zip(a, b)) if x != y)
             raise ValueError(f"fingerprint mismatch at record {mismatch}")
         print(len(a), "matched records")
     else:
-        run(args.reverse)
+        run(args.reverse, gates)

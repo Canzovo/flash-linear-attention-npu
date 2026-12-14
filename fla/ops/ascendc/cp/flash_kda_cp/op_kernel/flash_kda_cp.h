@@ -55,12 +55,12 @@ __aicore__ inline void Transfer(GM_ADDR arena, GM_ADDR state, Segment seg, int t
 
 // Prepare accesses only the current worker's scratch. Its local task
 // and workspace indices start at zero, independent of the physical block.
-template<uint32_t Gate, bool OnePhysicalHead = false>
+template<uint32_t Gate, bool OnePhysicalHead = false, bool NegateRhsK = false>
 __aicore__ inline void Prepare(const KdaPrepare::PrepareKernelArgs& args)
 {
     TPipe pipe;
     if ASCEND_IS_AIV {
-        KdaPrepare::Arch22::Vector<1, Gate, bfloat16_t, bfloat16_t, OnePhysicalHead> vector(args);
+        KdaPrepare::Arch22::Vector<1, Gate, bfloat16_t, bfloat16_t, OnePhysicalHead, NegateRhsK> vector(args);
         vector.Init(args, &pipe, true);
         vector.Process();
     }

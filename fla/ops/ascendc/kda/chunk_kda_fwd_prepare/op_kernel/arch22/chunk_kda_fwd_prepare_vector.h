@@ -3,7 +3,8 @@
 #include "chunk_kda_fwd_prepare_common.h"
 
 namespace KdaPrepare::Arch22 {
-template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHead = false> class Vector {
+template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHead = false,
+         bool NegateRhsK = false> class Vector {
     const PrepareKernelArgs &a_; TPipe *pipe_; uint32_t core_,lane_;
     TBuf<TPosition::VECCALC> ub_;
     LocalTensor<bfloat16_t> q_,k_,v_;
@@ -343,6 +344,8 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         Cast(values,k_,RoundMode::CAST_NONE,count);VBarrier();Mul(values,values,factor,count);VBarrier();
         Cast(rhs,values,RoundMode::CAST_RINT,count);VBarrier();Cast(values,rhs,RoundMode::CAST_NONE,count);VBarrier();
         RowMultiply(values,values,blocks_,w_.rows,128);
+        // Private CP buffer stores -W. All CP consumers add its products.
+        if constexpr(NegateRhsK) {Muls(values,values,-1.0F,count);VBarrier();}
         if(w_.rows<64) {Duplicate(rhs,bfloat16_t(0),8192);VBarrier();}
         Cast(rhs,values,RoundMode::CAST_RINT,count);VBarrier();
         Write(a_.workspace+base_+RhsK,0,rhs,8192,false);

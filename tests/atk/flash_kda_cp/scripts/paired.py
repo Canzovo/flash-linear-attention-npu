@@ -118,13 +118,13 @@ class Bridge:
         h, n = case["heads"], case["tokens"]
         q = inputs[0]
         shape = (1, h, n, 128)
-        if (case["gate"] not in ("G0", "G6") or not 1 <= h <= 128 or not 0 < n <= 16384 or
+        if (case["gate"] not in ("G0", "G3", "G4", "G5", "G6", "G7", "G8") or not 1 <= h <= 128 or not 0 < n <= 16384 or
                 rank != self.rank or case["cp"] != self.world or len(inputs) != 6 or
                 q.device.type != "npu" or any(
                     t.device != q.device or not t.is_contiguous() or t.shape != s or t.dtype != d
                     for t, s, d in zip(inputs, [shape]*4 + [shape[:-1], (h,)],
                                        [torch.bfloat16]*5 + [torch.float32]))):
-            raise ValueError("benchmark expects G0 BNSD and matching rank/device")
+            raise ValueError("benchmark expects Safe Gate BNSD and matching rank/device")
         meta = self.view(case, q.device)
         out = torch.empty((1, n, h, 128), dtype=q.dtype, device=q.device)
         stream = torch.npu.current_stream(q.device)
