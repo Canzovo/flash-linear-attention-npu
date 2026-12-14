@@ -66,3 +66,17 @@ def test_shared_communicating_rank():
     plan = build_plan((0, 20, 390, 400), range(4), hosts_by_pe=(0,)*4)
     assert tree_wave_safe(plan)
     assert not tree_wave_safe(build_plan((0, 400), range(4), layout="zigzag"))
+
+
+@pytest.mark.parametrize("levels", [1, 2, 3, 4])
+@pytest.mark.parametrize("size", [16, 32, 64, 128])
+def test_variable_depth_traffic(size, levels):
+    plan = build_plan((0, 128*size), range(size), hosts_by_pe=tuple(x//16 for x in range(size)))
+    parts = size >> levels
+    extra = sum(parts - (1 << i) for i in range(parts.bit_length()-1))
+    rows = work(plan, 32, "fixed", levels=levels)
+    assert sum(r.roots for r in rows) == parts * 32
+    assert sum(r.local_merges for r in rows) == (size - parts) * 32
+    assert sum(r.root_merges for r in rows) == extra * 32
+    assert sum(r.send_bytes for r in rows) == (3*(size-parts) + 2*extra + parts-1)*32*MATRIX
+    assert sum(r.products for r in rows) == (3*(size-parts) + 2*extra)*32

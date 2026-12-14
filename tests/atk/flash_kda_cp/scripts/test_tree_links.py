@@ -6,10 +6,10 @@ from _kda_cp_plan import build_plan
 from scan_links import LEVELS, LOCAL_LEVELS, fixed_cuts, tree_links
 
 
-def replay(plan, owner=15):
+def replay(plan, owner=15, levels=LOCAL_LEVELS):
     rows = {}
     for rank, part in enumerate(plan.partitions):
-        table = tree_links(plan, rank, owner)
+        table = tree_links(plan, rank, owner, levels=levels)
         width = 2 * LEVELS + 3
         assert len(table) == len(part.segments) * width
         for i, seg in enumerate(part.segments):
@@ -28,7 +28,7 @@ def replay(plan, owner=15):
                     assert links[left][LEVELS+d] == p
                     assert ("up", p, d) not in used
                     used.add(("up", p, d))
-                    if d < LOCAL_LEVELS and not (owner >> d) & 1:
+                    if d < levels and not (owner >> d) & 1:
                         saved[p, d] = last[p]
                         full[p] = last[p] + last[left]
                     else:
@@ -47,7 +47,7 @@ def replay(plan, owner=15):
                 if following >= 0:
                     assert links[following][-2] == p
                 entries[p] = full[previous] if previous >= 0 else []
-        for d in reversed(range(LOCAL_LEVELS)):
+        for d in reversed(range(levels)):
             for p, row in links.items():
                 child = row[d]
                 if child >= 0:
@@ -122,3 +122,32 @@ def test_tree_owners(owner):
 def test_reject_bad_owner(owner):
     with pytest.raises(ValueError):
         tree_links(build_plan((0, 200), range(2)), 0, owner)
+
+
+@pytest.mark.parametrize("levels", [1, 2, 3, 4])
+def test_subtree_order(levels):
+    for size in range(2, 129):
+        hosts = tuple(i // 16 for i in range(size))
+        ranks = tuple(reversed(range(size)))
+        length = size * 193
+        edges = (0, length // 16, 3 * length // 16, 13 * length // 16, length)
+        replay(build_plan(edges, ranks, hosts_by_pe=hosts), levels=levels)
+        plan = build_plan((0, length), ranks, hosts_by_pe=hosts)
+        replay(plan, levels=levels)
+        if levels == LOCAL_LEVELS:
+            for rank in range(size):
+                assert tree_links(plan, rank) == tree_links(plan, rank, levels=levels)
+    for owner in range(1 << levels):
+        plan = build_plan((0, 1, 4431, 5878, 67 * 137), range(67), hosts_by_pe=tuple(i // 16 for i in range(67)))
+        replay(plan, owner, levels)
+
+
+@pytest.mark.parametrize("value", [-1, 0, True, 1.1, 5])
+def test_invalid_depth(value):
+    with pytest.raises(ValueError, match="depth"):
+        tree_links(build_plan((0, 200), range(2)), 0, levels=value)
+
+
+def test_reject_uneven_rank_sizes_before_tree():
+    with pytest.raises(ValueError, match="same positive token count"):
+        build_plan((0, 1, 4431, 5878, 9121), range(67), hosts_by_pe=tuple(i // 16 for i in range(67)))

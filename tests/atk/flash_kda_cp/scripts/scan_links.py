@@ -26,11 +26,26 @@ def scan_links(plan, rank):
 LOCAL_LEVELS = 4
 
 
-def tree_links(plan, rank, owner=(1 << LOCAL_LEVELS) - 1):
+def local_subtrees(runs, levels=LOCAL_LEVELS):
+    """Preserve logical order and never merge across a physical host run."""
+    if type(levels) is not int or not 1 <= levels <= LOCAL_LEVELS:
+        raise ValueError("invalid local tree depth")
+    if len(runs) > 8 or any(not 1 <= len(run) <= 16 for run in runs):
+        raise ValueError("tree supports at most eight contiguous runs of up to sixteen ranks")
+    width = 1 << levels
+    groups = [run[i:i + width] for run in runs for i in range(0, len(run), width)]
+    if len(groups) > 1 << (LEVELS - levels):
+        raise ValueError("too many roots for doubling")
+    return groups
+
+
+def tree_links(plan, rank, owner=(1 << LOCAL_LEVELS) - 1, *, levels=LOCAL_LEVELS):
     """Bit d picks the first (0) or second (1) representative at local depth d.
 
     The default keeps the rightmost representative. Local receive and send
     fields encode edge direction. The chosen side fixes operand order.
+    A shorter local tree splits each physical run into adjacent subtrees.
+    The remaining slots implement doubling over the ordered representatives.
     """
     if type(owner) is not int or not 0 <= owner < 1 << LOCAL_LEVELS:
         raise ValueError("invalid local owner mask")
@@ -38,18 +53,16 @@ def tree_links(plan, rank, owner=(1 << LOCAL_LEVELS) - 1):
         raise ValueError("the device tree needs one logical slot per rank")
     table = []
     for segment in plan.partitions[rank].segments:
-        runs = plan.groups[segment.seq]
-        if len(runs) > 8 or any(len(run) > 16 for run in runs):
-            raise ValueError("tree supports at most eight contiguous runs of up to sixteen ranks")
+        groups = local_subtrees(plan.groups[segment.seq], levels)
         me = plan.rank_to_pe[rank]
         left, right = [-1] * LEVELS, [-1] * LEVELS
         roots = []
-        for run in runs:
-            nodes = [plan.rank_to_pe[x.rank] for x in run]
+        for group in groups:
+            nodes = [plan.rank_to_pe[x.rank] for x in group]
             if owner == (1 << LOCAL_LEVELS) - 1 and me not in nodes:
                 roots.append(nodes[-1])
                 continue
-            for depth in range(LOCAL_LEVELS):
+            for depth in range(levels):
                 if len(nodes) == 1:
                     break
                 side = (owner >> depth) & 1
@@ -70,8 +83,8 @@ def tree_links(plan, rank, owner=(1 << LOCAL_LEVELS) - 1):
                 prev_root = roots[index - 1]
             if index + 1 < len(roots):
                 next_root = roots[index + 1]
-            for depth in range(LOCAL_LEVELS, LEVELS):
-                distance = 1 << (depth - LOCAL_LEVELS)
+            for depth in range(levels, LEVELS):
+                distance = 1 << (depth - levels)
                 if index >= distance:
                     left[depth] = roots[index - distance]
                 if index + distance < len(roots):

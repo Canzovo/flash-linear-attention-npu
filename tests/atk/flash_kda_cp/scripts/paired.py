@@ -14,7 +14,7 @@ from fla_npu.ops import ascendc as ops
 
 from _kda_cp_plan import build_plan
 from matrix import cases, g0_npu_inputs
-from scan_links import cut_order, fixed_cuts, scan_links, tree_links
+from scan_links import LOCAL_LEVELS, cut_order, fixed_cuts, scan_links, tree_links
 from scan_policy import ScanPolicy
 
 
@@ -73,6 +73,12 @@ class Bridge:
         self.scan = scan
         self.rank, self.world = rank, world
         self.lib = ct.CDLL(os.environ["KDA_BRIDGE"])
+        # Depth is immutable throughout a session. The original bridge has
+        # four local levels and does not expose the experimental query.
+        query_depth = getattr(self.lib, "kda_tree_depth", None)
+        self.tree_depth = LOCAL_LEVELS if query_depth is None else query_depth()
+        if not 1 <= self.tree_depth <= LOCAL_LEVELS:
+            raise ValueError("unsupported local scan depth")
         self.lib.kda_init.argtypes = [ct.c_int, ct.c_int, ct.c_char_p]
         self.lib.kda_forward.argtypes = [ct.c_void_p, ct.c_int, ct.c_uint32, ct.c_uint32] + [ct.c_void_p] * 8
         check(self.lib.kda_init(self.rank_to_pe[rank], world, os.environ["BOOTSTRAP"].encode()))
@@ -106,7 +112,7 @@ class Bridge:
                 cuts = fixed_cuts(plan, self.rank, self.cut)
                 data.extend(cuts[i] for i in order)
             elif scan == 2:
-                data.extend(tree_links(plan, self.rank))
+                data.extend(tree_links(plan, self.rank, levels=self.tree_depth))
             elif scan:
                 data.extend(scan_links(plan, self.rank))
             meta = torch.tensor(data, dtype=torch.int32, device=device)

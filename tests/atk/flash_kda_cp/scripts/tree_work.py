@@ -26,7 +26,7 @@ class TreeWork:
     local_copy_bytes: int
 
 
-def work(plan, heads, mode):
+def work(plan, heads, mode, *, levels=LOCAL_LEVELS):
     """Count only scan edges. A local merge adds one application on descent."""
     if type(heads) is not int or not 1 <= heads <= 128:
         raise ValueError("invalid head count")
@@ -44,7 +44,7 @@ def work(plan, heads, mode):
             if rotate:
                 owner = (owner + wave) % WORKERS
             if owner not in tables:
-                tables[owner] = tree_links(plan, rank, owner)
+                tables[owner] = tree_links(plan, rank, owner, levels=levels)
             table = tables[owner]
             if len(table) != len(part.segments) * STRIDE:
                 raise ValueError("tree table shape mismatch")
@@ -54,9 +54,9 @@ def work(plan, heads, mode):
                 for d in range(LEVELS):
                     rx = int(row[d] >= 0)
                     tx = int(row[LEVELS + d] >= 0)
-                    send += (2 * tx + (d < LOCAL_LEVELS) * rx)
-                    receive += (2 * rx + (d < LOCAL_LEVELS) * tx)
-                    if d < LOCAL_LEVELS:
+                    send += (2 * tx + (d < levels) * rx)
+                    receive += (2 * rx + (d < levels) * tx)
+                    if d < levels:
                         local += rx
                         count += 3 * rx
                         if mode == "copy" and ((owner >> d) & 1) == 0:
@@ -81,6 +81,7 @@ def report():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--levels", type=int, choices=range(1, LOCAL_LEVELS + 1), default=LOCAL_LEVELS)
     args = parser.parse_args()
     with args.out.open("w", newline="") as stream:
         writer = None
@@ -90,8 +91,8 @@ def report():
             cp, heads = case["cp"], case["heads"]
             plan = build_plan(case["cu_seqlens"], range(cp), hosts_by_pe=tuple(i // 16 for i in range(cp)))
             for mode in ("fixed", "copy", "retain", "wave"):
-                for row in work(plan, heads, mode):
-                    data = dict(cp=cp, heads=heads, layout=case["layout"], mode=mode, **asdict(row))
+                for row in work(plan, heads, mode, levels=args.levels):
+                    data = dict(cp=cp, heads=heads, layout=case["layout"], mode=mode, levels=args.levels, **asdict(row))
                     if writer is None:
                         writer = csv.DictWriter(stream, fieldnames=list(data))
                         writer.writeheader()

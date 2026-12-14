@@ -227,3 +227,35 @@ def test_pipeline_calibration_includes_scan_family():
     stages["compose", 0, 2, "C3_pipeline"] = stages.pop(("compose", 0, 2, "C2_pipeline"))
     with pytest.raises(Uncalibrated):
         select(*args)
+
+
+@pytest.mark.parametrize("kind,depth", [("C0", 1), ("C1", 2), ("C3", 3),
+                                         ("C2", False), ("C2", 0), ("C2", 5), ("C2", 2.5)])
+def test_reject_incompatible_depth(kind, depth):
+    with pytest.raises(ValueError, match="depth"):
+        Candidate(kind, local_levels=depth)
+
+
+def test_depth_costs_and_missing_links():
+    plan = build_plan((0, 1024), range(8), hosts_by_pe=(0,) * 8)
+    shallow, mid, full = [Candidate("C2", scan_pipeline=True, local_levels=d) for d in (1, 2, 4)]
+    stages, links = {}, {}
+    checks = {shallow: evidence(80), mid: evidence(90), full: evidence(100)}
+    args = plan, 0, 2, 2, stages, links, checks, full
+    for depth in (4, 2, 1):
+        tag = ("C2_pipeline",) + (("local_levels", depth) if depth < 4 else ())
+        for name, length, duration in (("scan_prepare_summary", 128, 4), ("scan_finish", 128, 5),
+                                       ("compose", 0, 2), ("apply", 0, 3)):
+            stages[(name, length, 2) + tag] = duration
+        for i in range(8):
+            for j in range(8):
+                for matrices in (1, 2):
+                    links[(i, j, matrices, 2) + tag] = 1
+        if depth == 4:
+            assert select(*args) == (full, {full: 30})
+    # Three composing rounds total. A single root needs no final shift.
+    assert select(*args) == (shallow, {shallow: 23, mid: 27, full: 30})
+    links.pop((1, 5, 2, 2, "C2_pipeline", "local_levels", 1))
+    assert select(*args) == (mid, {mid: 27, full: 30})
+    stages.pop(("apply", 0, 2, "C2_pipeline", "local_levels", 2))
+    assert select(*args) == (full, {full: 30})

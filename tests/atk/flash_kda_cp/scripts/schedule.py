@@ -13,6 +13,8 @@ from decimal import Decimal
 from math import isfinite
 from statistics import median
 
+from scan_links import LOCAL_LEVELS, local_subtrees
+
 
 @dataclass(frozen=True)
 class Candidate:
@@ -23,8 +25,12 @@ class Candidate:
     state_slots: int = 0  # zero uses the original blocking handoff
     qg_in_output: bool = False  # experimental strided storage for complete tiles
     scan_pipeline: bool = False  # TEST_SCAN_PIPELINE in the bridge
+    local_levels: int = LOCAL_LEVELS  # C2 reduction depth within each host run
 
     def __post_init__(self):
+        if (type(self.local_levels) is not int or not 1 <= self.local_levels <= LOCAL_LEVELS or
+                (self.kind != "C2" and self.local_levels != LOCAL_LEVELS)):
+            raise ValueError("invalid local tree depth")
         if self.kind not in {"C0", "C1", "C2", "C3"}:
             raise ValueError("unknown scan")
         if self.quarter not in range(4) or (self.kind != "C1" and self.quarter):
@@ -194,6 +200,11 @@ def _wave(chain, runs, pes, variant, active, stages, links, available, assisted,
     # kernels use a common slot layout but distinct send and merge protocols.
     pipeline_key = (variant.kind + "_pipeline",) if variant.scan_pipeline else ()
 
+    # Maintain existing keys for the original four-level bridge. Shorter
+    # trees have different concurrency and need their own measured timings.
+    if variant.local_levels != LOCAL_LEVELS:
+        pipeline_key += ("local_levels", variant.local_levels)
+
     def cost(stage, length=0):
         key = (stage, length, active)
         # Output is BSND. On a partial last wave, the physical stride still
@@ -258,9 +269,11 @@ def _wave(chain, runs, pes, variant, active, stages, links, available, assisted,
         clock.append(available[i] + cost(stage, size))
     levels = []
     if tree:
-        groups = [[seg.slot-chain[0].slot for seg in run] for run in runs]
-        if len(groups) > 8 or any(len(group) > 16 for group in groups):
-            raise Uncalibrated("unsupported tree shape")
+        try:
+            subtrees = local_subtrees(runs, variant.local_levels)
+        except ValueError as exc:
+            raise Uncalibrated("unsupported tree shape") from exc
+        groups = [[seg.slot-chain[0].slot for seg in run] for run in subtrees]
         while any(len(group) > 1 for group in groups):
             edges = [(a, b) for group in groups for a, b in zip(group[::2], group[1::2])]
             levels.append(edges)
@@ -341,7 +354,7 @@ def select(plan, seq, heads, cores, stages, links, evidence, incumbent, budget=2
 
     def priority(c):
         return (scores[c], c != incumbent, c.kind, c.quarter, c.workers, c.helpers, c.state_slots,
-                c.qg_in_output, c.scan_pipeline)
+                c.qg_in_output, c.scan_pipeline, c.local_levels)
 
     best = min(scores, key=priority)
     if incumbent in scores and scores[best] > 0.98 * scores[incumbent]:
