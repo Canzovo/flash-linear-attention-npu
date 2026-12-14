@@ -15,6 +15,7 @@ from fla_npu.ops import ascendc as ops
 from _kda_cp_plan import build_plan
 from matrix import cases, g0_npu_inputs
 from scan_links import fixed_cuts, scan_links, tree_links
+from scan_policy import ScanPolicy
 
 
 def baseline(inputs, case, rank):
@@ -53,12 +54,18 @@ def check(rc):
 class Bridge:
     """One device and one stream. The input tensors are owned by the caller."""
 
-    def __init__(self, rank, world, scan, hosts_by_pe=None, cut=None, rank_to_pe=None):
+    def __init__(self, rank, world, scan, hosts_by_pe=None, cut=None, rank_to_pe=None, policy=None):
         self.rank_to_pe = tuple(range(world)) if rank_to_pe is None else tuple(rank_to_pe)
         if sorted(self.rank_to_pe) != list(range(world)):
             raise ValueError("invalid SHMEM PE mapping")
         self.cut = cut
-        self.hosts_by_pe = hosts_by_pe
+        self.hosts_by_pe = tuple(hosts_by_pe) if hosts_by_pe is not None else None
+        self.policy = None
+        if policy is not None:
+            if scan != 0 or cut is not None or not self.hosts_by_pe:
+                raise ValueError("adaptive scans require topology and no forced path")
+            self.policy = ScanPolicy(policy, os.environ["KDA_BRIDGE"], self.rank_to_pe, self.hosts_by_pe)
+        self.last_scan = scan
         self.scan = scan
         self.rank, self.world = rank, world
         self.lib = ct.CDLL(os.environ["KDA_BRIDGE"])
@@ -69,11 +76,14 @@ class Bridge:
 
     def view(self, case, device):
         n, heads = case["tokens"], case["heads"]
-        key = (tuple(case["cu_seqlens"]), heads, n, case["partition_layout"], case["gate"],
+        # Scope real device, fixed safe-gate mode, build and policy to this session.
+        # Gate test distribution has no role in planning.
+        key = (tuple(case["cu_seqlens"]), heads, n, case["partition_layout"], device,
                self.rank_to_pe, self.hosts_by_pe, self.scan, self.cut)
-        meta = self.cache.get(key)
-        if meta is None:
+        cached = self.cache.get(key)
+        if cached is None:
             plan = build_plan(key[0], self.rank_to_pe, layout=key[3], hosts_by_pe=self.hosts_by_pe)
+            scan = self.policy.route(plan, heads) if self.policy else self.scan
             part = plan.partitions[self.rank]
             if len(part.segments) > 64 or part.cu_seqlens[-1] != n:
                 raise ValueError("invalid local partition")
@@ -86,14 +96,15 @@ class Bridge:
                              self.rank_to_pe[chain[j+1].rank] if j+1 < len(chain) else -1,
                              int(i >= part.front_num_seqs)])
             data.extend([0] * (323 - len(data)))
-            if self.scan == 3:
+            if scan == 3:
                 data.extend(fixed_cuts(plan, self.rank, self.cut))
-            elif self.scan == 2:
+            elif scan == 2:
                 data.extend(tree_links(plan, self.rank))
-            elif self.scan:
+            elif scan:
                 data.extend(scan_links(plan, self.rank))
             meta = torch.tensor(data, dtype=torch.int32, device=device)
-            self.cache[key] = meta
+            cached = self.cache[key] = (scan, meta)
+        self.last_scan, meta = cached
         return meta
 
     def __call__(self, inputs, case, rank):
@@ -110,7 +121,7 @@ class Bridge:
         meta = self.view(case, q.device)
         out = torch.empty((1, n, h, 128), dtype=q.dtype, device=q.device)
         stream = torch.npu.current_stream(q.device)
-        check(self.lib.kda_forward(stream.npu_stream, h, 2, self.scan, *(t.data_ptr() for t in inputs),
+        check(self.lib.kda_forward(stream.npu_stream, h, 2, self.last_scan, *(t.data_ptr() for t in inputs),
                                    out.data_ptr(), meta.data_ptr()))
         return out
 
@@ -134,6 +145,7 @@ def main():
     strategy.add_argument("--scan", action="store_const", dest="scan", const=1, default=0)
     strategy.add_argument("--tree", action="store_const", dest="scan", const=2)
     strategy.add_argument("--cut", type=int, choices=range(4), help="Fixed prefix in quarters")
+    strategy.add_argument("--policy", type=Path, help="Offline C2/C3 calibration for this benchmark build")
     parser.add_argument("--hosts-by-pe", type=int, nargs="+",
                         help="Physical host index of each SHMEM PE in launcher order")
     parser.add_argument("--gate", choices=("G0", "G6"), default="G0")
@@ -143,7 +155,7 @@ def main():
     if args.cut is not None:
         args.scan = 3
     topology = tuple(args.hosts_by_pe) if args.hosts_by_pe else None
-    if args.scan == 2 and (not topology or len(topology) != world or min(topology) < 0):
+    if (args.scan == 2 or args.policy) and (not topology or len(topology) != world or min(topology) < 0):
         parser.error("tree benchmark requires one nonnegative host index per PE")
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     print("start", rank, world, ops.__file__, flush=True)
@@ -152,7 +164,7 @@ def main():
     # Prime the process group only. Neither path's KDA operators nor plans run here.
     dist.barrier()
     torch.npu.synchronize()
-    fused = Bridge(rank, world, args.scan, topology, args.cut)
+    fused = Bridge(rank, world, args.scan, topology, args.cut, policy=args.policy)
     sync = ct.CDLL("libascendcl.so").aclrtSynchronizeDeviceWithTimeout
     sync.argtypes = [ct.c_int32]
     matrix = list(cases(args.suite))
@@ -192,7 +204,7 @@ def main():
                 first = current
             a, b = (outputs[name].float() for name in ("base", "fused"))
             delta = b - a
-            row = dict(index=index, suite=args.suite, gate=args.gate, scan=args.scan, cut=args.cut,
+            row = dict(index=index, suite=args.suite, gate=args.gate, scan=fused.last_scan, cut=args.cut,
                        heads=case["heads"], tokens=case["tokens"], layout=case["layout"],
                        rank=rank, iteration=iteration, order=[v for v, _ in pair],
                        inputs=fingerprint, outputs=current, stable=current == first,

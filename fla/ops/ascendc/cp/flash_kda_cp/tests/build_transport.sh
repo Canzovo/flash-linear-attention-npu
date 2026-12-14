@@ -23,7 +23,7 @@ tiles=${TEST_CACHE_TILES:-64}
 [[ "$tiles" == 64 || "$tiles" == 128 ]] || exit 2
 helpers=${TEST_PREP_HELPERS:-0}
 if [[ "$helpers" != 0 ]]; then
-    [[ "$helpers" == 4 && "$groups" == 16 && "$scan" == 1 && "$name" == bridge ]] || exit 2
+    [[ "$helpers" == 4 && "$groups" == 16 && "$scan" != 0 && "$name" == bridge ]] || exit 2
 fi
 compile=(-DTEST_SCAN="$scan" -DTEST_CACHE_TILES="$tiles" -DTEST_PREP_HELPERS="$helpers")
 link=()

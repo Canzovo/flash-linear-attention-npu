@@ -3,7 +3,7 @@
 import pytest
 
 from _kda_cp_plan import build_plan
-from schedule import Candidate, Evidence, Uncalibrated, prepare_suffix, select
+from schedule import Candidate, Evidence, Uncalibrated, prepare_front, prepare_suffix, select
 
 
 def evidence(duration, repeats=5, *, passed=True, tail=True):
@@ -52,21 +52,24 @@ def test_fixed_cut_overlap():
     assert scores == {direct: 72, cut: 63}
 
 
-@pytest.mark.parametrize("n, suffix", [(127, 0), (512, 0), (639, 0), (640, 128), (2048, 384),
-                                     (4096, 768), (8192, 1536), (8193, 0), (16384, 0)])
+@pytest.mark.parametrize("n, suffix", [(127, 0), (512, 128), (639, 0), (640, 128), (2048, 512),
+                                     (4096, 1024), (8192, 2048), (8193, 0), (16384, 0)])
 def test_prepare_split(n, suffix):
     assert prepare_suffix(n, 1) == suffix
     assert not prepare_suffix(n, 2)
     if suffix:
         assert suffix % 128 == (n - suffix) % 128 == 0
-        assert suffix * 4 <= n - suffix
-        assert 0 <= n - 5 * suffix < 640
+        assert 0 <= n - 4 * suffix < 512
+        front = prepare_front(n, 1)
+        assert 0 <= n - 8 * front < 1024
+        assert front % 128 == 0 and front + suffix < n
+    assert prepare_front(n, 2) == 0
     if n > 4096:
         assert not prepare_suffix(n, 1, 64)
 
 
 def test_helper_constraints():
-    for args in [("C1", 16, 4), ("C2", 16, 4), ("C3", 20, 4), ("C3", 16, 1), ("C3", 21, 0)]:
+    for args in [("C0", 16, 4), ("C2", 15, 4), ("C3", 20, 4), ("C3", 16, 1), ("C3", 21, 0)]:
         with pytest.raises(ValueError):
             Candidate(args[0], workers=args[1], helpers=args[2])
     with pytest.raises(ValueError):
@@ -85,7 +88,10 @@ def test_cooperative_prepare_calibration():
     assert select(plan, 0, 32, 20, *args) == (plain, {plain: 30})
     stages.update({("assisted_scan_prepare_summary", 2048, 16): 8,
                    ("assisted_scan_prepare", 2048, 16): 5})
-    assert select(plan, 0, 32, 20, *args) == (split, {plain: 30, split: 26})
+    assert select(plan, 0, 32, 20, *args) == (plain, {plain: 30})
+    stages.update({("pipelined_scan_prepare_summary", 2048, 16): 7,
+                   ("pipelined_scan_prepare", 2048, 16): 4})
+    assert select(plan, 0, 32, 20, *args) == (split, {plain: 30, split: 25})
     assert select(plan, 0, 32, 19, *args) == (plain, {plain: 30})
     # Last wave has only one head. Require a separate calibration for it.
     with pytest.raises(Uncalibrated):
@@ -104,3 +110,13 @@ def test_partial_partition_only_offloads_unbroken_rank():
     assert select(plan, 1, 16, 20, stages, links, checks, split) == (split, {split: 17})
     with pytest.raises(Uncalibrated):
         select(plan, 0, 16, 20, stages, links, checks, split)
+
+
+def test_cut_helpers_never_overlap_replayed_prefix():
+    plan = build_plan((0, 4096), range(2))
+    cut = Candidate("C1", 3, workers=16, helpers=4)
+    stages = {("assisted_cut_prepare", 2048, 16): 10, ("finish", 2048, 16): 2}
+    links = {(0, 1, 1, 16): 1}
+    assert select(plan, 0, 32, 20, stages, links, {cut: evidence(100)}, cut)[0] == cut
+    for n in range(128, 8193, 128):
+        assert n * 3 // 4 <= n - prepare_suffix(n, 1)

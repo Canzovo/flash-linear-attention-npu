@@ -90,7 +90,7 @@ def audit_batch(directory, suite, shapes, calls):
                     raise ValueError("missing rank in timed group")
                 times.append(max(group.values()))
             hot = median(times[1:])
-            if times[0] != Decimal(row[name + "_first"]) or float(hot) != float(row[name + "_us"]):
+            if times[0] != Decimal(row[name + "_first"]) or hot != Decimal(row[name + "_us"]):
                 raise ValueError("timings do not reproduce paired report")
             result[name + "_us"] = hot
             result[name + "_first"] = times[0]

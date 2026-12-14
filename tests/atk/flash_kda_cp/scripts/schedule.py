@@ -7,6 +7,7 @@ including overlapping pipes, launch skew within the wave and cache policy.
 Link latencies include ready and acknowledgement. No calibration is bundled.
 """
 from dataclasses import dataclass
+from decimal import Decimal
 from math import isfinite
 from statistics import median
 
@@ -27,8 +28,8 @@ class Candidate:
             raise ValueError("invalid worker count")
         if type(self.helpers) is not int or self.helpers not in (0, 4):
             raise ValueError("invalid helper count")
-        if self.helpers and (self.kind != "C3" or self.workers != 16):
-            raise ValueError("only the 16-worker C3 kernel supports four helpers")
+        if self.helpers and (self.kind not in ("C1", "C2", "C3") or self.workers != 16):
+            raise ValueError("four helpers require 16 workers and a cached kernel")
 
 
 @dataclass(frozen=True)
@@ -49,9 +50,9 @@ class Evidence:
             return False
         if incumbent:
             return True
-        ref = median(self.reference)
-        elapsed = median(self.timings)
-        return elapsed <= 0.95 * ref or (len(self.timings) >= 10 and elapsed <= 0.98 * ref)
+        ref = median(Decimal(str(t)) for t in self.reference)
+        elapsed = median(Decimal(str(t)) for t in self.timings)
+        return elapsed * 100 <= 95 * ref or (len(self.timings) >= 10 and elapsed * 100 <= 98 * ref)
 
 
 class Uncalibrated(Exception):
@@ -71,9 +72,15 @@ def prepare_suffix(tokens, segments, cache_tiles=128):
         raise ValueError("unsupported tile capacity")
     if segments != 1 or not 0 < tokens <= 64 * cache_tiles or tokens % 128:
         return 0
-    # One helper owns the suffix of each of four heads. Both parts must
-    # split into two equal, full-chunk lanes. Round down, never pad.
-    return tokens // (5 * 128) * 128
+    # Each helper serves four heads. Split both ranges into whole lane pairs.
+    return tokens // (4 * 128) * 128
+
+
+def prepare_front(tokens, segments, cache_tiles=128):
+    """Next head's prefix can use the retired portion of its predecessor's cache."""
+    if not prepare_suffix(tokens, segments, cache_tiles):
+        return 0
+    return tokens // (8 * 128) * 128
 
 
 def _wave(chain, runs, pes, variant, active, stages, links, available, assisted):
@@ -104,6 +111,8 @@ def _wave(chain, runs, pes, variant, active, stages, links, available, assisted)
         for i, size in enumerate(sizes):
             cut = chain[i].chunks * variant.quarter // 4 * 64 if 0 < i < n-1 else 0
             prep = "direct_prepare" if variant.kind == "C0" else "cut_prepare"
+            if assisted[i]:
+                prep = assisted[i] + prep
             at = available[i] + cost(prep, size)
             if cut:
                 at += cost("summary", cut)
@@ -123,7 +132,7 @@ def _wave(chain, runs, pes, variant, active, stages, links, available, assisted)
         constructs = n > 1 and (tree or i < n - 1)
         stage = "scan_prepare_summary" if constructs else "scan_prepare"
         if assisted[i]:
-            stage = "assisted_" + stage
+            stage = assisted[i] + stage
         clock.append(available[i] + cost(stage, size))
     levels = []
     if tree:
@@ -173,15 +182,18 @@ def select(plan, seq, heads, cores, stages, links, evidence, incumbent, budget=2
         if candidate.helpers:
             if heads < workers or checks.peak_bytes < (192 << 20):
                 continue
-            assisted = [bool(prepare_suffix(seg.stop - seg.start, len(plan.partitions[seg.rank].segments),
-                                            cache_tiles)) for seg in chain]
+            sizes = [(seg.stop - seg.start, len(plan.partitions[seg.rank].segments)) for seg in chain]
+            assisted = ["assisted_" if prepare_suffix(n, count, cache_tiles) else "" for n, count in sizes]
+            following = ["pipelined_" if candidate.kind != "C1" and prepare_front(n, count, cache_tiles) else mode
+                         for (n, count), mode in zip(sizes, assisted)]
             if not any(assisted):
                 continue
         done = [0.0] * len(chain)
         try:
             for start in range(0, heads, workers):
+                modes = following if start and candidate.helpers else assisted
                 done = _wave(chain, plan.groups[seq], plan.rank_to_pe, candidate,
-                             min(workers, heads-start), stages, links, done, assisted)
+                             min(workers, heads-start), stages, links, done, modes)
         except Uncalibrated:
             continue
         scores[candidate] = max(done)

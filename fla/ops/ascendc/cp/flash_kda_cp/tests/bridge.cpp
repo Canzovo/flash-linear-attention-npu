@@ -15,8 +15,9 @@ constexpr size_t BYTES_PER_GROUP = TEST_SCAN ? sizeof(ScanGroup) +
     (TEST_SCAN == 2 ? sizeof(TreeScratch) : 0) : GROUP_BYTES;
 static_assert(TEST_GROUPS > 0 && TEST_GROUPS <= MAX_GROUPS);
 constexpr int HELPERS = TEST_PREP_HELPERS;
-static_assert(HELPERS == 0 || (HELPERS == 4 && TEST_SCAN == 1 && TEST_GROUPS == HELPERS * FANOUT));
-constexpr size_t ALLOCATION = TEST_GROUPS * BYTES_PER_GROUP + HELPERS * sizeof(PrepHelper);
+static_assert(HELPERS == 0 || (HELPERS == 4 && TEST_SCAN != 0 && TEST_GROUPS == HELPERS * FANOUT));
+constexpr size_t ALLOCATION = TEST_GROUPS * BYTES_PER_GROUP + HELPERS * sizeof(PrepHelper) +
+                              (TEST_SCAN ? sizeof(Summary) : 0);
 static_assert(ALLOCATION < HEAP_BYTES && TEST_GROUPS + HELPERS <= MAX_GROUPS);
 }
 
@@ -48,15 +49,13 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
         for (int i = 0; i < K; ++i) {
             eye[i * (K + 1)] = 1.0f;
         }
-        auto* groups = reinterpret_cast<ScanGroup*>(arena);
-        for (int i = 0; i < TEST_GROUPS; ++i) {
-            rc = aclrtMemcpy(groups[i].identity, sizeof(eye), eye, sizeof(eye), ACL_MEMCPY_HOST_TO_DEVICE);
-            if (rc) {
-                aclshmem_free(arena);
-                arena = nullptr;
-                aclshmem_finalize();
-                return rc;
-            }
+        auto* seed = reinterpret_cast<Summary*>(arena + TEST_GROUPS * sizeof(ScanGroup));
+        rc = aclrtMemcpy(seed->a, sizeof(eye), eye, sizeof(eye), ACL_MEMCPY_HOST_TO_DEVICE);
+        if (rc) {
+            aclshmem_free(arena);
+            arena = nullptr;
+            aclshmem_finalize();
+            return rc;
         }
     }
     ffts = util_get_ffts_config();
@@ -70,14 +69,26 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
 {
     if (!arena || !stream || !q || !k || !v || !g || !beta || !aLog || !out || !meta ||
         heads <= 0 || heads > 128 || nextEpoch > 0xffffff || gate > 2 ||
-        scan > 3 || GET_TPL_TILING_KEY(gate, scan, HELPERS) !=
-                        GET_TPL_TILING_KEY(TEST_GATE, TEST_SCAN, HELPERS)) {
+        scan > 3 || (scan != TEST_SCAN && !(TEST_SCAN == 2 && scan == 1))) {
+        return -1;
+    }
+    const auto key = GET_TPL_TILING_KEY(gate, scan, HELPERS);
+    if (key != GET_TPL_TILING_KEY(TEST_GATE, TEST_SCAN, HELPERS) &&
+        !(TEST_SCAN == 2 && key == GET_TPL_TILING_KEY(TEST_GATE, 1, HELPERS))) {
         return -1;
     }
     const int groups = heads < TEST_GROUPS ? heads : TEST_GROUPS;
     const int epoch = nextEpoch++;
-    if constexpr (TEST_SCAN) {
-        KdaCpScan<TEST_GATE, TEST_SCAN == 2 ? TEST_GROUPS : 0, TEST_SCAN == 3, HELPERS>
+    if constexpr (TEST_SCAN == 2) {
+        if (key == GET_TPL_TILING_KEY(TEST_GATE, 2, HELPERS)) {
+            KdaCpScan<TEST_GATE, TEST_GROUPS, false, HELPERS>
+                <<<groups + HELPERS, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta, epoch, groups);
+        } else {
+            KdaCpScan<TEST_GATE, 0, false, HELPERS>
+                <<<groups + HELPERS, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta, epoch, groups);
+        }
+    } else if constexpr (TEST_SCAN) {
+        KdaCpScan<TEST_GATE, 0, TEST_SCAN == 3, HELPERS>
             <<<groups + HELPERS, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta, epoch, groups);
     } else {
         KdaC0<TEST_GATE><<<groups, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta,

@@ -13,6 +13,6 @@ ASCENDC_TPL_SEL(
                          ASCENDC_TPL_UINT_SEL(Scan, ASCENDC_TPL_UI_LIST, 0, 1, 2, 3),
                          ASCENDC_TPL_UINT_SEL(PrepareHelpers, ASCENDC_TPL_UI_LIST, 0)),
     ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_UINT_SEL(Gate, ASCENDC_TPL_UI_LIST, 0, 1, 2),
-                         ASCENDC_TPL_UINT_SEL(Scan, ASCENDC_TPL_UI_LIST, 1),
+                         ASCENDC_TPL_UINT_SEL(Scan, ASCENDC_TPL_UI_LIST, 1, 2, 3),
                          ASCENDC_TPL_UINT_SEL(PrepareHelpers, ASCENDC_TPL_UI_LIST, 4)));
 } // namespace FlashKdaCp

@@ -1,8 +1,9 @@
 # Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
+from decimal import Decimal
 import json
 import pytest
 
-from paired_report import report
+from paired_report import hot_median, report
 
 
 def make_fixture(root):
@@ -47,3 +48,9 @@ def test_incomplete(tmp_path, change):
                                                        '"z"' if change == "unstable" else '["fused", "base"]', 1))
     with pytest.raises(ValueError):
         report(tmp_path, 2, host_only=True)
+
+
+def test_exact_even_round_median():
+    batches = [[{"us": 0}, {"us": d}] for d in [99, 0.1, 0.2]]
+    assert hot_median(batches, "us") == Decimal("0.15")
+    assert hot_median(batches[:2], "us") == Decimal("0.1")

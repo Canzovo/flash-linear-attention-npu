@@ -134,6 +134,12 @@ def data_without_rank(data):
     return {k: v for k, v in data.items() if k not in ("rank", "order")}
 
 
+def hot_median(group, field):
+    # With an even number of hot calls the midpoint of two exact decimal
+    # durations may change by one binary ulp if averaged as floats.
+    return median(Decimal(str(max(x[field] for x in batch))) for batch in group[1:])
+
+
 def report(root, world, host_only=False):
     measurements = rows(root, world, host_only)
     prefix = "host_" if host_only else ""
@@ -162,7 +168,7 @@ def report(root, world, host_only=False):
                     raise ValueError("output changed between rounds")
             result[name+"_first"] = max(x["us"] for x in group[0])
             for field in (("us",) if host_only else ("us", "device_us")):
-                result[name+"_"+field] = median(max(x[field] for x in batch) for batch in group[1:])
+                result[name+"_"+field] = hot_median(group, field)
         result["rounds"] = len(iters) - 1
         result["reached_2x"] = result["base_us"] >= 2 * result["fused_us"]
         result["regression"] = result["base_us"] < result["fused_us"]
