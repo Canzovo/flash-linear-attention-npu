@@ -2,7 +2,8 @@
 import pytest
 import torch
 
-from column_work import balanced_report, balanced_stripes, merge, replay, report, stripes, work
+from column_work import (balanced_report, balanced_stripes, cooperative_report, cooperative_stripes,
+                         merge, replay, replay_split, report, stripes, work)
 from reference import Inputs, apply, compose, prepare, summarize, transform
 
 
@@ -69,6 +70,11 @@ def test_column_recurrence(mixed, width, length):
     torch.testing.assert_close(output, torch.cat(outputs))
     torch.testing.assert_close(final, h)
     torch.testing.assert_close(apply(summary, entry), apply(expected, entry))
+    if width != 128:
+        combined, y, last = replay_split(blocks, entry, width)
+        torch.testing.assert_close(combined, expected)
+        torch.testing.assert_close(y, torch.cat(outputs))
+        torch.testing.assert_close(last, h)
     second = summarize(blocks[::-1], torch.zeros_like(entry))
     torch.testing.assert_close(merge(summary, second, width), compose(expected, second))
 
@@ -128,3 +134,43 @@ def test_balanced_table():
         assert row["shared_bytes"] <= common.shared_bytes
         if (row["heads"],row["groups"],row["width"]) == (32,20,32):
             assert (row["n128"],row["n64"],row["n32"],row["n16"]) == (20,20,8,0)
+
+
+@pytest.mark.parametrize("width", (64, 32, 16))
+@pytest.mark.parametrize("slots", (1, 2, 4))
+def test_helper_columns(width, slots):
+    for heads in (16, 17, 19, 23, 31, 32, 64, 96, 128):
+        tasks = cooperative_stripes(heads, width, slots)
+        assert len({(j.group, j.wave) for j in tasks}) == len(tasks)
+        for h in range(heads):
+            pieces = [j for j in tasks if j.head == h]
+            primary = pieces[0]
+            assert primary.group == h % 16 and primary.wave == h // 16
+            assert [col for j in pieces for col in range(j.start, j.stop)] == list(range(128))
+            if h % 4 >= 4 - slots:
+                assert len(pieces) == 2 and pieces[1].group == 16 + h % 16 // 4
+                assert pieces[1].start == 128 - width
+            else:
+                assert len(pieces) == 1
+        for g in range(16, 20):
+            queue = [j for j in tasks if j.group == g]
+            assert [j.wave for j in queue] == list(range(len(queue)))
+
+
+@pytest.mark.parametrize("args", ((8,32,1),(32,128,1),(32,16,5),(16,64,True),(16,64,0)))
+def test_invalid_cooperation(args):
+    with pytest.raises(ValueError):
+        cooperative_stripes(*args)
+
+
+def test_helper_traffic():
+    rows = list(cooperative_report())
+    assert len(rows) == 45
+    for r in rows:
+        n = r["heads"]
+        tokens = r["tokens"]
+        assert r["helper_tasks"] == n * r["slots"] // 4
+        assert r["repeated_bytes"] == r["helper_tasks"] * tokens * (3*128+64) * 2
+        assert r["u_bytes"] == n * tokens * 128 * 2
+        peak = 112 if r["slots"] == 4 else 128
+        assert r["peak_columns"] == peak * (n // 16)

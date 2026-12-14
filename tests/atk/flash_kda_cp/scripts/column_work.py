@@ -102,15 +102,60 @@ def _count(jobs, heads, groups, tokens):
                 2 * tokens * sum(columns))
 
 
+def cooperative_stripes(heads, helper_width, slots):
+    """Map a resident segment to 16 main groups and four Prepare helpers.
+
+    A helper takes the high columns of the last 'slots' heads in its
+    four-head subgroup. Its wave number is its local task ordinal, not
+    the number of a global barrier. An unsplit head keeps all 128 columns.
+    """
+    _validate(heads, 16, helper_width)
+    if heads < 16 or helper_width == 128 or type(slots) is not int or not 1 <= slots <= 4:
+        raise ValueError("invalid helper layout")
+    jobs = []
+    for h in range(heads):
+        wave, owner = divmod(h, 16)
+        helper, lane = divmod(owner, 4)
+        share = lane - (4 - slots)
+        stop = 128 - helper_width if share >= 0 else 128
+        jobs.append(Stripe(h, 0, stop, owner, wave))
+        if share >= 0:
+            jobs.append(Stripe(h, stop, 128, 16 + helper, wave * slots + share))
+    return tuple(jobs)
+
+
+def cooperative_report():
+    """Logical work on a single full-length segment, independent of timing."""
+    from itertools import product
+    from matrix import HEADS
+
+    panels = ((64, 1), (32, 2), (16, 4), (32, 1), (16, 1))
+    for heads, (width, slots), tokens in product(HEADS, panels, (2048, 4096, 8192)):
+        jobs = cooperative_stripes(heads, width, slots)
+        row = _count(jobs, heads, 20, tokens)
+        yield dict(heads=heads, helper_width=width, slots=slots, tokens=tokens,
+                   main_tasks=heads, helper_tasks=len(jobs)-heads, **asdict(row))
+
+
+def replay_split(blocks, entry, helper_width):
+    """Replay one split head using exactly the owner/helper column boundaries."""
+    pair = cooperative_stripes(16, helper_width, 1)
+    return _replay(blocks, entry, (job for job in pair if job.head == 3))
+
+
 def replay(blocks, entry, width):
     """Reassemble [B | A], output and final H from independent column recurrences."""
+    return _replay(blocks, entry, stripes(1, 1, width))
+
+
+def _replay(blocks, entry, jobs):
     import torch
 
     if not blocks or tuple(entry.shape) != (128, 128):
         raise ValueError("expected a nonempty segment and a K-first state")
     eye = torch.eye(128, dtype=entry.dtype, device=entry.device)
     aa, bb, outputs, finals = [], [], [], []
-    for job in stripes(1, 1, width):
+    for job in jobs:
         columns = slice(job.start, job.stop)
         a, h = eye[:, columns], entry[:, columns]
         b = torch.zeros_like(h)
@@ -170,8 +215,12 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--balanced", action="store_true", help="mix widths down to the column limit")
-    rows = list(balanced_report() if parser.parse_args().balanced else report())
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--balanced", action="store_true", help="mix widths down to the column limit")
+    mode.add_argument("--cooperative", action="store_true", help="16 main groups and 4 helpers")
+    args = parser.parse_args()
+    source = cooperative_report if args.cooperative else balanced_report if args.balanced else report
+    rows = list(source())
     writer = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]))
     writer.writeheader()
     writer.writerows(rows)
