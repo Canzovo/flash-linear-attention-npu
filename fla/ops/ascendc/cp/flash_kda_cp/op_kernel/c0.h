@@ -28,7 +28,9 @@ struct Segment {
 template<int Tiles>
 struct TileCache {
     uint8_t prepare[KdaPrepare::Arch22::GroupBytes];
-    float gk[TILE * Tiles];
+    // C0 uses the full Prepare ABI. Batched paths consume only the
+    // last valid row of the accumulated gate in each chunk.
+    float gk[Tiles == 1 ? TILE : Tiles * K];
     bfloat16_t w[TILE * Tiles], u[TILE * Tiles], kg[TILE * Tiles], qg[TILE * Tiles], aqk[BT * BT * Tiles];
     bfloat16_t shadow[K * K], x[TILE];
     float product[TILE], delta[K * K];

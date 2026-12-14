@@ -6,7 +6,11 @@ namespace FlashKdaCp {
 // A distance has its own pair of [B, A] channels per worker and per AIV.
 // SHMEM slots are disjoint across levels even for skewed producer progress.
 constexpr int LEVELS = 7;
-constexpr int CACHE_TILES = 64;
+#ifndef TEST_CACHE_TILES
+#define TEST_CACHE_TILES 64
+#endif
+constexpr int CACHE_TILES = TEST_CACHE_TILES;
+static_assert(CACHE_TILES == 64 || CACHE_TILES == 128);
 struct Links {
     int left[LEVELS];
     int right[LEVELS];
@@ -24,11 +28,13 @@ struct ScanGroup {
     uint8_t slots[LEVELS][2][2][LANE_BYTES];
     uint8_t shift[2][LANE_BYTES];
     int32_t error[2][LINE_BYTES / sizeof(int32_t)];
+    // Otherwise a 128-byte skew per worker misaligns W, H and WA.
+    uint8_t padding[128];
     float zeros[K * K];
     float identity[K * K];
 };
-static_assert(sizeof(ScanGroup) * MAX_GROUPS < (188ULL << 20));
-static_assert(sizeof(ScanGroup) % LINE_BYTES == 0);
+static_assert(sizeof(ScanGroup) * TEST_GROUPS < (188ULL << 20));
+static_assert(sizeof(ScanGroup) % 4096 == 0);
 
 // Two independent FP32 L1 banks, each up to 128 x 128. The right
 // operand uses the 3D conversion into L0B for the 16x8 FP32 fractal.
@@ -131,7 +137,7 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, int start, int co
             Fence<HardEvent::V_MTE3>(pipe);
             DataCopy(Gm<bfloat16_t>(Bytes(s.shadow))[row], tmp, HALF_H);
             CrossCoreSetFlag<2, PIPE_MTE3>(0);
-            DataCopy(decay, Gm<float>(Bytes(s.gk))[tile * TILE + (valid - 1) * K + lane * K / 2], K / 2);
+            DataCopy(decay, Gm<float>(Bytes(s.gk))[tile * K + lane * K / 2], K / 2);
             DataCopy(u, Gm<bfloat16_t>(Bytes(s.u))[off], HALF_X);
             Fence<HardEvent::MTE3_MTE2>(pipe);
             DataCopy(tmp, Gm<bfloat16_t>(Bytes(s.w))[off], HALF_X);
@@ -266,7 +272,7 @@ struct TreeScratch {
     Summary saved[LOCAL_LEVELS];
     uint8_t down[LOCAL_LEVELS][2][LANE_BYTES];
 };
-static_assert((sizeof(ScanGroup) + sizeof(TreeScratch)) * MAX_GROUPS < (192ULL << 20));
+static_assert((sizeof(ScanGroup) + sizeof(TreeScratch)) * TEST_GROUPS < (192ULL << 20));
 
 // A local parent is the rightmost leaf of the interval. Only that PE
 // consumes the incoming left subtree. Keep it through the root scan.
@@ -342,6 +348,135 @@ __aicore__ inline void TreePrefix(__gm__ ScanGroup& group, __gm__ TreeScratch& t
     }
 }
 
+// Offsets in the copy and multiply helpers count elements. W, Qg, Kg and Aqk occupy 56 KiB
+// in L0A. H and X occupy 48 KiB in L0B and each has two consumers.
+// The three L0C ranges [0,32), [32,64), [64,128) KiB have one Fixpipe each.
+struct OutputCube {
+    __aicore__ inline LocalTensor<bfloat16_t> L1()
+    {
+        return LocalTensor<bfloat16_t>(TPosition::A1, 0, 57344);
+    }
+
+    __aicore__ inline LocalTensor<bfloat16_t> L0A()
+    {
+        return LocalTensor<bfloat16_t>(TPosition::A2, 0, 28672);
+    }
+
+    __aicore__ inline LocalTensor<bfloat16_t> L0B()
+    {
+        return LocalTensor<bfloat16_t>(TPosition::B2, 0, 24576);
+    }
+
+    __aicore__ inline LocalTensor<float> L0C()
+    {
+        return LocalTensor<float>(TPosition::CO1, 0, 32768);
+    }
+
+    template<int Rows, int Cols>
+    __aicore__ inline void Copy(int off, GM_ADDR src)
+    {
+        Nd2NzParams p{};
+        p.ndNum = p.dstNzNStride = 1;
+        p.nValue = p.dstNzC0Stride = Rows;
+        p.dValue = p.srcDValue = Cols;
+        DataCopy(L1()[off], Gm<bfloat16_t>(src), p);
+    }
+
+    template<int Depth>
+    __aicore__ inline void LoadLeft(int off)
+    {
+        LoadData2DParams p{};
+        p.repeatTimes = Depth / 16;
+        p.srcStride = BT / 16;
+        for (int i = 0; i < BT; i += 16) {
+            LoadData(L0A()[off + i * Depth], L1()[off + i * 16], p);
+        }
+    }
+
+    template<int Depth>
+    __aicore__ inline void LoadRight(int off)
+    {
+        LoadData3DParamsV2<bfloat16_t> p{};
+        p.l1H = p.strideW = p.strideH = p.filterW = p.filterH = 1;
+        p.dilationFilterW = p.dilationFilterH = 1;
+        p.l1W = p.mExtension = Depth;
+        p.channelSize = p.kExtension = K;
+        p.enTranspose = true;
+        LoadData(L0B()[off], L1()[32768 + off], p);
+    }
+
+    template<int Rows, int Depth, bool Init = true>
+    __aicore__ inline void Gemm(int lhs, int rhs, int dst)
+    {
+        MmadParams mm{};
+        mm.m = Rows;
+        mm.k = Depth;
+        mm.n = K;
+        mm.cmatrixInitVal = Init;
+        Mmad(L0C()[dst], L0A()[lhs], L0B()[rhs], mm);
+    }
+
+    template<class T, int Rows>
+    __aicore__ inline void Write(int off, GM_ADDR dst, int valid, int stride)
+    {
+        auto p = FixpipeParamsV220(K, valid, Rows, stride, false);
+        p.quantPre = sizeof(T) == 4 ? QuantMode_t::NoQuant : QuantMode_t::F322BF16;
+        Fixpipe<T, float, CFG_ROW_MAJOR>(Gm<T>(dst), L0C()[off], p);
+    }
+
+    __aicore__ inline void Step(TPipe& pipe, __gm__ TileCache<CACHE_TILES>& s,
+                                int t, GM_ADDR out, int valid, int stride)
+    {
+        Copy<BT, K>(0, Bytes(s.w + t * TILE));
+        CrossCoreWaitFlag<2, PIPE_MTE2>(0);
+        Copy<K, K>(32768, Bytes(s.shadow));
+        Fence<HardEvent::MTE2_MTE1>(pipe);
+        LoadLeft<K>(0);
+        LoadRight<K>(0);
+        Fence<HardEvent::MTE1_M>(pipe);
+        Gemm<BT, K>(0, 0, 0);
+        Copy<BT, K>(TILE, Bytes(s.qg + t * TILE));
+        Copy<BT, BT>(3 * TILE, Bytes(s.aqk + t * BT * BT));
+        if (valid == BT) {
+            Copy<BT, K>(2 * TILE, Bytes(s.kg + t * TILE));
+        }
+        Fence<HardEvent::M_FIX>(pipe);
+        Write<float, BT>(0, Bytes(s.product), BT, K);
+        CrossCoreSetFlag<2, PIPE_FIX>(1);
+        Fence<HardEvent::MTE2_MTE1>(pipe);
+        LoadLeft<K>(TILE);
+        Fence<HardEvent::MTE1_M>(pipe);
+        Gemm<BT, K>(TILE, 0, TILE);
+        LoadLeft<BT>(3 * TILE);
+        CrossCoreWaitFlag<2, PIPE_MTE2>(2);
+        // Tail rows of Kg are zeroed by the AIV before it publishes X.
+        if (valid != BT) {
+            Copy<BT, K>(2 * TILE, Bytes(s.kg + t * TILE));
+        }
+        Copy<BT, K>(49152, Bytes(s.x));
+        Fence<HardEvent::MTE2_MTE1>(pipe);
+        LoadData2DParams tr{};
+        tr.ifTranspose = true;
+        tr.repeatTimes = TILE / 256;
+        tr.srcStride = 1;
+        LoadData(L0A()[2 * TILE], L1()[2 * TILE], tr);
+        LoadRight<BT>(K * K);
+        Fence<HardEvent::MTE1_MTE2>(pipe);
+        Fence<HardEvent::MTE1_M>(pipe);
+        Gemm<K, BT>(2 * TILE, K * K, 2 * TILE);
+        Fence<HardEvent::M_FIX>(pipe);
+        Write<float, K>(2 * TILE, Bytes(s.delta), K, K);
+        CrossCoreSetFlag<2, PIPE_FIX>(3);
+        // AIV can advance H while the Cube finishes the output. X remains
+        // in L0B until the final multiply. No second GM read is needed.
+        Gemm<BT, BT, false>(3 * TILE, K * K, TILE);
+        Fence<HardEvent::M_MTE1>(pipe);
+        Fence<HardEvent::M_FIX>(pipe);
+        Write<bfloat16_t, BT>(TILE, out, valid, stride);
+        Fence<HardEvent::FIX_M>(pipe);
+    }
+};
+
 // Use the wait for X to compute Qg H,
 // then accumulate Aqk X in the same L0C and issue just one output Fixpipe.
 // The two vectors retain the FP32 state throughout this batch.
@@ -351,20 +486,11 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
     auto& s = group.cache;
     TPipe pipe;
     if ASCEND_IS_AIC {
+        OutputCube core;
         for (int tile = 0; tile < count; ++tile) {
             int valid = span - tile * BT < BT ? span - tile * BT : BT;
             auto out = output + tile * BT * stride * 2;
-            CrossCoreWaitFlag<2, PIPE_MTE2>(0);
-            Multiply<BT, K>(pipe, Bytes(s.w + (tile + offset) * TILE), Bytes(s.shadow));
-            Store<float, BT>(pipe, Bytes(s.product), BT);
-            CrossCoreSetFlag<2, PIPE_FIX>(1);
-            Multiply<BT, K>(pipe, Bytes(s.qg + (tile + offset) * TILE), Bytes(s.shadow));
-            CrossCoreWaitFlag<2, PIPE_MTE2>(2);
-            Multiply<BT, BT>(pipe, Bytes(s.aqk + (tile + offset) * BT * BT), Bytes(s.x), false);
-            Store<bfloat16_t, BT>(pipe, out, valid, stride);
-            Multiply<K, BT, true>(pipe, Bytes(s.kg + (tile + offset) * TILE), Bytes(s.x));
-            Store<float, K>(pipe, Bytes(s.delta), K);
-            CrossCoreSetFlag<2, PIPE_FIX>(3);
+            core.Step(pipe, s, tile + offset, out, valid, stride);
         }
     }
     if ASCEND_IS_AIV {
@@ -387,8 +513,7 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
             DataCopy(Gm<bfloat16_t>(Bytes(s.shadow))[row], tmp, HALF_H);
             CrossCoreSetFlag<2, PIPE_MTE3>(0);
             DataCopy(u, Gm<bfloat16_t>(Bytes(s.u))[(tile + offset) * TILE + tok], HALF_X);
-            int last = (tile + 1) * BT < span ? (tile + 1) * BT - 1 : span - 1;
-            DataCopy(decay, Gm<float>(Bytes(s.gk))[(last + offset * BT) * K + lane * K / 2], K / 2);
+            DataCopy(decay, Gm<float>(Bytes(s.gk))[(tile + offset) * K + lane * K / 2], K / 2);
             Fence<HardEvent::MTE2_V>(pipe);
             Cast(residual, u, RoundMode::CAST_NONE, HALF_X);
             CrossCoreWaitFlag<2, PIPE_MTE2>(1);

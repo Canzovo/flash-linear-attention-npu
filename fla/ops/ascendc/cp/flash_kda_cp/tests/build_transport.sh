@@ -19,7 +19,9 @@ groups=${TEST_GROUPS:-20}
 [[ "$groups" =~ ^([1-9]|1[0-9]|20)$ ]] || exit 2
 scan=${TEST_SCAN:-0}
 [[ "$scan" == 0 || "$scan" == 1 || "$scan" == 2 || "$scan" == 3 ]] || exit 2
-compile=(-DTEST_SCAN="$scan")
+tiles=${TEST_CACHE_TILES:-64}
+[[ "$tiles" == 64 || "$tiles" == 128 ]] || exit 2
+compile=(-DTEST_SCAN="$scan" -DTEST_CACHE_TILES="$tiles")
 link=()
 target=$name
 if [[ $name == bridge ]]; then

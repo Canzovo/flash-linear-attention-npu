@@ -173,7 +173,13 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             Store(a_.betaEff,Out(t,w_,h,t.valueHeadNum,1),beta_,w_.rows);
         }
         GatePrefix();
-        Write(a_.gk,Out(t,w_,h,t.valueHeadNum,128),g_,w_.rows*128,false);
+        if constexpr (OnePhysicalHead) {
+            // The batched CP consumer reads only the decay at the last valid row.
+            const auto tile = Out(t,w_,h,t.valueHeadNum,1) / 64;
+            Write(a_.gk,tile*128,g_[(w_.rows-1)*128],128,false);
+        } else {
+            Write(a_.gk,Out(t,w_,h,t.valueHeadNum,128),g_,w_.rows*128,false);
+        }
     }
     __aicore__ inline void GatePrefix() {
         uint32_t count=w_.rows*128;
