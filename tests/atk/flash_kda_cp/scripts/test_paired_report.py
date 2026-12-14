@@ -54,3 +54,19 @@ def test_exact_even_round_median():
     batches = [[{"us": 0}, {"us": d}] for d in [99, 0.1, 0.2]]
     assert hot_median(batches, "us") == Decimal("0.15")
     assert hot_median(batches[:2], "us") == Decimal("0.1")
+
+
+def test_scan_can_change_between_cases_only(tmp_path):
+    from paired_report import rows
+
+    make_fixture(tmp_path)
+    for rank in range(2):
+        path = tmp_path / f"records-{rank}.jsonl"
+        data = [json.loads(s) for s in path.read_text().splitlines()]
+        data[1].update(index=1, scan=2)
+        path.write_text("".join(json.dumps(x) + "\n" for x in data))
+    assert len(rows(tmp_path, 2, host_only=True)) == 4
+    data[1]["scan"] = 1
+    path.write_text("".join(json.dumps(x) + "\n" for x in data))
+    with pytest.raises(ValueError, match="inconsistent strategy"):
+        rows(tmp_path, 2, host_only=True)

@@ -40,6 +40,8 @@ def fixture(directory, defect=None):
         data[0]["heads"] = 96
     elif defect == "mode":
         data[0]["cut"] = 1
+    elif defect == "order":
+        data[0]["send_first"] = True
     elif defect == "device":
         task = dict(header, fused_us=4, base_device_us=9, fused_device_us=4)
         write_csv(directory / "paired.csv", [task], list(task))
@@ -59,7 +61,7 @@ def test_max_rank_then_median(tmp_path):
     assert row["task_trace"] == "incomplete" and row["fused_device_us"] == ""
 
 
-@pytest.mark.parametrize("defect", ["rank", "duplicate", "time", "input", "shape", "mode", "median", "device"])
+@pytest.mark.parametrize("defect", ["rank", "duplicate", "time", "input", "shape", "mode", "order", "median", "device"])
 def test_inconsistent_batch(tmp_path, defect):
     fixture(tmp_path, defect)
     with pytest.raises(ValueError):

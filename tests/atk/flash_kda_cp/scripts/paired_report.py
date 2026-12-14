@@ -97,6 +97,7 @@ def trace(root, rank, calls, host_only=False):
 def rows(root, world, host_only=False):
     samples = {}
     metadata = set()
+    plans = {}
     for rank in range(world):
         log = (root / f"rank{rank}").read_text()
         if f"validated {rank}" not in log.splitlines():
@@ -108,7 +109,10 @@ def rows(root, world, host_only=False):
             if data["rank"] != rank or not data["finite"] or not data["stable"]:
                 raise ValueError(f"invalid output {data}")
             index, iteration = data["index"], data["iteration"]
-            metadata.add((data["suite"], data["gate"], data["scan"], data.get("cut")))
+            metadata.add((data["suite"], data["gate"]))
+            plan = data["scan"], data.get("cut"), data.get("send_first", False)
+            if plans.setdefault(index, plan) != plan:
+                raise ValueError("inconsistent strategy for the same case")
             expected = ["base", "fused"] if iteration % 2 == 0 else ["fused", "base"]
             if data["order"] != expected:
                 raise ValueError("unexpected dispatch order")

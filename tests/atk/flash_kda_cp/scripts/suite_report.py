@@ -27,8 +27,11 @@ def write_csv(path, data, keys):
 def strategy(row):
     scan = row["scan"]
     cut = row.get("cut")
+    send_first = row.get("send_first", False)
+    if type(send_first) is not bool or (send_first and scan != 3):
+        raise ValueError("invalid outgoing segment order")
     if scan == 3 and cut in range(4):
-        return f"C1-{cut}/4"
+        return f"C1-{cut}/4" + ("-send-first" if send_first else "")
     if cut is not None or scan not in (0, 1, 2):
         raise ValueError("unknown scan or cut")
     return {0: "C0", 1: "C3", 2: "C2"}[scan]

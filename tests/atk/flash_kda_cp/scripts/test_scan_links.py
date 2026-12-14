@@ -2,7 +2,7 @@
 import unittest
 
 from _kda_cp_plan import build_plan
-from scan_links import LEVELS, scan_links
+from scan_links import LEVELS, cut_order, scan_links
 
 
 class DoublingTest(unittest.TestCase):
@@ -41,6 +41,34 @@ class DoublingTest(unittest.TestCase):
     def test_zigzag_requires_a_separate_schedule(self):
         with self.assertRaises(ValueError):
             scan_links(build_plan((0, 400), (0, 1), layout="zigzag"), 0)
+
+
+class CutOrderTest(unittest.TestCase):
+    def test_only_move_an_independent_sender(self):
+        for world in (2, 3, 4, 8, 16, 32, 64, 128):
+            total = 256 * world
+            for edges in ((0, total), (0, 1, 2, 43, 256, total),
+                          (0, 63, 256 + 17, 256 + 98, 256 + 101, total),
+                          (0, total // 16, 3 * total // 16, 13 * total // 16, total)):
+                plan = build_plan(edges, tuple(reversed(range(world))))
+                for rank, part in enumerate(plan.partitions):
+                    logical = list(range(len(part.segments)))
+                    outgoing = [i for i, seg in enumerate(part.segments)
+                                if seg.slot < plan.chains[seg.seq][-1].slot]
+                    self.assertLessEqual(len(outgoing), 1)
+                    self.assertEqual(cut_order(plan, rank), logical)
+                    order = cut_order(plan, rank, True)
+                    self.assertEqual(order, outgoing + [i for i in logical if i not in outgoing])
+                    if order != logical:
+                        seg = part.segments[order[0]]
+                        self.assertEqual(plan.chains[seg.seq][0], seg)
+                        self.assertNotEqual(seg.seq, part.segments[0].seq)
+
+    def test_zigzag_preserves_fold(self):
+        plan = build_plan((0, 400), (0, 1), layout="zigzag")
+        self.assertEqual(cut_order(plan, 0), list(range(len(plan.partitions[0].segments))))
+        with self.assertRaises(ValueError):
+            cut_order(plan, 0, True)
 
 
 if __name__ == "__main__":
