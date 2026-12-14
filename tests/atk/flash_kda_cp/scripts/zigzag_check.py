@@ -11,13 +11,13 @@ import torch_npu
 from _kda_cp_plan import build_plan
 from matrix import HEADS
 from paired import Bridge, digest
-from reference import Inputs, recurrent, transform
+from reference import Inputs, recurrent, scan, transform
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--heads", type=int, choices=HEADS, default=32)
-    parser.add_argument("--cut", type=int, choices=range(4))
+    parser.add_argument("--cut", type=int, choices=range(5))
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--full-chunks", action="store_true",
                         help="Use 512-token logical pieces to exercise multi-segment Prepare")
@@ -63,9 +63,20 @@ def main():
     bridge.close()
     for layout, (raw, edges) in checks.items():
         x = transform(raw, normalize=True, sigmoid_beta=True, gate_mode="safe",
-                  lower_bound=-5., a_log=a_log)
+                      lower_bound=-5., a_log=a_log)
         expected, _, _ = recurrent(x, edges)
         torch.save(expected, f"gold-{layout}.pt")
+        if args.cut is None:
+            continue
+        mixed = transform(raw, normalize=True, sigmoid_beta=True, gate_mode="safe",
+                          lower_bound=-5., a_log=a_log, mixed=True)
+        plan = build_plan(edges, topology, layout="zigzag")
+        same, entries, exits = scan(mixed, plan, "C1", mixed=True, quarter=args.cut)
+        for chain in plan.chains:
+            assert not torch.count_nonzero(entries[chain[0]])
+            for left, right in zip(chain, chain[1:]):
+                assert torch.equal(exits[left], entries[right])
+        torch.save(same, f"mixed-{layout}.pt")
     print("validated", pe)
 
 

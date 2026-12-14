@@ -21,6 +21,13 @@ constexpr size_t ALLOCATION = TEST_GROUPS * BYTES_PER_GROUP + HELPERS * sizeof(P
 static_assert(ALLOCATION < HEAP_BYTES && TEST_GROUPS + HELPERS <= MAX_GROUPS);
 }
 
+#if TEST_SCAN == 3 && TEST_CUT_PARTS == 2 && TEST_SCAN_PIPELINE == 2
+extern "C" int kda_whole_cut()
+{
+    return 1;
+}
+#endif
+
 extern "C" int kda_init(int rank, int world, const char* endpoint)
 {
     aclshmemx_init_attr_t attr{};

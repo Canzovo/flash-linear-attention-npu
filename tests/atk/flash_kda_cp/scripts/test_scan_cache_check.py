@@ -46,3 +46,24 @@ def test_cache_audit(tmp_path, defect):
     else:
         with pytest.raises(ValueError):
             audit(tmp_path, 2, True)
+
+
+@pytest.mark.parametrize("cut", range(5))
+def test_fixed_cut_is_part_of_trace(tmp_path, cut):
+    test_cache_audit(tmp_path, None)
+    with pytest.raises(ValueError):
+        audit(tmp_path, 2, True, cut=cut)
+    for pe in range(2):
+        path = tmp_path / f"cache-{pe}.jsonl"
+        rows = [dict(json.loads(line), scan=3, cut=cut, send_first=True)
+                for line in path.read_text().splitlines()]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert len(audit(tmp_path, 2, True, cut=cut)) == 4 * len(list(cases(2)))
+    with pytest.raises(ValueError):
+        audit(tmp_path, 2, True)
+    with pytest.raises(ValueError):
+        audit(tmp_path, 2, True, cut=(cut + 1) % 5)
+    rows[-1]["send_first"] = False
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError):
+        audit(tmp_path, 2, True, cut=cut)

@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
-"""Exercise the C3 tile cache across layout, gate, wave and capacity changes."""
+"""Exercise C1 or C3 tile reuse across layout, gate, wave and capacity changes."""
 import argparse
 import json
 import math
@@ -39,7 +39,7 @@ def set_gate(raw, gate):
     raw[..., ::2 if gate == "G7" else 1] = math.log(step / (1 - step))
 
 
-def run(reverse, gates=DEFAULT_GATES):
+def run(reverse, gates=DEFAULT_GATES, cut=None):
     import torch
     from matrix import g0_npu_inputs
     from paired import Bridge, digest
@@ -48,7 +48,8 @@ def run(reverse, gates=DEFAULT_GATES):
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     topology = tuple(reversed(range(world))) if reverse else tuple(range(world))
     rank = topology.index(pe)
-    session = Bridge(rank, world, 1, rank_to_pe=topology)
+    scan = 1 if cut is None else 3
+    session = Bridge(rank, world, scan, cut=cut, rank_to_pe=topology, send_first=cut is not None)
     shapes = list(cases(world))
     records = {}
     try:
@@ -61,11 +62,13 @@ def run(reverse, gates=DEFAULT_GATES):
                     set_gate(inputs[3], gate)
                     fingerprint = digest(inputs)
                     y = session(inputs, dict(case, gate=gate), rank)
-                    if session.last_scan != 1 or not torch.isfinite(y).all().item():
+                    if session.last_scan != scan or not torch.isfinite(y).all().item():
                         raise ValueError("unexpected path or non-finite result")
                     key = case["heads"], case["tokens"], case["layout"], gate
                     record = dict(pe=pe, rank=rank, world=world, heads=key[0], tokens=key[1],
                                   layout=key[2], gate=gate, inputs=fingerprint, output=digest((y,)))
+                    if cut is not None:
+                        record.update(scan=scan, cut=cut, send_first=True)
                     if digest(inputs) != fingerprint:
                         raise ValueError("input modified")
                     if visit == 0:
@@ -83,7 +86,7 @@ def run(reverse, gates=DEFAULT_GATES):
     print("validated", pe, flush=True)
 
 
-def audit(directory, world, reverse, gates=DEFAULT_GATES):
+def audit(directory, world, reverse, gates=DEFAULT_GATES, cut=None):
     expected = [(x["heads"], x["tokens"], x["layout"], gate)
                 for x in cases(world) for gate in gates]
     rows = []
@@ -96,6 +99,12 @@ def audit(directory, world, reverse, gates=DEFAULT_GATES):
         for row in records:
             if (row["pe"], row["rank"], row["world"]) != (pe, world - 1 - pe if reverse else pe, world):
                 raise ValueError("unexpected topology")
+            if cut is None:
+                if any(k in row for k in ("scan", "cut", "send_first")):
+                    raise ValueError("expected original C3 trace")
+            elif (row.get("scan") != 3 or type(row.get("cut")) is not int or
+                  row["cut"] != cut or row.get("send_first") is not True):
+                raise ValueError("incorrect fixed-cut trace")
             for name in ("inputs", "output"):
                 if len(row[name]) != 64 or len(bytes.fromhex(row[name])) != 32:
                     raise ValueError("bad digest")
@@ -109,15 +118,16 @@ if __name__ == "__main__":
     parser.add_argument("--compare", type=Path, nargs=2, metavar=("CONTROL", "CANDIDATE"))
     parser.add_argument("--world", type=int)
     parser.add_argument("--all-gates", action="store_true", help="Also check G3, G4, G5, G7 and G8")
+    parser.add_argument("--cut", type=int, choices=range(5), help="Use a C1 prefix in quarters and send first")
     args = parser.parse_args()
     gates = ALL_GATES if args.all_gates else DEFAULT_GATES
     if args.compare:
         if not args.world or args.compare[0].resolve() == args.compare[1].resolve():
             parser.error("supply a world and distinct measurements")
-        a, b = (audit(d, args.world, args.reverse, gates) for d in args.compare)
+        a, b = (audit(d, args.world, args.reverse, gates, args.cut) for d in args.compare)
         if a != b:
             mismatch = next(i for i, (x, y) in enumerate(zip(a, b)) if x != y)
             raise ValueError(f"fingerprint mismatch at record {mismatch}")
         print(len(a), "matched records")
     else:
-        run(args.reverse, gates)
+        run(args.reverse, gates, args.cut)

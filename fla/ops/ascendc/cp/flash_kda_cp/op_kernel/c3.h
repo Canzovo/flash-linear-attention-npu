@@ -132,7 +132,7 @@ __aicore__ inline void Exchange(GM_ADDR slot, GM_ADDR src, GM_ADDR dst, int left
     }
 }
 
-template<bool StateOnly>
+template<bool StateOnly, bool KeepEntry = false>
 __aicore__ inline void Combine(__gm__ ScanGroup& group, __gm__ Summary& right, __gm__ Summary& left)
 {
     if ASCEND_IS_AIC {
@@ -157,7 +157,8 @@ __aicore__ inline void Combine(__gm__ ScanGroup& group, __gm__ Summary& right, _
         Fence<HardEvent::MTE2_V>(pipe);
         Add(b, b, product, HALF_H);
         Fence<HardEvent::V_MTE3>(pipe);
-        auto dst = StateOnly ? Bytes(left.b) : Bytes(right.b);
+        // Whole-segment handoff retires B in place, keeping the entry for replay.
+        auto dst = StateOnly && !KeepEntry ? Bytes(left.b) : Bytes(right.b);
         DataCopy(Gm<float>(dst)[row], b, HALF_H);
         Fence<HardEvent::MTE3_MTE2>(pipe);
         Fence<HardEvent::MTE3_V>(pipe);
@@ -1146,12 +1147,13 @@ __aicore__ inline void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, 
 // Cut mode never performs a doubling exchange. Reuse its unused symmetric
 // slots for the return half of Zigzag and for the local turn, respectively.
 // The saved turn must outlive prefix replay and the next segment's summary.
-__aicore__ inline void CutTransfer(__gm__ ScanGroup& group, GM_ADDR zero, Segment seg, int ticket, bool receive)
+__aicore__ inline void CutTransfer(__gm__ ScanGroup& group, GM_ADDR zero, Segment seg,
+                                     int ticket, bool receive, bool completed = false)
 {
     const int lane = GetSubBlockIdx();
     const int peer = receive ? seg.from : seg.to;
     const int offset = lane * STATE_BYTES / 2;
-    auto state = Bytes(group.left.b) + offset;
+    auto state = (completed ? Bytes(group.right.b) : Bytes(group.left.b)) + offset;
     if (peer < 0) {
         if (receive) {
             CopyHalf(state, zero + offset);
@@ -1176,7 +1178,9 @@ __aicore__ inline void RunCut(__gm__ ScanGroup& group, __gm__ Summary& seed, con
     const int len = seg.stop - seg.start;
     const int capacity = CACHE_TILES * BT;
     const bool resident = len <= capacity;
-    const int prefix = tiles * BT;
+    constexpr bool allowWhole = TEST_CUT_PARTS == 2 && EARLY_WEIGHTS;
+    const bool whole = allowWhole && tiles > 0 && tiles == (len + BT - 1) / BT;
+    const int prefix = whole ? len : tiles * BT;
     const int index = h * n + seg.start;
     auto dst = output + (seg.start * heads + h) * K * 2;
     if (resident && !join) {
@@ -1187,12 +1191,24 @@ __aicore__ inline void RunCut(__gm__ ScanGroup& group, __gm__ Summary& seed, con
         if (!resident) {
             PrepareBatch<Gate>(group, inputs, h, index + start, span);
         }
-        AdvanceSummary(group, seed, start, span / BT, span);
+        // Only a whole cut consumes the helper suffix inside this pass.
+        const int count = allowWhole ? (span + BT - 1) / BT : span / BT;
+        AdvanceSummary(group, seed, start, count, span, whole ? join : nullptr);
     }
-    // The fixed cut cannot enter the helper suffix. The segmented
-    // implementation waits only at the suffix's first read in Finish.
+    if (whole) {
+        // Receive only after the local summary is complete. Its FP32 B output
+        // now owns the outgoing state. Replay reads the original left.b.
+        if ASCEND_IS_AIV {
+            CutTransfer(group, Bytes(seed.b), seg, ticket, true);
+        }
+        Combine<true, true>(group, group.right, group.left);
+        if ASCEND_IS_AIV {
+            CutTransfer(group, Bytes(seed.b), seg, ticket, false, true);
+        }
+    }
+    // Ordinary cuts join on the first suffix read in Finish.
     if constexpr (TEST_CUT_PARTS == 0) {
-        if (join) {
+        if (!whole && join) {
             join->Wait(group);
         }
     }
@@ -1221,9 +1237,11 @@ __aicore__ inline void RunCut(__gm__ ScanGroup& group, __gm__ Summary& seed, con
         const int lane = GetSubBlockIdx();
         int offset = lane * STATE_BYTES / 2;
         auto state = Bytes(group.left.b) + offset;
-        CutTransfer(group, Bytes(seed.b), seg, ticket, false);
+        if (!whole) {
+            CutTransfer(group, Bytes(seed.b), seg, ticket, false);
+        }
         // The outgoing state is acknowledged before its local slot is reused.
-        if (prefix) {
+        if (prefix && !whole) {
             CopyHalf(state, Bytes(group.left.a) + offset);
         }
     }
@@ -1232,7 +1250,8 @@ __aicore__ inline void RunCut(__gm__ ScanGroup& group, __gm__ Summary& seed, con
         if (!resident) {
             PrepareBatch<Gate>(group, inputs, h, index + start, span);
         }
-        Finish(group, dst + start * heads * K * 2, heads * K, span, span / BT, start + span < prefix, 0, next);
+        const int count = allowWhole ? (span + BT - 1) / BT : span / BT;
+        Finish(group, dst + start * heads * K * 2, heads * K, span, count, start + span < prefix, 0, next);
     }
 }
 

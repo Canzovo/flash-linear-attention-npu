@@ -88,17 +88,22 @@ def test_fixed_positions():
         segment, = plan.partitions[1].segments
         assert sorted({fixed_cuts(plan, 1, i)[0] for i in range(4)}) == list(segment.cuts())
         assert max(segment.cuts()) * 64 < n
-    with pytest.raises(ValueError):
-        fixed_cuts(plan, 1, 4)
+        assert fixed_cuts(plan, 1, 4) == [segment.chunks]
+        assert fixed_cuts(plan, 0, 4) == fixed_cuts(plan, 3, 4) == [0]
+    for invalid in (-1, 5):
+        with pytest.raises(ValueError):
+            fixed_cuts(plan, 1, invalid)
 
 
 def test_cut_turn():
     plan = build_plan((0, 4*512), (3, 2, 1, 0), layout="zigzag")
     assert fixed_cuts(plan, 0, 3) == [0, 0]
     assert fixed_cuts(plan, 3, 3) == [3, 3]
+    assert fixed_cuts(plan, 3, 4) == [4, 4]
     # A packed reset at the turn breaks the physical self-edge.
     plan = build_plan((0, 1024, 2048), (3, 2, 1, 0), layout="zigzag")
     assert fixed_cuts(plan, 3, 3) == [0, 0]
+    assert fixed_cuts(plan, 3, 4) == [0, 0]
 
 
 @pytest.mark.parametrize("owner", range(16))

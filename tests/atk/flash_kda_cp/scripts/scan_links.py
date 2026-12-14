@@ -95,7 +95,7 @@ def tree_links(plan, rank, owner=(1 << LOCAL_LEVELS) - 1, *, levels=LOCAL_LEVELS
 
 def fixed_cuts(plan, rank, quarter):
     """Only interior segments can expedite a handoff by applying a summary."""
-    if quarter not in range(4):
+    if quarter not in range(5):
         raise ValueError("invalid fixed cut")
     cuts = []
     for seg in plan.partitions[rank].segments:

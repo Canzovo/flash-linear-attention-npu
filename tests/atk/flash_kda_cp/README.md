@@ -77,8 +77,17 @@ scripts="$REPO/tests/atk/flash_kda_cp/scripts"
 | --- | ---: | --- |
 | 真实状态交接 | 0 | 无 |
 | 固定切点 | 3 | `--cut 0`、`--cut 1`、`--cut 2` 或 `--cut 3` |
+| 整段摘要交接 | 3 | `--cut 4`，只支持下述测试构建 |
 | 分层扫描 | 2 | `--tree --hosts-by-pe` 后按 PE 逐项列出实际主机编号 |
 | 递归倍增 | 1 | `--scan` |
+
+C1 整段交接在内部段上构造完整摘要，保留实际入口并在发出尾态后生成本地输出。首末段仍取零切点。使用独立目录构建下列测试库，再设置 `KDA_BRIDGE`。启动前检查库的 `kda_whole_cut` 声明。该配置也可用普通切点进行对照。连续切分可加 `--send-first`，Zigzag 使用逻辑顺序。
+
+```bash
+TEST_LOCAL_X=1 TEST_SCAN_PIPELINE=2 TEST_CUT_PARTS=2 TEST_PREP_HELPERS=4 \
+    TEST_CACHE_TILES=128 TEST_GROUPS=16 TEST_SCAN=3 bash "$build" bridge
+export KDA_BRIDGE="$PWD/libkda_cp.so"
+```
 
 每个 Rank 单独设置 `RANK`、`LOCAL_RANK`、`WORLD_SIZE`、`MASTER_ADDR`、`MASTER_PORT` 和 SHMEM 的 `BOOTSTRAP`，各 Rank 在同一结果目录下写入不同文件。以下示例要求已经启动完整的 128 个进程，且每个进程绑定不同的物理卡。扩展表 CP128 的下标为 54 至 71，可按头数分成每批 6 例。主表 CP2、CP4、CP8 分别取 0～17、18～35、36～53，改用 `--suite main`。
 
@@ -102,6 +111,18 @@ python "$scripts/suite_report.py" --suite extended --worlds 128 --out "$OUT" "$B
 
 脚本逐例复核 Rank 数量、形状、布局、策略、同一 Rank 的输入输出哈希和计时区间。每轮取最慢 Rank，随后按各路中位数计算加速比。用例遗漏或跨批次重复均终止汇总。没有完整设备任务的批次只保留端到端结果。汇总同时生成未达两倍的用例、退化用例和逐调用压缩 CSV。
 
+## C1 与 C3 缓存复访
+
+使用同一个桥接库配置、相同 PE 映射和相同切点，对比两个独立构建。每个 PE 独立写记录，运行环境设置同配对测试。C1 按四分之一为单位传入切点，并对独立发送段优先排序。省略 `--cut` 时使用原有 C3 检查。C1 的零切点需要显式传入 `--cut 0`。
+
+```bash
+python -u "$scripts/scan_cache_check.py" --reverse --all-gates --cut 3 >"rank$RANK"
+# 两组 CP4 运行结束后
+python "$scripts/scan_cache_check.py" --world 4 --reverse --all-gates --cut 3 --compare "$control" "$candidate"
+```
+
+每个 PE 用 17 种长度和两种分段方式运行七种门控，然后逆序再次访问。每次重新创建输入并检查输入未被修改、输出有限、重复调用稳定。计入计划缓存的是边界、设备、头数、映射和切点等元数据。不同的门控数值继续使用相同的 Safe Gate 模式，不影响计划。检查器拒绝混用 C1 与 C3 记录，或对比两个不同切点。
+
 ## Zigzag 设备检查
 
 为每个 PE 设置 `RANK`、`LOCAL_RANK`、`WORLD_SIZE` 和同一个 `BOOTSTRAP`。由测试启动器在每个进程传入 `KDA_BRIDGE` 并在独立结果目录发射。以下示例使用 CP4 的 C1，构建桥接库时指定 `TEST_SCAN=3`。C0 使用 `TEST_SCAN=0` 并省略 `--cut`。C2、C3 设备入口仅支持连续切分。
@@ -112,7 +133,7 @@ python -u "$scripts/zigzag_check.py" --heads 32 --cut 3 --reverse >"rank$RANK" 2
 python "$scripts/zigzag_report.py" . 4
 ```
 
-检查连续调用三次的输出一致性，切换 dense、packed 和折返点重置后再回到 dense。按逻辑位置拼接并与未切分 FP64 递推对照。
+检查连续调用三次的输出一致性，切换 dense、packed 和折返点重置后再回到 dense。按逻辑位置拼接并与未切分 FP64 递推对照。指定 C1 切点时，检查程序还会保存同切点的分块混合精度参考结果 `mixed-*.pt` 并检查参考链的入口和尾态。
 
 ## 未完成的正式验收
 

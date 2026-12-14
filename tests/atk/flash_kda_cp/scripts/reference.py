@@ -193,7 +193,7 @@ def hierarchical(groups, summaries, initial):
 
 def scan(x, plan, strategy, *, mixed=False, quarter=2, scale=128**-0.5):
     """Return global output and every segment's actual entry and exit."""
-    if strategy not in ("C0", "C1", "C2", "C3") or quarter not in range(4):
+    if strategy not in ("C0", "C1", "C2", "C3") or quarter not in range(5):
         raise ValueError("invalid scan policy")
     if x.q.dtype != (torch.float32 if mixed else torch.float64) or len(x.q) != plan.boundaries[-1]:
         raise ValueError("incompatible inputs and plan")
@@ -218,7 +218,8 @@ def scan(x, plan, strategy, *, mixed=False, quarter=2, scale=128**-0.5):
             for seg in chain:
                 h = incoming.get(seg, state)
                 entries[seg][head] = h
-                cut = seg.chunks * quarter // 4 if strategy == "C1" else 0
+                interior = seg != chain[0] and seg != chain[-1]
+                cut = seg.chunks * quarter // 4 if strategy == "C1" and interior else 0
                 prefix = blocks[seg][:cut]
                 state = apply(summarize(prefix, zero), h) if cut else h
                 for j, block in enumerate(blocks[seg][cut:], cut):

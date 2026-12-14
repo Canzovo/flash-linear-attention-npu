@@ -9,6 +9,7 @@ import torch
 
 from _kda_cp_plan import build_plan, local_neighbors
 from matrix import cases
+from scan_links import fixed_cuts
 from reference import Inputs, apply, compose, prepare, recurrent, scan, summarize, transform
 
 
@@ -95,7 +96,7 @@ def test_exact_recurrence(edges, world, layout):
     plan = build_plan(edges, range(world), layout=layout, hosts_by_pe=[r // 3 for r in range(world)])
     checkpoints = [seg.start for chain in plan.chains for seg in chain]
     expected, initial, tails = recurrent(x, edges, capture=checkpoints)
-    for path, cut in [("C0", 0), ("C1", 1), ("C1", 2), ("C1", 3), ("C2", 0), ("C3", 0)]:
+    for path, cut in [("C0", 0), ("C1", 1), ("C1", 2), ("C1", 3), ("C1", 4), ("C2", 0), ("C3", 0)]:
         out, entries, exits = scan(x, plan, path, quarter=cut)
         torch.testing.assert_close(out, expected)
         for chain in plan.chains:
@@ -132,17 +133,26 @@ def test_mixed_precision(retention):
             assert torch.equal(out, reference[0])
 
 
-def test_c1_uses_fixed_cut_and_preserves_sent_tail():
+@pytest.mark.parametrize("quarter,count", [(2, 2), (4, 5)])
+def test_c1_uses_fixed_cut_and_preserves_sent_tail(quarter, count):
     x = transform(sample(780), normalize=True, sigmoid_beta=True, mixed=True)
     plan = build_plan((0, 780), range(3))
     _, mid, last = plan.chains[0]
-    _, entries, exits = scan(x, plan, "C1", mixed=True, quarter=2)
+    assert [fixed_cuts(plan, r, quarter) for r in range(3)] == [[0], [count], [0]]
+    with pytest.raises(ValueError):
+        fixed_cuts(plan, 1, 5)
+    out, entries, exits = scan(x, plan, "C1", mixed=True, quarter=quarter)
     blocks = [prepare(x, t, min(t + 64, mid.stop), 0, mixed=True, scale=128**-0.5)
               for t in range(mid.start, mid.stop, 64)]
-    state = apply(summarize(blocks[:2], torch.zeros(128, 128)), entries[mid][0])
-    for block in blocks[2:]:
+    state = apply(summarize(blocks[:count], torch.zeros(128, 128)), entries[mid][0])
+    for block in blocks[count:]:
         state, _ = block.step(state)
     assert torch.equal(entries[last][0], state) and torch.equal(exits[mid][0], state)
+    h = entries[mid][0]
+    for j, block in enumerate(blocks[:count]):
+        h, expected = block.step(h)
+        t = mid.start + 64 * j
+        assert torch.equal(out[t:t + len(expected), 0], expected)
 
 
 def test_noncommuting_summary():

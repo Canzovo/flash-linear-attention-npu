@@ -73,6 +73,8 @@ class Bridge:
         self.scan = scan
         self.rank, self.world = rank, world
         self.lib = ct.CDLL(os.environ["KDA_BRIDGE"])
+        if self.cut == 4 and (scan != 3 or not getattr(self.lib, "kda_whole_cut", lambda: 0)()):
+            raise ValueError("full prefix needs the isolated C1 handoff build")
         # Depth is immutable throughout a session. The original bridge has
         # four local levels and does not expose the experimental query.
         query_depth = getattr(self.lib, "kda_tree_depth", None)
@@ -157,7 +159,7 @@ def main():
     strategy = parser.add_mutually_exclusive_group()
     strategy.add_argument("--scan", action="store_const", dest="scan", const=1, default=0)
     strategy.add_argument("--tree", action="store_const", dest="scan", const=2)
-    strategy.add_argument("--cut", type=int, choices=range(4), help="Fixed prefix in quarters")
+    strategy.add_argument("--cut", type=int, choices=range(5), help="Fixed prefix in quarters")
     strategy.add_argument("--policy", type=Path, help="Offline C2/C3 calibration for this benchmark build")
     parser.add_argument("--send-first", action="store_true", help="C1 independent outgoing segment first")
     parser.add_argument("--hosts-by-pe", type=int, nargs="+",
