@@ -81,61 +81,119 @@ __aicore__ inline void MatFp32(TPipe& pipe, GM_ADDR lhs, GM_ADDR rhs, GM_ADDR ou
     Fence<HardEvent::FIX_MTE2>(pipe);
 }
 
-__aicore__ inline void AdvanceA(__gm__ ScanGroup& group, int tile, int valid, bool first)
+// Keep B resident through the batch. Compute WA while the vector cores
+// form the BF16 residual. The left summary is dead until the first exchange,
+// so its two matrices can hold WA and Kg^T WA.
+__aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, int start, int count, int span)
 {
-    auto& cache = group.cache;
+    auto& s = group.cache;
+    TPipe pipe;
     if ASCEND_IS_AIC {
-        TPipe pipe;
-        CrossCoreWaitFlag<2, PIPE_MTE2>(0);
-        // The first WA is W since the segment starts with A = I.
-        if (!first) {
-            MatFp32<BT, K>(pipe, Bytes(group.w), Bytes(group.right.a), Bytes(cache.product));
+        for (int tile = 0; tile < count; ++tile) {
+            const bool first = start == 0 && tile == 0;
+            CrossCoreWaitFlag<2, PIPE_MTE2>(0);
+            Multiply<BT, K>(pipe, Bytes(s.w + tile * TILE), Bytes(s.shadow));
+            Store<float, BT>(pipe, Bytes(s.product), BT);
+            CrossCoreSetFlag<2, PIPE_FIX>(1);
+            CrossCoreWaitFlag<2, PIPE_MTE2>(2);
+            if (!first) {
+                MatFp32<BT, K>(pipe, Bytes(group.w), Bytes(group.right.a), Bytes(group.left.b));
+            }
+            MatFp32<K, BT, true>(pipe, Bytes(group.kg), first ? Bytes(group.w) : Bytes(group.left.b),
+                                 Bytes(group.left.a));
+            CrossCoreSetFlag<2, PIPE_FIX>(3);
+            CrossCoreWaitFlag<2, PIPE_MTE2>(4);
+            Multiply<K, BT, true>(pipe, Bytes(s.kg + tile * TILE), Bytes(s.x));
+            Store<float, K>(pipe, Bytes(s.delta), K);
+            CrossCoreSetFlag<2, PIPE_FIX>(5);
         }
-        MatFp32<K, BT, true>(pipe, Bytes(group.kg), first ? Bytes(group.w) : Bytes(cache.product),
-                             Bytes(cache.delta));
-        CrossCoreSetFlag<2, PIPE_FIX>(1);
     }
     if ASCEND_IS_AIV {
-        TPipe pipe;
         const int lane = GetSubBlockIdx();
         const int row = lane * HALF_H;
         const int tok = lane * HALF_X;
-        const int off = tile * TILE + tok;
-        LocalTensor<bfloat16_t> tmp(TPosition::VECCALC, 0, TILE);
-        LocalTensor<float> fp(TPosition::VECCALC, 16384, TILE);
-        LocalTensor<float> state(TPosition::VECCALC, 49152, HALF_H);
-        LocalTensor<float> delta(TPosition::VECCALC, 81920, HALF_H);
-        LocalTensor<float> decay(TPosition::VECCALC, 114688, K / 2);
-        DataCopy(tmp, Gm<bfloat16_t>(Bytes(cache.w))[off], HALF_X);
-        DataCopy(tmp[HALF_X], Gm<bfloat16_t>(Bytes(cache.kg))[off], HALF_X);
+        LocalTensor<float> b(TPosition::VECCALC, 0, HALF_H);
+        LocalTensor<float> a(TPosition::VECCALC, 32768, HALF_H);
+        LocalTensor<bfloat16_t> tmp(TPosition::VECCALC, 65536, HALF_H);
+        LocalTensor<float> fp(TPosition::VECCALC, 81920, TILE);
+        LocalTensor<float> residual(TPosition::VECCALC, 114688, HALF_X);
+        LocalTensor<float> work(TPosition::VECCALC, 131072, HALF_H);
+        LocalTensor<float> decay(TPosition::VECCALC, 163840, K / 2);
+        LocalTensor<float> factors(TPosition::VECCALC, 164096, 512);
+        LocalTensor<bfloat16_t> u(TPosition::VECCALC, 166144, HALF_X);
+        DataCopy(b, Gm<float>(start ? Bytes(group.right.b) : Bytes(group.zeros))[row], HALF_H);
+        DataCopy(a, Gm<float>(start ? Bytes(group.right.a) : Bytes(group.identity))[row], HALF_H);
         Fence<HardEvent::MTE2_V>(pipe);
-        Cast(fp, tmp, RoundMode::CAST_NONE, TILE);
-        const int begin = lane * (BT / 2);
-        if (valid < begin + BT / 2) {
-            const int count = valid > begin ? (valid - begin) * K : 0;
+        for (int tile = 0; tile < count; ++tile) {
+            const int valid = span - tile * BT < BT ? span - tile * BT : BT;
+            const int off = tile * TILE + tok;
+            Cast(tmp, b, RoundMode::CAST_RINT, HALF_H);
+            Fence<HardEvent::V_MTE3>(pipe);
+            DataCopy(Gm<bfloat16_t>(Bytes(s.shadow))[row], tmp, HALF_H);
+            CrossCoreSetFlag<2, PIPE_MTE3>(0);
+            DataCopy(decay, Gm<float>(Bytes(s.gk))[tile * TILE + (valid - 1) * K + lane * K / 2], K / 2);
+            DataCopy(u, Gm<bfloat16_t>(Bytes(s.u))[off], HALF_X);
+            Fence<HardEvent::MTE3_MTE2>(pipe);
+            DataCopy(tmp, Gm<bfloat16_t>(Bytes(s.w))[off], HALF_X);
+            DataCopy(tmp[HALF_X], Gm<bfloat16_t>(Bytes(s.kg))[off], HALF_X);
+            Fence<HardEvent::MTE2_V>(pipe);
+            const int begin = lane * (BT / 2);
+            const int live = valid > begin ? (valid - begin) * K : 0;
+            if (live < HALF_X) {
+                Duplicate(tmp[live], bfloat16_t(0), HALF_X - live);
+                Duplicate(tmp[HALF_X + live], bfloat16_t(0), HALF_X - live);
+                PipeBarrier<PIPE_V>();
+                Fence<HardEvent::V_MTE3>(pipe);
+                DataCopy(Gm<bfloat16_t>(Bytes(s.kg))[off + live], tmp[HALF_X + live], HALF_X - live);
+            }
+            Cast(fp, tmp, RoundMode::CAST_NONE, TILE);
+            Fence<HardEvent::V_MTE3>(pipe);
+            DataCopy(Gm<float>(Bytes(group.w))[tok], fp, HALF_X);
+            DataCopy(Gm<float>(Bytes(group.kg))[tok], fp[HALF_X], HALF_X);
+            CrossCoreSetFlag<2, PIPE_MTE3>(2);
+            CrossCoreWaitFlag<2, PIPE_MTE2>(1);
+            DataCopy(work, Gm<float>(Bytes(s.product))[tok], HALF_X);
+            Cast(residual, u, RoundMode::CAST_NONE, HALF_X);
+            Fence<HardEvent::MTE2_V>(pipe);
             PipeBarrier<PIPE_V>();
-            Duplicate(fp[count], 0.0f, HALF_X - count);
-            Duplicate(fp[HALF_X + count], 0.0f, HALF_X - count);
+            Sub(residual, residual, work, HALF_X);
+            PipeBarrier<PIPE_V>();
+            Cast(u, residual, RoundMode::CAST_RINT, HALF_X);
+            if (live < HALF_X) {
+                PipeBarrier<PIPE_V>();
+                Duplicate(u[live], bfloat16_t(0), HALF_X - live);
+            }
+            Fence<HardEvent::V_MTE3>(pipe);
+            DataCopy(Gm<bfloat16_t>(Bytes(s.x))[tok], u, HALF_X);
+            CrossCoreSetFlag<2, PIPE_MTE3>(4);
+            Exp(decay, decay, K / 2);
+            PipeBarrier<PIPE_V>();
+            Brcb(factors, decay, 8, {1, 8});
+            PipeBarrier<PIPE_V>();
+            BinaryRepeatParams p{1, 1, 0, 16, 16, 1};
+            Mul(a, a, factors, 64, K / 2, p);
+            Mul(a[64], a[64], factors, 64, K / 2, p);
+            Mul(b, b, factors, 64, K / 2, p);
+            Mul(b[64], b[64], factors, 64, K / 2, p);
+            Fence<HardEvent::V_MTE2>(pipe);
+            CrossCoreWaitFlag<2, PIPE_MTE2>(3);
+            DataCopy(work, Gm<float>(Bytes(group.left.a))[row], HALF_H);
+            Fence<HardEvent::MTE2_V>(pipe);
+            PipeBarrier<PIPE_V>();
+            Sub(a, a, work, HALF_H);
+            Fence<HardEvent::V_MTE3>(pipe);
+            DataCopy(Gm<float>(Bytes(group.right.a))[row], a, HALF_H);
+            Fence<HardEvent::V_MTE2>(pipe);
+            CrossCoreWaitFlag<2, PIPE_MTE2>(5);
+            DataCopy(work, Gm<float>(Bytes(s.delta))[row], HALF_H);
+            Fence<HardEvent::MTE2_V>(pipe);
+            Add(b, b, work, HALF_H);
+            PipeBarrier<PIPE_V>();
+            Fence<HardEvent::MTE3_MTE2>(pipe);
+            Fence<HardEvent::MTE3_V>(pipe);
         }
         Fence<HardEvent::V_MTE3>(pipe);
-        DataCopy(Gm<float>(Bytes(group.w))[tok], fp, HALF_X);
-        DataCopy(Gm<float>(Bytes(group.kg))[tok], fp[HALF_X], HALF_X);
-        CrossCoreSetFlag<2, PIPE_MTE3>(0);
-        DataCopy(state, Gm<float>(first ? Bytes(group.identity) : Bytes(group.right.a))[row], HALF_H);
-        DataCopy(decay, Gm<float>(Bytes(cache.gk))[tile * TILE + (valid - 1) * K + lane * K / 2], K / 2);
-        Fence<HardEvent::MTE2_V>(pipe);
-        Exp(decay, decay, K / 2);
-        Fence<HardEvent::V_S>(pipe);
-        for (int i = 0; i < K / 2; ++i) {
-            Muls(state[i * K], state[i * K], decay.GetValue(i), K);
-        }
-        CrossCoreWaitFlag<2, PIPE_MTE2>(1);
-        DataCopy(delta, Gm<float>(Bytes(cache.delta))[row], HALF_H);
-        Fence<HardEvent::MTE2_V>(pipe);
-        PipeBarrier<PIPE_V>();
-        Sub(state, state, delta, HALF_H);
-        Fence<HardEvent::V_MTE3>(pipe);
-        DataCopy(Gm<float>(Bytes(group.right.a))[row], state, HALF_H);
+        DataCopy(Gm<float>(Bytes(group.right.b))[row], b, HALF_H);
         Fence<HardEvent::MTE3_MTE2>(pipe);
         Fence<HardEvent::MTE3_V>(pipe);
     }
@@ -226,6 +284,97 @@ __aicore__ inline void Prefix(__gm__ ScanGroup& group, const __gm__ Links& links
     }
 }
 
+// Use the wait for X to compute Qg H,
+// then accumulate Aqk X in the same L0C and issue just one output Fixpipe.
+// The two vectors retain the FP32 state throughout this batch.
+__aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int stride, int span,
+                              int count, bool carry)
+{
+    auto& s = group.cache;
+    TPipe pipe;
+    if ASCEND_IS_AIC {
+        for (int tile = 0; tile < count; ++tile) {
+            int valid = span - tile * BT < BT ? span - tile * BT : BT;
+            auto out = output + tile * BT * stride * 2;
+            CrossCoreWaitFlag<2, PIPE_MTE2>(0);
+            Multiply<BT, K>(pipe, Bytes(s.w + tile * TILE), Bytes(s.shadow));
+            Store<float, BT>(pipe, Bytes(s.product), BT);
+            CrossCoreSetFlag<2, PIPE_FIX>(1);
+            Multiply<BT, K>(pipe, Bytes(s.qg + tile * TILE), Bytes(s.shadow));
+            CrossCoreWaitFlag<2, PIPE_MTE2>(2);
+            Multiply<BT, BT>(pipe, Bytes(s.aqk + tile * BT * BT), Bytes(s.x), false);
+            Store<bfloat16_t, BT>(pipe, out, valid, stride);
+            Multiply<K, BT, true>(pipe, Bytes(s.kg + tile * TILE), Bytes(s.x));
+            Store<float, K>(pipe, Bytes(s.delta), K);
+            CrossCoreSetFlag<2, PIPE_FIX>(3);
+        }
+    }
+    if ASCEND_IS_AIV {
+        const int lane = GetSubBlockIdx();
+        const int row = lane * HALF_H;
+        const int tok = lane * HALF_X;
+        LocalTensor<float> state(TPosition::VECCALC, 0, HALF_H);
+        LocalTensor<float> work(TPosition::VECCALC, 32768, HALF_H);
+        LocalTensor<float> residual(TPosition::VECCALC, 65536, HALF_X);
+        LocalTensor<bfloat16_t> tmp(TPosition::VECCALC, 81920, HALF_H);
+        LocalTensor<float> decay(TPosition::VECCALC, 98304, K / 2);
+        LocalTensor<float> factors(TPosition::VECCALC, 98560, 512);
+        LocalTensor<bfloat16_t> u(TPosition::VECCALC, 100608, HALF_X);
+        auto h = Gm<float>(Bytes(group.left.b))[row];
+        DataCopy(state, h, HALF_H);
+        Fence<HardEvent::MTE2_V>(pipe);
+        for (int tile = 0; tile < count; ++tile) {
+            Cast(tmp, state, RoundMode::CAST_RINT, HALF_H);
+            Fence<HardEvent::V_MTE3>(pipe);
+            DataCopy(Gm<bfloat16_t>(Bytes(s.shadow))[row], tmp, HALF_H);
+            CrossCoreSetFlag<2, PIPE_MTE3>(0);
+            DataCopy(u, Gm<bfloat16_t>(Bytes(s.u))[tile * TILE + tok], HALF_X);
+            int last = (tile + 1) * BT < span ? (tile + 1) * BT - 1 : span - 1;
+            DataCopy(decay, Gm<float>(Bytes(s.gk))[last * K + lane * K / 2], K / 2);
+            Fence<HardEvent::MTE2_V>(pipe);
+            Cast(residual, u, RoundMode::CAST_NONE, HALF_X);
+            CrossCoreWaitFlag<2, PIPE_MTE2>(1);
+            DataCopy(work, Gm<float>(Bytes(s.product))[tok], HALF_X);
+            Exp(decay, decay, K / 2);
+            PipeBarrier<PIPE_V>();
+            Brcb(factors, decay, 8, {1, 8});
+            Fence<HardEvent::MTE2_V>(pipe);
+            Sub(residual, residual, work, HALF_X);
+            PipeBarrier<PIPE_V>();
+            Cast(u, residual, RoundMode::CAST_RINT, HALF_X);
+            const int live = (span - tile * BT - lane * (BT / 2)) * K;
+            if (live < HALF_X) {
+                int n = live > 0 ? live : 0;
+                PipeBarrier<PIPE_V>();
+                Duplicate(u[n], bfloat16_t(0), HALF_X - n);
+                Fence<HardEvent::V_MTE3>(pipe);
+                DataCopy(Gm<bfloat16_t>(Bytes(s.kg))[tile * TILE + tok + n], u[n], HALF_X - n);
+            }
+            Fence<HardEvent::V_MTE3>(pipe);
+            DataCopy(Gm<bfloat16_t>(Bytes(s.x))[tok], u, HALF_X);
+            CrossCoreSetFlag<2, PIPE_MTE3>(2);
+            BinaryRepeatParams p{1, 1, 0, 16, 16, 1};
+            Mul(state, state, factors, 64, K / 2, p);
+            Mul(state[64], state[64], factors, 64, K / 2, p);
+            Fence<HardEvent::V_MTE2>(pipe);
+            CrossCoreWaitFlag<2, PIPE_MTE2>(3);
+            DataCopy(work, Gm<float>(Bytes(s.delta))[row], HALF_H);
+            Fence<HardEvent::MTE2_V>(pipe);
+            PipeBarrier<PIPE_V>();
+            Add(state, state, work, HALF_H);
+            PipeBarrier<PIPE_V>();
+            Fence<HardEvent::MTE3_V>(pipe);
+            Fence<HardEvent::MTE3_MTE2>(pipe);
+        }
+        if (carry) {
+            Fence<HardEvent::V_MTE3>(pipe);
+            DataCopy(h, state, HALF_H);
+            Fence<HardEvent::MTE3_MTE2>(pipe);
+            Fence<HardEvent::MTE3_V>(pipe);
+        }
+    }
+}
+
 template<uint32_t Gate>
 __global__ __mix__(1, 2) void KdaC3(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k,
                                    GM_ADDR v, GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output,
@@ -249,12 +398,6 @@ __global__ __mix__(1, 2) void KdaC3(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_
             const int len = seg.stop - seg.start;
             // An ordered contiguous segment sends one summary at most. Endpoints
             // with no successor can skip both A and B construction altogether.
-            if ASCEND_IS_AIV {
-                if (seg.to >= 0) {
-                    const int off = GetSubBlockIdx() * STATE_BYTES / 2;
-                    CopyHalf(Bytes(group.right.b) + off, Bytes(group.zeros) + off);
-                }
-            }
             // On long segments using summaries, recompute only
             // Prepare (not the state or output) when the full cache does not fit.
             for (int pass = seg.to >= 0 ? 0 : 1; pass <= 1; ++pass) {
@@ -289,26 +432,12 @@ __global__ __mix__(1, 2) void KdaC3(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_
                     if (pass == 1 && start == 0) {
                         Prefix(group, links[i], seg, ticket);
                     }
-                    for (int tile = 0; tile < count; ++tile) {
-                        const int valid = span - tile * BT < BT ? span - tile * BT : BT;
-                        if (pass == 0) {
-                            if ASCEND_IS_AIC {
-                                CubeStep<false>(cache, nullptr, valid, K, tile);
-                            }
-                            if ASCEND_IS_AIV {
-                                VectorStep(cache, Bytes(group.right.b), valid, nullptr, nullptr, tile);
-                            }
-                            AdvanceA(group, tile, valid, start == 0 && tile == 0);
-                        } else {
-                            if ASCEND_IS_AIC {
-                                const int t = seg.start + start + tile * BT;
-                                CubeStep(cache, output + (t * heads + h) * K * 2, valid, heads * K, tile);
-                            }
-                            if ASCEND_IS_AIV {
-                                VectorStep(cache, Bytes(group.left.b), valid, nullptr, nullptr, tile);
-                            }
-                        }
+                    if (pass == 0) {
+                        AdvanceSummary(group, start, count, span);
+                        continue;
                     }
+                    auto dst = output + ((seg.start + start) * heads + h) * K * 2;
+                    Finish(group, dst, heads * K, span, count, start + span < len);
                 }
             }
         }
