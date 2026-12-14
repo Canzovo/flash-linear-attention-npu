@@ -26,6 +26,7 @@ __aicore__ inline void ApplyWeight(LocalTensor<float> dst, LocalTensor<float> pr
 }
 
 constexpr bool PREFETCH_SCAN = TEST_SCAN_PIPELINE != 0;
+constexpr bool EARLY_WEIGHTS = TEST_SCAN_PIPELINE == 2;
 // A distance has its own pair of [B, A] channels per worker and per AIV.
 // SHMEM slots are disjoint across levels even for skewed producer progress.
 constexpr int LEVELS = 7;
@@ -566,13 +567,25 @@ struct SummaryCube : OutputCube {
         auto& s = g.cache;
         CrossCoreWaitFlag<2, PIPE_MTE2>(2);
         CopyFp<BT>(2 * TILE, Bytes(g.w));
+        if constexpr (EARLY_WEIGHTS) {
+            // The FP32 state has a separate producer from the two weights.
+            // The first tile of each batch already has a committed seed.
+            Copy<BT, K>(2 * TILE, Bytes(s.w + t * TILE));
+            CopyFp<BT>(3 * TILE, Bytes(g.kg));
+            Copy<BT, K>(0, Bytes(s.kg + t * TILE));
+            if (t > 0) {
+                CrossCoreWaitFlag<2, PIPE_MTE2>(7);
+            }
+        }
         if (!first) {
             CopyFp<K>(0, Bytes(g.right.a));
         }
         Fence<HardEvent::MTE2_MTE1>(pipe);
-        Copy<BT, K>(2 * TILE, Bytes(s.w + t * TILE));
-        CopyFp<BT>(3 * TILE, Bytes(g.kg));
-        Copy<BT, K>(0, Bytes(s.kg + t * TILE));
+        if constexpr (!EARLY_WEIGHTS) {
+            Copy<BT, K>(2 * TILE, Bytes(s.w + t * TILE));
+            CopyFp<BT>(3 * TILE, Bytes(g.kg));
+            Copy<BT, K>(0, Bytes(s.kg + t * TILE));
+        }
         MmadParams mm{};
         mm.cmatrixInitVal = true;
         mm.n = K;
@@ -591,7 +604,9 @@ struct SummaryCube : OutputCube {
             Fence<HardEvent::M_FIX>(pipe);
             Write<float, BT>(TILE, Bytes(g.left.b), BT, K);
         }
-        Fence<HardEvent::MTE2_MTE1>(pipe);
+        if constexpr (!EARLY_WEIGHTS) {
+            Fence<HardEvent::MTE2_MTE1>(pipe);
+        }
         LoadLeft<K>(2 * TILE);
         CrossCoreWaitFlag<2, PIPE_MTE2>(0);
         Copy<K, K>(32768, Bytes(s.shadow));
@@ -812,6 +827,19 @@ struct PrepareJoin {
     }
 };
 
+// Both paths reuse tmp after the current shadow has been stored. The
+// next tile may be the first one owned by the suffix helper.
+__aicore__ inline void NextWeights(TPipe& pipe, __gm__ ScanGroup& group, LocalTensor<bfloat16_t> tmp,
+                                   LocalTensor<float> fp, int next, int span, const PrepareJoin* join)
+{
+    Fence<HardEvent::MTE3_MTE2>(pipe);
+    Fence<HardEvent::MTE3_V>(pipe);
+    if (join && next == join->tile) {
+        join->Wait(group);
+    }
+    PrepareWeights(pipe, group, tmp, fp, next, span);
+}
+
 // Keep B resident through the batch. Compute WA while the vector cores
 // form the BF16 residual. The left summary is dead until the first exchange,
 // so its two matrices can hold WA and Kg^T WA.
@@ -894,6 +922,9 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
             DataCopy(Gm<float>(Bytes(group.kg))[tok], fp[HALF_X], HALF_X);
             CrossCoreSetFlag<2, PIPE_MTE3>(2);
 #endif
+            if (EARLY_WEIGHTS && tile + 1 < count) {
+                NextWeights(pipe, group, tmp, fp, tile + 1, span, join);
+            }
             CrossCoreWaitFlag<2, PIPE_MTE2>(1);
             DataCopy(work, Gm<float>(Bytes(s.product))[tok], HALF_X);
             Cast(residual, u, RoundMode::CAST_NONE, HALF_X);
@@ -909,6 +940,11 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
             Fence<HardEvent::V_MTE3>(pipe);
             DataCopy(Gm<bfloat16_t>(Bytes(s.x))[tok], u, HALF_X);
             CrossCoreSetFlag<2, PIPE_MTE3>(4);
+            // WB completion proves both current weights have reached L1.
+            // Only now may this lane overwrite their GM relay.
+            if (EARLY_WEIGHTS && tile + 1 < count) {
+                PublishWeights(group, fp, tok);
+            }
             Exp(decay, decay, K / 2);
             PipeBarrier<PIPE_V>();
             Brcb(factors, decay, 8, {1, 8});
@@ -919,14 +955,8 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
             Mul(b, b, factors, 64, K / 2, p);
             Mul(b[64], b[64], factors, 64, K / 2, p);
             Fence<HardEvent::V_MTE2>(pipe);
-            if (PREFETCH_SCAN && tile + 1 < count) {
-                Fence<HardEvent::MTE3_MTE2>(pipe);
-                Fence<HardEvent::MTE3_V>(pipe);
-                // The first read of the suffix now happens one tile early.
-                if (join && tile + 1 == join->tile) {
-                    join->Wait(group);
-                }
-                PrepareWeights(pipe, group, tmp, fp, tile + 1, span);
+            if (PREFETCH_SCAN && !EARLY_WEIGHTS && tile + 1 < count) {
+                NextWeights(pipe, group, tmp, fp, tile + 1, span, join);
             }
             CrossCoreWaitFlag<2, PIPE_MTE2>(3);
             DataCopy(work, Gm<float>(Bytes(group.left.a))[row], HALF_H);
@@ -936,7 +966,11 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
             Fence<HardEvent::V_MTE3>(pipe);
             DataCopy(Gm<float>(Bytes(group.right.a))[row], a, HALF_H);
             if (PREFETCH_SCAN && tile + 1 < count) {
-                PublishWeights(group, fp, tok);
+                if constexpr (EARLY_WEIGHTS) {
+                    CrossCoreSetFlag<2, PIPE_MTE3>(7);
+                } else {
+                    PublishWeights(group, fp, tok);
+                }
             }
             Fence<HardEvent::V_MTE2>(pipe);
             CrossCoreWaitFlag<2, PIPE_MTE2>(5);

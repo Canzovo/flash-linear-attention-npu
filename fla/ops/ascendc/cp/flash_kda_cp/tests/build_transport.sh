@@ -31,7 +31,7 @@ if [[ "$parts" != 0 ]]; then
 fi
 pipeline=${TEST_SCAN_PIPELINE:-0}
 if [[ "$pipeline" != 0 ]]; then
-    [[ "$pipeline" == 1 && ( "$scan" == 1 || "$scan" == 2 ) && "$name" == bridge ]] || exit 2
+    [[ ( "$pipeline" == 1 || "$pipeline" == 2 ) && ( "$scan" == 1 || "$scan" == 2 ) && "$name" == bridge ]] || exit 2
 fi
 local_x=${TEST_LOCAL_X:-0}
 if [[ "$local_x" != 0 ]]; then
