@@ -22,6 +22,7 @@ class Candidate:
     helpers: int = 0
     state_slots: int = 0  # zero uses the original blocking handoff
     qg_in_output: bool = False  # experimental strided storage for complete tiles
+    scan_pipeline: bool = False  # TEST_SCAN_PIPELINE in the bridge
 
     def __post_init__(self):
         if self.kind not in {"C0", "C1", "C2", "C3"}:
@@ -42,6 +43,10 @@ class Candidate:
             raise ValueError("invalid Qg placement")
         if self.qg_in_output and (self.kind not in ("C1", "C3") or self.state_slots):
             raise ValueError("output staging requires a blocking C1 or C3 build")
+        if type(self.scan_pipeline) is not bool:
+            raise ValueError("invalid scan pipeline")
+        if self.scan_pipeline and (self.kind not in ("C2", "C3") or self.qg_in_output or self.state_slots):
+            raise ValueError("the scan pipeline requires a C2 or C3 matrix build")
 
 
 @dataclass(frozen=True)
@@ -97,7 +102,8 @@ class LinkTiming:
 class _Window:
     """One sequence. Logical ranks keep private progress across head waves."""
 
-    def __init__(self, depth, pes, links):
+    def __init__(self, depth, pes, links, protocol="deferred"):
+        self.protocol = protocol
         self.depth = depth
         self.pes = pes
         self.links = links
@@ -110,7 +116,7 @@ class _Window:
         # has a separate ring even when it uses the very same pair of PEs.
         slot = self.wave % self.depth if matrices == 1 else 0
         edge = self.pes[source], self.pes[target], matrices
-        key = (*edge, active, "deferred")
+        key = (*edge, active, self.protocol)
         timing = self.links.get(key)
         if not isinstance(timing, LinkTiming):
             raise Uncalibrated(key)
@@ -124,6 +130,15 @@ class _Window:
         self.release[lease] = done + timing.ack
         self.drain = max(self.drain, self.release[lease])
         return done
+
+    def finish_prefix(self, clock):
+        # MatrixPrefix drains every outgoing slot after Shift and before
+        # the local output. Waiting on a global maximum would put a barrier
+        # between unrelated ranks. There is one logical slot per PE here.
+        pending = {}
+        for (pe, _, _, _), end in self.release.items():
+            pending[pe] = max(pending.get(pe, 0), end)
+        return [max(t, pending.get(pe, 0)) for t, pe in zip(clock, self.pes)]
 
     def exchange(self, clock, edges, matrices, active, compose=0):
         # Issue *all* puts using pre-merge timestamps. Do not let the
@@ -175,19 +190,23 @@ def prepare_front(tokens, segments, cache_tiles=128):
 
 
 def _wave(chain, runs, pes, variant, active, stages, links, available, assisted, window, heads):
+    # Never borrow a blocking or state-ring calibration. The two pipeline
+    # kernels use a common slot layout but distinct send and merge protocols.
+    pipeline_key = (variant.kind + "_pipeline",) if variant.scan_pipeline else ()
+
     def cost(stage, length=0):
         key = (stage, length, active)
         # Output is BSND. On a partial last wave, the physical stride still
         # depends on the full head count. Never borrow contiguous copy costs.
         if variant.qg_in_output and ("prepare" in stage or stage in ("finish", "replay", "scan_finish")):
             key += ("qg_in_output", heads)
-        return _latency(stages, key)
+        return _latency(stages, key + pipeline_key)
 
     def transfer(i, j, matrices=1):
         source, target = pes[chain[i].rank], pes[chain[j].rank]
         if source == target:
             return 0
-        return _latency(links, (source, target, matrices, active))
+        return _latency(links, (source, target, matrices, active) + pipeline_key)
 
     def exchange(clock, edges, matrices):
         # The consumer must have arrived to acknowledge a producer. A round
@@ -266,6 +285,8 @@ def _wave(chain, runs, pes, variant, active, stages, links, available, assisted,
         distance *= 2
     shifts = zip(roots, roots[1:])
     clock = exchange(clock, shifts, 1) if window is None else window.exchange(clock, shifts, 1, active)
+    if variant.scan_pipeline and not tree:
+        clock = window.finish_prefix(clock)
     for edges in reversed(levels):
         clock = exchange(clock, ((b, a) for a, b in edges), 1)
         for _, b in edges:
@@ -301,7 +322,9 @@ def select(plan, seq, heads, cores, stages, links, evidence, incumbent, budget=2
                 continue
         done = [0.0] * len(chain)
         window = None
-        if candidate.state_slots:
+        if candidate.scan_pipeline and candidate.kind == "C3":
+            window = _Window(1, [plan.rank_to_pe[s.rank] for s in chain], links, "C3_pipeline")
+        elif candidate.state_slots:
             window = _Window(candidate.state_slots, [plan.rank_to_pe[s.rank] for s in chain], links)
         try:
             for start in range(0, heads, workers):
@@ -317,7 +340,8 @@ def select(plan, seq, heads, cores, stages, links, evidence, incumbent, budget=2
         raise Uncalibrated("no eligible, fully calibrated path")
 
     def priority(c):
-        return (scores[c], c != incumbent, c.kind, c.quarter, c.workers, c.helpers, c.state_slots, c.qg_in_output)
+        return (scores[c], c != incumbent, c.kind, c.quarter, c.workers, c.helpers, c.state_slots,
+                c.qg_in_output, c.scan_pipeline)
 
     best = min(scores, key=priority)
     if incumbent in scores and scores[best] > 0.98 * scores[incumbent]:

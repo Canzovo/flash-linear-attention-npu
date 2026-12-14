@@ -3,7 +3,8 @@
 import pytest
 
 from _kda_cp_plan import build_plan
-from schedule import Candidate, Evidence, Uncalibrated, cached_arena_bytes, prepare_front, prepare_suffix, select
+from schedule import (Candidate, Evidence, LinkTiming, Uncalibrated, cached_arena_bytes,
+                      prepare_front, prepare_suffix, select)
 
 
 def evidence(duration, repeats=5, *, passed=True, tail=True):
@@ -182,3 +183,47 @@ def test_staged_cut_requires_replay_measurement():
         select(*args)
     stages["replay", 512, 16, "qg_in_output", 16] = 1
     assert select(*args) == (staged, {staged: 7})
+
+
+@pytest.mark.parametrize("kwargs", [dict(kind="C0"), dict(kind="C1"), dict(kind="C3", state_slots=2),
+                                    dict(kind="C2", qg_in_output=True), dict(kind="C3", qg_in_output=True)])
+def test_unsupported_scan_pipeline(kwargs):
+    with pytest.raises(ValueError):
+        Candidate(scan_pipeline=True, **kwargs)
+    with pytest.raises(ValueError):
+        Candidate("C3", scan_pipeline=1)
+
+
+def test_matrix_prefix_acks_precede_local_output():
+    plan = build_plan((0, 400), (2, 0, 3, 1))
+    variant = Candidate("C3", scan_pipeline=True)
+    stages = {(name, length, 4, "C3_pipeline"): duration for name, length, duration in (
+        ("scan_prepare_summary", 100, 5), ("scan_prepare", 100, 2),
+        ("compose", 0, 3), ("scan_finish", 100, 1))}
+    links = {(a, b, 2, 4, "C3_pipeline"): LinkTiming(2, 1, 4) for a, b in ((2, 0), (0, 3), (2, 3))}
+    links.update({(a, b, 1, 4, "C3_pipeline"): LinkTiming(1, 2, 1) for a, b in ((2, 0), (0, 3), (3, 1))})
+    args = (plan, 0, 4, 4, stages, links, {variant: evidence(100)}, variant)
+    # At Shift entry the clocks are [9,11,15,2]. The last release is at
+    # 19, followed by output. A retry cannot reuse any unacknowledged slot.
+    assert select(*args) == (variant, {variant: 20})
+    links[2, 3, 2, 4, "C3_pipeline"] = LinkTiming(2, 1, 100)
+    assert select(*args) == (variant, {variant: 116})
+    # Only PE 2 finishes its first wave at 116. Other PEs can
+    # prepare the next head before that Ack, saving two units.
+    assert select(plan, 0, 8, 4, *args[4:]) == (variant, {variant: 230})
+    links[2, 3, 2, 4, "deferred"] = links.pop((2, 3, 2, 4, "C3_pipeline"))
+    with pytest.raises(Uncalibrated):
+        select(*args)
+
+
+def test_pipeline_calibration_includes_scan_family():
+    plan = build_plan((0, 200), (1, 0), hosts_by_pe=(0, 1))
+    tree = Candidate("C2", scan_pipeline=True)
+    stages = {(name, length, 2, "C2_pipeline"): 1 for name, length in (
+        ("scan_prepare_summary", 100), ("scan_finish", 100), ("compose", 0))}
+    links = {(1, 0, k, 2, "C2_pipeline"): k for k in (1, 2)}
+    args = (plan, 0, 2, 2, stages, links, {tree: evidence(100)}, tree)
+    assert select(*args) == (tree, {tree: 6})
+    stages["compose", 0, 2, "C3_pipeline"] = stages.pop(("compose", 0, 2, "C2_pipeline"))
+    with pytest.raises(Uncalibrated):
+        select(*args)

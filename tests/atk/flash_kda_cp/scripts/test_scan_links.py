@@ -38,6 +38,40 @@ class DoublingTest(unittest.TestCase):
                         for i in range(1, len(pes)):
                             self.assertEqual(full[pes[i-1]], tuple(pes[:i]))
 
+    def test_completed_prefix_never_needs_a(self):
+        # For distance s, sender i has a complete prefix when i < s.
+        # Its receiver i+s must finish exactly at this level. Keep the
+        # off-by-one cases and nontrivial PE order in the same proof.
+        for world in range(2, 129):
+            order = tuple(range(0, world, 2)) + tuple(range(1, world, 2))
+            total = 128 * world
+            plan = build_plan((0, 43, total // 3, 2 * total // 3, total - 19, total), order)
+            for chain in plan.chains:
+                peers = []
+                for seg in chain[:-1]:
+                    parts = plan.partitions[seg.rank].segments
+                    pos = parts.index(seg) * 2 * LEVELS
+                    peers.append(scan_links(plan, seg.rank)[pos:pos + 2 * LEVELS])
+                final = set()
+                for d in range(LEVELS):
+                    s = 1 << d
+                    # All sends precede the receiver's update at this level.
+                    previous = final.copy()
+                    for i, row in enumerate(peers):
+                        if row[LEVELS + d] < 0:
+                            continue
+                        j = i + s
+                        receiver = peers[j]
+                        self.assertEqual(row[LEVELS + d], order[chain[j].rank])
+                        self.assertEqual(receiver[d], order[chain[i].rank])
+                        state_only = row[d] < 0
+                        self.assertEqual(state_only, d + 1 == LEVELS or receiver[d + 1] < 0)
+                        self.assertEqual(state_only, i == 0 or i in previous)
+                        self.assertNotIn(j, final)
+                        if state_only:
+                            final.add(j)
+                self.assertEqual(final, set(range(1, len(peers))))
+
     def test_zigzag_requires_a_separate_schedule(self):
         with self.assertRaises(ValueError):
             scan_links(build_plan((0, 400), (0, 1), layout="zigzag"), 0)

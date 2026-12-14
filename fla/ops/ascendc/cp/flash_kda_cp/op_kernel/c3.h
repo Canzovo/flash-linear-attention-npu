@@ -6,6 +6,10 @@ namespace FlashKdaCp {
 #ifndef TEST_CUT_PARTS
 #define TEST_CUT_PARTS 0
 #endif
+#ifndef TEST_SCAN_PIPELINE
+#define TEST_SCAN_PIPELINE 0
+#endif
+constexpr bool PREFETCH_SCAN = TEST_SCAN_PIPELINE != 0;
 // A distance has its own pair of [B, A] channels per worker and per AIV.
 // SHMEM slots are disjoint across levels even for skewed producer progress.
 constexpr int LEVELS = 7;
@@ -92,9 +96,9 @@ __aicore__ inline void MatFp32(TPipe& pipe, GM_ADDR lhs, GM_ADDR rhs, GM_ADDR ou
 // half out of its symmetric slot before releasing the producer. No receiver
 // waits for its own outgoing acknowledgement while still owing one upstream.
 __aicore__ inline void Exchange(GM_ADDR slot, GM_ADDR src, GM_ADDR dst, int left, int right,
-                                int ticket, __gm__ int32_t* error)
+                                int ticket, __gm__ int32_t* error, int controlOffset = STATE_BYTES / 2)
 {
-    StateChannel link(slot, STATE_BYTES / 2);
+    StateChannel link(slot, controlOffset);
     if (right >= 0) {
         link.Send(src, STATE_BYTES / 2, right, ticket);
     }
@@ -169,10 +173,21 @@ __aicore__ inline void MergeLevel(__gm__ ScanGroup& group, __gm__ Summary& incom
         const int lane = GetSubBlockIdx();
         int offset = lane * STATE_BYTES / 2;
         auto* error = group.error[lane];
-        Exchange(group.slots[d][lane][0], Bytes(group.right.b) + offset, Bytes(incoming.b) + offset,
-                 left, right, ticket, error);
-        Exchange(group.slots[d][lane][1], Bytes(group.right.a) + offset, Bytes(incoming.a) + offset,
-                 left, right, ticket, error);
+        if constexpr (PREFETCH_SCAN) {
+            // Keep the same payload and control regions when a session switches
+            // from C2 to C3. A float in a payload must never alias a new ticket.
+            auto slot = Bytes(group.slots[d]);
+            const int control = sizeof(Summary) + lane * 2 * LINE_BYTES;
+            Exchange(slot + offset, Bytes(group.right.b) + offset, Bytes(incoming.b) + offset,
+                     left, right, ticket, error, control - offset);
+            Exchange(slot + STATE_BYTES + offset, Bytes(group.right.a) + offset, Bytes(incoming.a) + offset,
+                     left, right, ticket, error, control + 4 * LINE_BYTES - STATE_BYTES - offset);
+        } else {
+            Exchange(group.slots[d][lane][0], Bytes(group.right.b) + offset, Bytes(incoming.b) + offset,
+                     left, right, ticket, error);
+            Exchange(group.slots[d][lane][1], Bytes(group.right.a) + offset, Bytes(incoming.a) + offset,
+                     left, right, ticket, error);
+        }
     }
     if (left >= 0) {
         Combine<false>(group, group.right, incoming);
@@ -192,8 +207,73 @@ __aicore__ inline void Shift(__gm__ ScanGroup& group, GM_ADDR zero, int previous
     }
 }
 
+// Each distance owns a contiguous [B,A] payload followed by per-lane
+// control lines. Both halves become visible before the Cube reads them.
+// C2 uses all four control pairs, C3 uses two. C1 is a separate build.
+static_assert(4 * LANE_BYTES == sizeof(Summary) + 8 * LINE_BYTES);
+
+__aicore__ inline void MatrixPrefix(__gm__ ScanGroup& group, GM_ADDR zero, const __gm__ Links& links, Segment seg, int ticket)
+{
+    for (int d = 0; d < LEVELS; ++d) {
+        const int left = links.left[d], right = links.right[d];
+        if (left < 0 && right < 0) {
+            continue;
+        }
+        auto slot = Bytes(group.slots[d]);
+        auto& incoming = *reinterpret_cast<__gm__ Summary*>(slot);
+        const int lane = GetSubBlockIdx();
+        StateChannel channel(slot, sizeof(Summary) + lane * 2 * LINE_BYTES);
+        // Each lane sends one full FP32 matrix. Both must publish their
+        // final store before lane zero reads the other half of B.
+        if (right >= 0) {
+            if ASCEND_IS_AIV {
+                CrossCoreSetFlag<2, PIPE_MTE3>(6);
+                CrossCoreWaitFlag<2, PIPE_MTE2>(7);
+                const int off = lane * STATE_BYTES;
+                aclshmem_putmem_signal(slot + off, Bytes(&group.right) + off, STATE_BYTES,
+                                       channel.ready, ticket, ACLSHMEM_SIGNAL_SET, right);
+            }
+            if ASCEND_IS_AIC {
+                CrossCoreWaitFlag<2, PIPE_MTE2>(6);
+                CrossCoreSetFlag<2, PIPE_MTE2>(7);
+            }
+        }
+        if ASCEND_IS_AIV {
+            if (left >= 0 && !channel.Wait(channel.ready, ticket)) {
+                aclshmemx_signal_op(group.error[lane], 3, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
+            }
+        }
+        if (left >= 0) {
+            // Combine joins both AIVs before the first GM read and waits
+            // for the last Fixpipe before either lane acknowledges the slot.
+            Combine<false>(group, group.right, incoming);
+            if ASCEND_IS_AIV {
+                channel.Release(left, ticket);
+            }
+        }
+    }
+    Shift(group, zero, seg.from, seg.to, ticket);
+    // No other distance or shift uses this slot. Require every consumer
+    // to finish before the next head can issue a put to the same distance.
+    if ASCEND_IS_AIV {
+        const int lane = GetSubBlockIdx();
+        for (int d = 0; d < LEVELS; ++d) {
+            if (links.right[d] >= 0) {
+                StateChannel channel(Bytes(group.slots[d]), sizeof(Summary) + lane * 2 * LINE_BYTES);
+                if (!channel.Wait(channel.ack, ticket)) {
+                    aclshmemx_signal_op(group.error[lane], 4, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
+                }
+            }
+        }
+    }
+}
+
 __aicore__ inline void Prefix(__gm__ ScanGroup& group, GM_ADDR zero, const __gm__ Links& links, Segment seg, int ticket)
 {
+    if constexpr (PREFETCH_SCAN) {
+        MatrixPrefix(group, zero, links, seg, ticket);
+        return;
+    }
     for (int d = 0; d < LEVELS; ++d) {
         MergeLevel(group, group.left, d, links.left[d], links.right[d], ticket);
     }
@@ -401,6 +481,83 @@ struct SummaryCube : OutputCube {
         LoadData(dst, FpL1()[src], p);
     }
 
+    __aicore__ inline void StepPrefetched(TPipe& pipe, __gm__ ScanGroup& g, int t, bool first)
+    {
+        auto& s = g.cache;
+        CrossCoreWaitFlag<2, PIPE_MTE2>(2);
+        CopyFp<BT>(2 * TILE, Bytes(g.w));
+        if (!first) {
+            CopyFp<K>(0, Bytes(g.right.a));
+        }
+        Fence<HardEvent::MTE2_MTE1>(pipe);
+        Copy<BT, K>(2 * TILE, Bytes(s.w + t * TILE));
+        CopyFp<BT>(3 * TILE, Bytes(g.kg));
+        Copy<BT, K>(0, Bytes(s.kg + t * TILE));
+        MmadParams mm{};
+        mm.cmatrixInitVal = true;
+        mm.n = K;
+        if (!first) {
+            LoadTransposed<K>(FpRight(), 0);
+            LoadData2DParams ld{};
+            ld.repeatTimes = K / 8;
+            ld.srcStride = BT / 16;
+            for (int r = 0; r < BT; r += 16) {
+                LoadData(FpLeft()[r * K], FpL1()[2 * TILE + r * 8], ld);
+            }
+            Fence<HardEvent::MTE1_M>(pipe);
+            mm.m = BT;
+            mm.k = K;
+            Mmad(L0C()[TILE], FpLeft(), FpRight(), mm);
+            Fence<HardEvent::M_FIX>(pipe);
+            Write<float, BT>(TILE, Bytes(g.left.b), BT, K);
+        }
+        Fence<HardEvent::MTE2_MTE1>(pipe);
+        LoadLeft<K>(2 * TILE);
+        CrossCoreWaitFlag<2, PIPE_MTE2>(0);
+        Copy<K, K>(32768, Bytes(s.shadow));
+        Fence<HardEvent::MTE2_MTE1>(pipe);
+        if (!first) {
+            Fence<HardEvent::FIX_MTE2>(pipe);
+            CopyFp<BT>(4 * TILE, Bytes(g.left.b));
+            Fence<HardEvent::M_MTE1>(pipe);
+        }
+        LoadRight<K>(0);
+        Fence<HardEvent::MTE1_M>(pipe);
+        Gemm<BT, K>(2 * TILE, 0, 0);
+        LoadData2DParams tr{};
+        tr.ifTranspose = true;
+        tr.repeatTimes = TILE / 256;
+        tr.srcStride = 1;
+        LoadData(L0A(), L1(), tr);
+        Fence<HardEvent::M_FIX>(pipe);
+        Write<float, BT>(0, Bytes(s.product), BT, K);
+        CrossCoreSetFlag<2, PIPE_FIX>(1);
+        Fence<HardEvent::M_MTE1>(pipe);
+        LoadTransposed<BT>(FpLeft()[TILE], 3 * TILE);
+        Fence<HardEvent::MTE2_MTE1>(pipe);
+        LoadTransposed<BT>(FpRight(), first ? 2 * TILE : 4 * TILE);
+        Fence<HardEvent::MTE1_M>(pipe);
+        Fence<HardEvent::FIX_M>(pipe);
+        mm.m = K;
+        mm.k = BT;
+        Mmad(L0C(), FpLeft()[TILE], FpRight(), mm);
+        Fence<HardEvent::M_FIX>(pipe);
+        Write<float, K>(0, Bytes(g.left.a), K, K);
+        CrossCoreSetFlag<2, PIPE_FIX>(3);
+        CrossCoreWaitFlag<2, PIPE_MTE2>(4);
+        Copy<BT, K>(49152, Bytes(s.x));
+        Fence<HardEvent::MTE2_MTE1>(pipe);
+        LoadRight<BT>(K * K);
+        Fence<HardEvent::MTE1_MTE2>(pipe);
+        Fence<HardEvent::MTE1_M>(pipe);
+        Gemm<K, BT>(0, K * K, 2 * TILE);
+        Fence<HardEvent::M_MTE1>(pipe);
+        Fence<HardEvent::M_FIX>(pipe);
+        Write<float, K>(2 * TILE, Bytes(s.delta), K, K);
+        CrossCoreSetFlag<2, PIPE_FIX>(5);
+        Fence<HardEvent::FIX_M>(pipe);
+    }
+
     __aicore__ inline void StepSummary(TPipe& pipe, __gm__ ScanGroup& g, int t, bool first)
     {
         auto& s = g.cache;
@@ -485,6 +642,37 @@ struct SummaryCube : OutputCube {
     }
 };
 
+__aicore__ inline void PrepareWeights(TPipe& pipe, __gm__ ScanGroup& group,
+                                  LocalTensor<bfloat16_t> tmp, LocalTensor<float> fp, int tile, int span)
+{
+    auto& s = group.cache;
+    const int lane = GetSubBlockIdx();
+    const int tok = lane * HALF_X;
+    const int off = tile * TILE + tok;
+    const int valid = span - tile * BT < BT ? span - tile * BT : BT;
+    DataCopy(tmp, Gm<bfloat16_t>(Bytes(s.w))[off], HALF_X);
+    DataCopy(tmp[HALF_X], Gm<bfloat16_t>(Bytes(s.kg))[off], HALF_X);
+    Fence<HardEvent::MTE2_V>(pipe);
+    const int begin = lane * (BT / 2);
+    const int live = valid > begin ? (valid - begin) * K : 0;
+    if (live < HALF_X) {
+        Duplicate(tmp[live], bfloat16_t(0), HALF_X - live);
+        Duplicate(tmp[HALF_X + live], bfloat16_t(0), HALF_X - live);
+        PipeBarrier<PIPE_V>();
+        Fence<HardEvent::V_MTE3>(pipe);
+        DataCopy(Gm<bfloat16_t>(Bytes(s.kg))[off + live], tmp[HALF_X + live], HALF_X - live);
+    }
+    Cast(fp, tmp, RoundMode::CAST_NONE, TILE);
+    Fence<HardEvent::V_MTE3>(pipe);
+}
+
+__aicore__ inline void PublishWeights(__gm__ ScanGroup& group, LocalTensor<float> fp, int tok)
+{
+    DataCopy(Gm<float>(Bytes(group.w))[tok], fp, HALF_X);
+    DataCopy(Gm<float>(Bytes(group.kg))[tok], fp[HALF_X], HALF_X);
+    CrossCoreSetFlag<2, PIPE_MTE3>(2);
+}
+
 // Each helper prepares one suffix for each of four workers in head order.
 // Ready and done have a single writer per AIV and per cache generation.
 constexpr int FANOUT = 4;
@@ -536,10 +724,10 @@ struct PrepareJoin {
     {
         if ASCEND_IS_AIV {
             LocalWait(helper->done[slot][GetSubBlockIdx()], ticket, group);
-            CrossCoreSetFlag<2, PIPE_MTE3>(TEST_CUT_PARTS ? 6 : 0);
+            CrossCoreSetFlag<2, PIPE_MTE3>((TEST_CUT_PARTS || PREFETCH_SCAN) ? 6 : 0);
         }
         if ASCEND_IS_AIC {
-            CrossCoreWaitFlag<2, PIPE_MTE2>(TEST_CUT_PARTS ? 6 : 0);
+            CrossCoreWaitFlag<2, PIPE_MTE2>((TEST_CUT_PARTS || PREFETCH_SCAN) ? 6 : 0);
         }
     }
 };
@@ -559,7 +747,11 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
             if (join && tile == join->tile) {
                 join->Wait(group);
             }
-            core.StepSummary(pipe, group, tile, start == 0 && tile == 0);
+            if constexpr (PREFETCH_SCAN) {
+                core.StepPrefetched(pipe, group, tile, start == 0 && tile == 0);
+            } else {
+                core.StepSummary(pipe, group, tile, start == 0 && tile == 0);
+            }
         }
     }
     if ASCEND_IS_AIV {
@@ -578,18 +770,31 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
         DataCopy(b, Gm<float>(start ? Bytes(group.right.b) : Bytes(seed.b))[row], HALF_H);
         DataCopy(a, Gm<float>(start ? Bytes(group.right.a) : Bytes(seed.a))[row], HALF_H);
         Fence<HardEvent::MTE2_V>(pipe);
+        if constexpr (PREFETCH_SCAN) {
+            PrepareWeights(pipe, group, tmp, fp, 0, span);
+            PublishWeights(group, fp, tok);
+        }
         for (int tile = 0; tile < count; ++tile) {
-            if (join && tile == join->tile) {
+            if (!PREFETCH_SCAN && join && tile == join->tile) {
                 join->Wait(group);
             }
             const int valid = span - tile * BT < BT ? span - tile * BT : BT;
             const int off = tile * TILE + tok;
+            if constexpr (PREFETCH_SCAN) {
+                Fence<HardEvent::MTE3_V>(pipe);
+                PipeBarrier<PIPE_V>();
+            }
             Cast(tmp, b, RoundMode::CAST_RINT, HALF_H);
             Fence<HardEvent::V_MTE3>(pipe);
             DataCopy(Gm<bfloat16_t>(Bytes(s.shadow))[row], tmp, HALF_H);
             CrossCoreSetFlag<2, PIPE_MTE3>(0);
             DataCopy(decay, Gm<float>(Bytes(s.gk))[tile * K + lane * K / 2], K / 2);
             DataCopy(u, Gm<bfloat16_t>(Bytes(s.u))[off], HALF_X);
+#if TEST_SCAN_PIPELINE
+            const int begin = lane * (BT / 2);
+            const int live = valid > begin ? (valid - begin) * K : 0;
+            Fence<HardEvent::MTE2_V>(pipe);
+#else
             Fence<HardEvent::MTE3_MTE2>(pipe);
             DataCopy(tmp, Gm<bfloat16_t>(Bytes(s.w))[off], HALF_X);
             DataCopy(tmp[HALF_X], Gm<bfloat16_t>(Bytes(s.kg))[off], HALF_X);
@@ -608,6 +813,7 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
             DataCopy(Gm<float>(Bytes(group.w))[tok], fp, HALF_X);
             DataCopy(Gm<float>(Bytes(group.kg))[tok], fp[HALF_X], HALF_X);
             CrossCoreSetFlag<2, PIPE_MTE3>(2);
+#endif
             CrossCoreWaitFlag<2, PIPE_MTE2>(1);
             DataCopy(work, Gm<float>(Bytes(s.product))[tok], HALF_X);
             Cast(residual, u, RoundMode::CAST_NONE, HALF_X);
@@ -633,6 +839,15 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
             Mul(b, b, factors, 64, K / 2, p);
             Mul(b[64], b[64], factors, 64, K / 2, p);
             Fence<HardEvent::V_MTE2>(pipe);
+            if (PREFETCH_SCAN && tile + 1 < count) {
+                Fence<HardEvent::MTE3_MTE2>(pipe);
+                Fence<HardEvent::MTE3_V>(pipe);
+                // The first read of the suffix now happens one tile early.
+                if (join && tile + 1 == join->tile) {
+                    join->Wait(group);
+                }
+                PrepareWeights(pipe, group, tmp, fp, tile + 1, span);
+            }
             CrossCoreWaitFlag<2, PIPE_MTE2>(3);
             DataCopy(work, Gm<float>(Bytes(group.left.a))[row], HALF_H);
             Fence<HardEvent::MTE2_V>(pipe);
@@ -640,6 +855,9 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
             Sub(a, a, work, HALF_H);
             Fence<HardEvent::V_MTE3>(pipe);
             DataCopy(Gm<float>(Bytes(group.right.a))[row], a, HALF_H);
+            if (PREFETCH_SCAN && tile + 1 < count) {
+                PublishWeights(group, fp, tok);
+            }
             Fence<HardEvent::V_MTE2>(pipe);
             CrossCoreWaitFlag<2, PIPE_MTE2>(5);
             DataCopy(work, Gm<float>(Bytes(s.delta))[row], HALF_H);

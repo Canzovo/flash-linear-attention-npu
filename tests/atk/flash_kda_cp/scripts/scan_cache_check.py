@@ -1,0 +1,106 @@
+# Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
+"""Exercise the C3 tile cache across layout, gate, wave and capacity changes."""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+
+# Deliberately include invalid rows on both sides of the 128-block capacity.
+CASES = ((32, 63), (32, 64), (32, 65), (64, 127), (64, 128), (64, 129),
+         (32, 511), (32, 512), (32, 1024), (64, 1152), (96, 2048),
+         (64, 8064), (32, 8191), (96, 8192), (32, 8193), (32, 8320), (32, 16384))
+
+
+def cases(world):
+    if world < 2 or world > 128:
+        raise ValueError("expected a distributed CP group")
+    for heads, n in CASES:
+        length = n * world
+        for layout, edges in (("dense", (0, length)), ("packed", (0, 37, length - 43, length))):
+            yield dict(cp=world, tokens=n, heads=heads, layout=layout, cu_seqlens=edges,
+                       gate="G0", seed=413, partition_layout="contiguous")
+
+
+def run(reverse):
+    import torch
+    from matrix import g0_npu_inputs
+    from paired import Bridge, digest
+
+    pe, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
+    torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
+    topology = tuple(reversed(range(world))) if reverse else tuple(range(world))
+    rank = topology.index(pe)
+    session = Bridge(rank, world, 1, rank_to_pe=topology)
+    shapes = list(cases(world))
+    records = {}
+    try:
+        # Recreate inputs on the reverse visit, after unrelated heads and
+        # segment layouts have reused both the cache and the communication slots.
+        for visit, sequence in enumerate((shapes, reversed(shapes))):
+            for case in sequence:
+                for gate in ("G0", "G6"):
+                    inputs = g0_npu_inputs(case, rank)
+                    if gate == "G6":
+                        step = -math.log(0.9999) / 5
+                        inputs[3].fill_(math.log(step / (1 - step)))
+                    fingerprint = digest(inputs)
+                    y = session(inputs, dict(case, gate=gate), rank)
+                    if session.last_scan != 1 or not torch.isfinite(y).all().item():
+                        raise ValueError("unexpected path or non-finite result")
+                    key = case["heads"], case["tokens"], case["layout"], gate
+                    record = dict(pe=pe, rank=rank, world=world, heads=key[0], tokens=key[1],
+                                  layout=key[2], gate=gate, inputs=fingerprint, output=digest((y,)))
+                    if digest(inputs) != fingerprint:
+                        raise ValueError("input modified")
+                    if visit == 0:
+                        records[key] = record
+                    elif records[key] != record:
+                        raise ValueError(f"cache revisit changed at {key}")
+                    del inputs, y
+        if len(session.cache) != len(shapes) or len(records) != 2 * len(shapes):
+            raise ValueError("unexpected plan or record count")
+    finally:
+        session.close()
+    with Path(f"cache-{pe}.jsonl").open("x") as out:
+        for row in records.values():
+            print(json.dumps(row), file=out)
+    print("validated", pe, flush=True)
+
+
+def audit(directory, world, reverse):
+    expected = [(x["heads"], x["tokens"], x["layout"], gate)
+                for x in cases(world) for gate in ("G0", "G6")]
+    rows = []
+    for pe in range(world):
+        if f"validated {pe}" not in (directory / f"rank{pe}").read_text().splitlines():
+            raise ValueError("incomplete worker")
+        records = [json.loads(v) for v in (directory / f"cache-{pe}.jsonl").read_text().splitlines()]
+        if [(r["heads"], r["tokens"], r["layout"], r["gate"]) for r in records] != expected:
+            raise ValueError("unexpected cache sequence")
+        for row in records:
+            if (row["pe"], row["rank"], row["world"]) != (pe, world - 1 - pe if reverse else pe, world):
+                raise ValueError("unexpected topology")
+            for name in ("inputs", "output"):
+                if len(row[name]) != 64 or len(bytes.fromhex(row[name])) != 32:
+                    raise ValueError("bad digest")
+        rows.extend(records)
+    return rows
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reverse", action="store_true")
+    parser.add_argument("--compare", type=Path, nargs=2, metavar=("CONTROL", "CANDIDATE"))
+    parser.add_argument("--world", type=int)
+    args = parser.parse_args()
+    if args.compare:
+        if not args.world or args.compare[0].resolve() == args.compare[1].resolve():
+            parser.error("supply a world and distinct measurements")
+        a, b = (audit(d, args.world, args.reverse) for d in args.compare)
+        if a != b:
+            mismatch = next(i for i, (x, y) in enumerate(zip(a, b)) if x != y)
+            raise ValueError(f"fingerprint mismatch at record {mismatch}")
+        print(len(a), "matched records")
+    else:
+        run(args.reverse)
