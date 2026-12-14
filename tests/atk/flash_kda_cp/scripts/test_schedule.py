@@ -3,7 +3,7 @@
 import pytest
 
 from _kda_cp_plan import build_plan
-from schedule import Candidate, Evidence, Uncalibrated, select
+from schedule import Candidate, Evidence, Uncalibrated, prepare_suffix, select
 
 
 def evidence(duration, repeats=5, *, passed=True, tail=True):
@@ -50,3 +50,57 @@ def test_fixed_cut_overlap():
     best, scores = select(plan, 0, 1, 1, stages, links, {cut: evidence(90), direct: evidence(100)}, direct)
     assert best == cut
     assert scores == {direct: 72, cut: 63}
+
+
+@pytest.mark.parametrize("n, suffix", [(127, 0), (512, 0), (639, 0), (640, 128), (2048, 384),
+                                     (4096, 768), (8192, 1536), (8193, 0), (16384, 0)])
+def test_prepare_split(n, suffix):
+    assert prepare_suffix(n, 1) == suffix
+    assert not prepare_suffix(n, 2)
+    if suffix:
+        assert suffix % 128 == (n - suffix) % 128 == 0
+        assert suffix * 4 <= n - suffix
+        assert 0 <= n - 5 * suffix < 640
+    if n > 4096:
+        assert not prepare_suffix(n, 1, 64)
+
+
+def test_helper_constraints():
+    for args in [("C1", 16, 4), ("C2", 16, 4), ("C3", 20, 4), ("C3", 16, 1), ("C3", 21, 0)]:
+        with pytest.raises(ValueError):
+            Candidate(args[0], workers=args[1], helpers=args[2])
+    with pytest.raises(ValueError):
+        prepare_suffix(2048, 1, 96)
+
+
+def test_cooperative_prepare_calibration():
+    plan = build_plan((0, 4096), range(2))
+    plain = Candidate("C3", workers=16)
+    split = Candidate("C3", workers=16, helpers=4)
+    checks = {plain: evidence(100), split: evidence(90)}
+    links = {(0, 1, 1, 16): 1}
+    stages = {("scan_prepare_summary", 2048, 16): 10, ("scan_prepare", 2048, 16): 6,
+              ("scan_finish", 2048, 16): 4}
+    args = (stages, links, checks, plain)
+    assert select(plan, 0, 32, 20, *args) == (plain, {plain: 30})
+    stages.update({("assisted_scan_prepare_summary", 2048, 16): 8,
+                   ("assisted_scan_prepare", 2048, 16): 5})
+    assert select(plan, 0, 32, 20, *args) == (split, {plain: 30, split: 26})
+    assert select(plan, 0, 32, 19, *args) == (plain, {plain: 30})
+    # Last wave has only one head. Require a separate calibration for it.
+    with pytest.raises(Uncalibrated):
+        select(plan, 0, 33, 20, *args)
+    checks[split] = evidence(90, passed=False)
+    assert select(plan, 0, 32, 20, *args) == (plain, {plain: 30})
+
+
+def test_partial_partition_only_offloads_unbroken_rank():
+    plan = build_plan((0, 1024, 4096), (0, 1))
+    split = Candidate("C3", workers=16, helpers=4)
+    stages = {("scan_prepare_summary", 1024, 16): 12, ("assisted_scan_prepare", 2048, 16): 6,
+              ("scan_finish", 1024, 16): 2, ("scan_finish", 2048, 16): 4}
+    links = {(0, 1, 1, 16): 1}
+    checks = {split: evidence(100)}
+    assert select(plan, 1, 16, 20, stages, links, checks, split) == (split, {split: 17})
+    with pytest.raises(Uncalibrated):
+        select(plan, 0, 16, 20, stages, links, checks, split)

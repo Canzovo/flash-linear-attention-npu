@@ -55,8 +55,8 @@ int main(int argc, char** argv)
     if (!in || mode > 2 || in.peek() != std::ifstream::traits_type::eof()) {
         return 7;
     }
-    const auto key = GET_TPL_TILING_KEY(mode, 0);
-    if (key != GET_TPL_TILING_KEY(TEST_GATE, 0)) {
+    const auto key = GET_TPL_TILING_KEY(mode, 0, 0);
+    if (key != GET_TPL_TILING_KEY(TEST_GATE, 0, 0)) {
         std::fprintf(stderr, "input gate mode does not match the compiled specialization\n");
         return 7;
     }

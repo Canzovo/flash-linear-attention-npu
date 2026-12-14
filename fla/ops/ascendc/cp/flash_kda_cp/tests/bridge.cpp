@@ -14,7 +14,10 @@ constexpr size_t HEAP_BYTES = (TEST_SCAN ? 192ULL : 64ULL) << 20;
 constexpr size_t BYTES_PER_GROUP = TEST_SCAN ? sizeof(ScanGroup) +
     (TEST_SCAN == 2 ? sizeof(TreeScratch) : 0) : GROUP_BYTES;
 static_assert(TEST_GROUPS > 0 && TEST_GROUPS <= MAX_GROUPS);
-static_assert(TEST_GROUPS * BYTES_PER_GROUP < HEAP_BYTES);
+constexpr int HELPERS = TEST_PREP_HELPERS;
+static_assert(HELPERS == 0 || (HELPERS == 4 && TEST_SCAN == 1 && TEST_GROUPS == HELPERS * FANOUT));
+constexpr size_t ALLOCATION = TEST_GROUPS * BYTES_PER_GROUP + HELPERS * sizeof(PrepHelper);
+static_assert(ALLOCATION < HEAP_BYTES && TEST_GROUPS + HELPERS <= MAX_GROUPS);
 }
 
 extern "C" int kda_init(int rank, int world, const char* endpoint)
@@ -35,7 +38,7 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
     if (rc) {
         return rc;
     }
-    arena = static_cast<uint8_t*>(aclshmem_calloc(1, TEST_GROUPS * BYTES_PER_GROUP));
+    arena = static_cast<uint8_t*>(aclshmem_calloc(1, ALLOCATION));
     if (!arena) {
         aclshmem_finalize();
         return -2;
@@ -67,14 +70,15 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
 {
     if (!arena || !stream || !q || !k || !v || !g || !beta || !aLog || !out || !meta ||
         heads <= 0 || heads > 128 || nextEpoch > 0xffffff || gate > 2 ||
-        scan > 3 || GET_TPL_TILING_KEY(gate, scan) != GET_TPL_TILING_KEY(TEST_GATE, TEST_SCAN)) {
+        scan > 3 || GET_TPL_TILING_KEY(gate, scan, HELPERS) !=
+                        GET_TPL_TILING_KEY(TEST_GATE, TEST_SCAN, HELPERS)) {
         return -1;
     }
     const int groups = heads < TEST_GROUPS ? heads : TEST_GROUPS;
     const int epoch = nextEpoch++;
     if constexpr (TEST_SCAN) {
-        KdaCpScan<TEST_GATE, TEST_SCAN == 2 ? TEST_GROUPS : 0, TEST_SCAN == 3>
-            <<<groups, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta, epoch, groups);
+        KdaCpScan<TEST_GATE, TEST_SCAN == 2 ? TEST_GROUPS : 0, TEST_SCAN == 3, HELPERS>
+            <<<groups + HELPERS, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta, epoch, groups);
     } else {
         KdaC0<TEST_GATE><<<groups, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta,
                                                      nullptr, nullptr, epoch, groups);

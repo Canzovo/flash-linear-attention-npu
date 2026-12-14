@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
-"""Offline critical path estimates for the contiguous, whole-head prototypes.
+"""Offline critical path estimates for the contiguous, single-kernel prototypes.
 
 Supply one validated calibration for a fixed SoC, gate, dtype, version and
 topology. Stage latencies are *elapsed* microseconds for a complete head wave,
@@ -15,12 +15,20 @@ from statistics import median
 class Candidate:
     kind: str
     quarter: int = 0
+    workers: int = 0  # zero uses the caller's available core count
+    helpers: int = 0
 
     def __post_init__(self):
         if self.kind not in {"C0", "C1", "C2", "C3"}:
             raise ValueError("unknown scan")
         if self.quarter not in range(4) or (self.kind != "C1" and self.quarter):
             raise ValueError("invalid cut")
+        if type(self.workers) is not int or not 0 <= self.workers <= 20:
+            raise ValueError("invalid worker count")
+        if type(self.helpers) is not int or self.helpers not in (0, 4):
+            raise ValueError("invalid helper count")
+        if self.helpers and (self.kind != "C3" or self.workers != 16):
+            raise ValueError("only the 16-worker C3 kernel supports four helpers")
 
 
 @dataclass(frozen=True)
@@ -57,7 +65,18 @@ def _latency(table, key):
     return value
 
 
-def _wave(chain, runs, pes, variant, active, stages, links, available):
+def prepare_suffix(tokens, segments, cache_tiles=128):
+    """Return the helper's token count, matching two-lane Prepare in KdaCpScan."""
+    if cache_tiles not in (64, 128):
+        raise ValueError("unsupported tile capacity")
+    if segments != 1 or not 0 < tokens <= 64 * cache_tiles or tokens % 128:
+        return 0
+    # One helper owns the suffix of each of four heads. Both parts must
+    # split into two equal, full-chunk lanes. Round down, never pad.
+    return tokens // (5 * 128) * 128
+
+
+def _wave(chain, runs, pes, variant, active, stages, links, available, assisted):
     def cost(stage, length=0):
         return _latency(stages, (stage, length, active))
 
@@ -103,6 +122,8 @@ def _wave(chain, runs, pes, variant, active, stages, links, available):
     for i, size in enumerate(sizes):
         constructs = n > 1 and (tree or i < n - 1)
         stage = "scan_prepare_summary" if constructs else "scan_prepare"
+        if assisted[i]:
+            stage = "assisted_" + stage
         clock.append(available[i] + cost(stage, size))
     levels = []
     if tree:
@@ -136,7 +157,7 @@ def _wave(chain, runs, pes, variant, active, stages, links, available):
     return [at + cost("scan_finish", size) for at, size in zip(clock, sizes)]
 
 
-def select(plan, seq, heads, cores, stages, links, evidence, incumbent, budget=200 << 20):
+def select(plan, seq, heads, cores, stages, links, evidence, incumbent, budget=200 << 20, *, cache_tiles=128):
     """Return a proposed strategy and estimates. Never launch or inspect tensors."""
     if plan.layout != "contiguous" or not 0 <= seq < len(plan.chains) or min(heads, cores) <= 0:
         raise ValueError("unsupported plan")
@@ -145,17 +166,28 @@ def select(plan, seq, heads, cores, stages, links, evidence, incumbent, budget=2
     for candidate, checks in evidence.items():
         if not checks.eligible(budget, candidate == incumbent):
             continue
+        workers = candidate.workers or cores
+        if workers + candidate.helpers > cores:
+            continue
+        assisted = [False] * len(chain)
+        if candidate.helpers:
+            if heads < workers or checks.peak_bytes < (192 << 20):
+                continue
+            assisted = [bool(prepare_suffix(seg.stop - seg.start, len(plan.partitions[seg.rank].segments),
+                                            cache_tiles)) for seg in chain]
+            if not any(assisted):
+                continue
         done = [0.0] * len(chain)
         try:
-            for start in range(0, heads, cores):
+            for start in range(0, heads, workers):
                 done = _wave(chain, plan.groups[seq], plan.rank_to_pe, candidate,
-                             min(cores, heads-start), stages, links, done)
+                             min(workers, heads-start), stages, links, done, assisted)
         except Uncalibrated:
             continue
         scores[candidate] = max(done)
     if not scores:
         raise Uncalibrated("no eligible, fully calibrated path")
-    best = min(scores, key=lambda c: (scores[c], c != incumbent, c.kind, c.quarter))
+    best = min(scores, key=lambda c: (scores[c], c != incumbent, c.kind, c.quarter, c.workers, c.helpers))
     if incumbent in scores and scores[best] > 0.98 * scores[incumbent]:
         best = incumbent
     return best, scores
