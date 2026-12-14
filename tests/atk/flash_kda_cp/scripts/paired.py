@@ -1,0 +1,195 @@
+# Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
+"""Paired G0 measurements with the five flashserve operators on the same tensors."""
+import argparse
+import ctypes as ct
+import hashlib
+import json
+import os
+from pathlib import Path
+
+import torch
+import torch_npu
+import torch.distributed as dist
+from fla_npu.ops import ascendc as ops
+
+from _kda_cp_plan import build_plan
+from matrix import cases, g0_npu_inputs
+from scan_links import scan_links
+
+
+def baseline(inputs, case, rank):
+    q, k, v, g, beta, alpha = inputs
+    heads, tokens, world = case["heads"], case["tokens"], case["cp"]
+    start = rank * tokens
+    stop = start + tokens
+    edges = case["cu_seqlens"]
+    cu = [0] + [p - start for p in edges if start < p < stop] + [tokens]
+    pre = rank - max(p for p in edges if p <= start) // tokens
+    post = (min(p for p in edges if p >= stop) - 1) // tokens - rank
+    gk, aqk, _, w, u, _, kg, qs, *_ = ops.chunk_kda_fwd_prepare(
+        q, k, v, g, beta, 128**-0.5, layout="BNSD", cu_seqlens=cu,
+        backward_mode="forward", safe_gate=True, lower_bound=-5.0, use_gate_in_kernel=True,
+        A_log=alpha, use_qk_l2norm_in_kernel=True, use_beta_sigmoid_in_kernel=True, use_exp2=True)
+    summary = torch.zeros(heads, 128, 256, dtype=torch.float32, device=q.device)
+    if post:
+        summary = ops.pre_process_fwd_kernel_merged(
+            kg, w, u, gk=gk, cu_seqlens=cu[-2:], chunk_size=64)[0]
+    packets = [torch.empty_like(summary) for _ in range(world)]
+    dist.all_gather(packets, summary.contiguous())
+    initial = torch.zeros(len(cu) - 1, heads, 128, 128, dtype=torch.float32, device=q.device)
+    if pre:
+        ops.merge_fwd_bwd_kernel(initial[0], torch.stack(packets), pre, rank,
+                                 forward=True, state_v_first=False)
+    h, vn, _ = ops.chunk_fwd_h(kg, w, u, gk=gk, initial_state=initial, cu_seqlens=cu,
+                               save_new_value=True, output_final_state=False, use_exp2=True)
+    return ops.chunk_kda_fwd_finalize(qs, aqk, vn, h, cu_seqlens=cu, output_layout="BSND")
+
+
+def check(rc):
+    if rc:
+        raise RuntimeError(f"native operation failed with status {rc}")
+
+
+class Bridge:
+    """One device and one stream. The input tensors are owned by the caller."""
+
+    def __init__(self, rank, world, scan):
+        self.scan = scan
+        self.rank, self.world = rank, world
+        self.lib = ct.CDLL(os.environ["KDA_BRIDGE"])
+        self.lib.kda_init.argtypes = [ct.c_int, ct.c_int, ct.c_char_p]
+        self.lib.kda_forward.argtypes = [ct.c_void_p, ct.c_int, ct.c_uint32, ct.c_uint32] + [ct.c_void_p] * 8
+        check(self.lib.kda_init(rank, world, os.environ["BOOTSTRAP"].encode()))
+        self.cache = {}
+
+    def view(self, case, device):
+        n, heads = case["tokens"], case["heads"]
+        key = (tuple(case["cu_seqlens"]), heads, n, case["partition_layout"], case["gate"])
+        meta = self.cache.get(key)
+        if meta is None:
+            plan = build_plan(key[0], range(self.world), layout=key[3])
+            part = plan.partitions[self.rank]
+            if len(part.segments) > 64 or part.cu_seqlens[-1] != n:
+                raise ValueError("invalid local partition")
+            data = [n, heads, len(part.segments)]
+            for i, seg in enumerate(part.segments):
+                chain = plan.chains[seg.seq]
+                j = seg.slot - chain[0].slot
+                data.extend([seg.local_start, part.cu_seqlens[i+1],
+                             chain[j-1].rank if j else -1,
+                             chain[j+1].rank if j+1 < len(chain) else -1,
+                             int(i >= part.front_num_seqs)])
+            data.extend([0] * (323 - len(data)))
+            if self.scan:
+                data.extend(scan_links(plan, self.rank))
+            meta = torch.tensor(data, dtype=torch.int32, device=device)
+            self.cache[key] = meta
+        return meta
+
+    def __call__(self, inputs, case, rank):
+        h, n = case["heads"], case["tokens"]
+        q = inputs[0]
+        shape = (1, h, n, 128)
+        if (case["gate"] not in ("G0", "G6") or not 1 <= h <= 128 or not 0 < n <= 16384 or
+                rank != self.rank or case["cp"] != self.world or len(inputs) != 6 or
+                q.device.type != "npu" or any(
+                    t.device != q.device or not t.is_contiguous() or t.shape != s or t.dtype != d
+                    for t, s, d in zip(inputs, [shape]*4 + [shape[:-1], (h,)],
+                                       [torch.bfloat16]*5 + [torch.float32]))):
+            raise ValueError("benchmark expects G0 BNSD and matching rank/device")
+        meta = self.view(case, q.device)
+        out = torch.empty((1, n, h, 128), dtype=q.dtype, device=q.device)
+        stream = torch.npu.current_stream(q.device)
+        check(self.lib.kda_forward(stream.npu_stream, h, 2, self.scan, *(t.data_ptr() for t in inputs),
+                                   out.data_ptr(), meta.data_ptr()))
+        return out
+
+    def close(self):
+        torch.npu.synchronize()
+        check(self.lib.kda_close())
+
+
+def digest(tensors):
+    hasher = hashlib.sha256()
+    for x in tensors:
+        hasher.update(memoryview(x.cpu().contiguous().view(torch.uint8).numpy()).cast("B"))
+    return hasher.hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--select", nargs="+", type=int, required=True)
+    parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--scan", action="store_true")
+    parser.add_argument("--gate", choices=("G0", "G6"), default="G0")
+    parser.add_argument("--suite", choices=("main", "extended", "16k"), default="main")
+    args = parser.parse_args()
+    rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
+    torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
+    print("start", rank, world, ops.__file__, flush=True)
+    dist.init_process_group(backend="hccl")
+    hosts = dist.new_group(backend="gloo")
+    # Prime the process group only. Neither path's KDA operators nor plans run here.
+    dist.barrier()
+    torch.npu.synchronize()
+    fused = Bridge(rank, world, args.scan)
+    sync = ct.CDLL("libascendcl.so").aclrtSynchronizeDeviceWithTimeout
+    sync.argtypes = [ct.c_int32]
+    matrix = list(cases(args.suite))
+    for index in args.select:
+        case = matrix[index]
+        if world != case["cp"]:
+            raise ValueError("the selected case belongs to another CP group")
+        print("case", index, case, flush=True)
+        inputs = g0_npu_inputs(case, rank)
+        if args.gate == "G6":
+            import math
+            # FP32 reference retention, rounded to the effective BF16 input.
+            prob = -math.log(0.9999) / 5
+            inputs[3].fill_(math.log(prob / (1-prob)))
+            case = dict(case, gate=args.gate)
+        fingerprint = digest(inputs)
+        first = {}
+        for iteration in range(args.repeat + 1):
+            pair = [("base", baseline), ("fused", fused)]
+            if iteration % 2:
+                pair.reverse()
+            outputs = {}
+            for variant, invoke in pair:
+                torch.npu.synchronize()
+                dist.barrier(group=hosts)
+                check(sync(60000))
+                result = invoke(inputs, case, rank)
+                # Drain torch_npu's dispatch queue too. Both endpoints are recorded by msprof.
+                torch.npu.synchronize()
+                check(sync(60000))
+                if result.shape != (1, case["tokens"], case["heads"], 128) or result.dtype != torch.bfloat16:
+                    raise ValueError(f"unexpected result {result.shape} {result.dtype}")
+                outputs[variant] = result.cpu().contiguous()
+                del result
+            current = {name: digest([cpu]) for name, cpu in outputs.items()}
+            if iteration == 0:
+                first = current
+            a, b = (outputs[name].float() for name in ("base", "fused"))
+            delta = b - a
+            row = dict(index=index, suite=args.suite, gate=args.gate, scan=args.scan, rank=rank, iteration=iteration, order=[v for v, _ in pair],
+                       inputs=fingerprint, outputs=current, stable=current == first,
+                       abs_max=delta.abs().max().item(), l2_diff=delta.norm().item(),
+                       l2_base=a.norm().item(), finite=bool(torch.isfinite(delta).all()))
+            if not row["stable"] or not row["finite"]:
+                torch.save(outputs, f"failure-{index}-{iteration}-{rank}.pt")
+            with Path(f"records-{rank}.jsonl").open("a") as handle:
+                print(json.dumps(row), file=handle)
+            print("pair", iteration, row["abs_max"], row["stable"], flush=True)
+            del outputs, a, b, delta
+        if digest(inputs) != fingerprint:
+            raise RuntimeError("the input was modified")
+        del inputs
+    dist.barrier(group=hosts)
+    fused.close()
+    dist.destroy_process_group()
+    print("validated", rank)
+
+
+if __name__ == "__main__":
+    main()

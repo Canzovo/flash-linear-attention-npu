@@ -3,7 +3,7 @@
 #include "chunk_kda_fwd_prepare_common.h"
 
 namespace KdaPrepare::Arch22 {
-template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
+template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHead = false> class Vector {
     const PrepareKernelArgs &a_; TPipe *pipe_; uint32_t core_,lane_;
     TBuf<TPosition::VECCALC> ub_;
     LocalTensor<bfloat16_t> q_,k_,v_;
@@ -179,7 +179,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
         uint32_t count=w_.rows*128;
         if constexpr(Gate!=0) {
             float a;
-            if(aLogCached_)a=small_.GetValue(ALogCacheSmall+w_.head[lane_]);
+            if(aLogCached_)a=small_.GetValue(ALogCacheSmall+(OnePhysicalHead ? 0 : w_.head[lane_]));
             else {
                 Exp(small_[384],small_[384],1);VBarrier();VToS();
                 a=small_.GetValue(384);
@@ -656,7 +656,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
 
     __aicore__ inline void InitALogCache() {
         if constexpr(Gate!=0) {
-            uint32_t heads=a_.tiling.valueHeadNum;
+            const uint32_t heads=OnePhysicalHead ? 1 : a_.tiling.valueHeadNum;
             if(heads<=ALogCacheHeads) {
                 Read(small_[ALogCacheSmall],a_.aLog,0,1,heads,1,false);
                 Mte2ToV();Exp(small_[ALogCacheSmall],small_[ALogCacheSmall],heads);

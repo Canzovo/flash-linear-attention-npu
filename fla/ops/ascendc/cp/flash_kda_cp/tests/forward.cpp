@@ -55,8 +55,8 @@ int main(int argc, char** argv)
     if (!in || mode > 2 || in.peek() != std::ifstream::traits_type::eof()) {
         return 7;
     }
-    const auto key = GET_TPL_TILING_KEY(mode);
-    if (key != GET_TPL_TILING_KEY(TEST_GATE)) {
+    const auto key = GET_TPL_TILING_KEY(mode, 0);
+    if (key != GET_TPL_TILING_KEY(TEST_GATE, 0)) {
         std::fprintf(stderr, "input gate mode does not match the compiled specialization\n");
         return 7;
     }
@@ -91,7 +91,9 @@ int main(int argc, char** argv)
     CHECK(aclrtMemcpy(meta, sizeof(View), &view, sizeof(View), ACL_MEMCPY_HOST_TO_DEVICE));
     const auto ffts = util_get_ffts_config();
     for (int epoch = 1; epoch <= 3; ++epoch) {
-        KdaC0<TEST_GATE><<<groups, nullptr, stream>>>(ffts, arena, input, output, meta, entries, tails, epoch, groups);
+        KdaC0<TEST_GATE><<<groups, nullptr, stream>>>(ffts, arena, input, input + outputBytes,
+            input + 2 * outputBytes, input + 3 * outputBytes, input + 4 * outputBytes,
+            input + inputBytes - view.heads * 4, output, meta, entries, tails, epoch, groups);
     }
     CHECK(aclrtSynchronizeStreamWithTimeout(stream, 30000));
     int errors[2] = {};

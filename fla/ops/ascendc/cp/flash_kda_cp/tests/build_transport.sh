@@ -6,7 +6,7 @@ sdk=${ASCEND_HOME_PATH:?source CANN first}
 root=${SHMEM_ROOT:?set SHMEM_ROOT to the built SHMEM v1.7.0 tree}
 name=${1:-transport}
 case "$name" in
-    transport|forward) ;;
+    transport|forward|bridge) ;;
     *) exit 2 ;;
 esac
 gate=${TEST_GATE:-2}
@@ -17,12 +17,22 @@ esac
 prepare="$here/../../../kda/chunk_kda_fwd_prepare/op_kernel"
 groups=${TEST_GROUPS:-20}
 [[ "$groups" =~ ^([1-9]|1[0-9]|20)$ ]] || exit 2
-bisheng -DTEST_GATE="$gate" -DTEST_GROUPS="$groups" -I"$prepare" \
+scan=${TEST_SCAN:-0}
+[[ "$scan" == 0 || "$scan" == 1 ]] || exit 2
+compile=(-DTEST_SCAN="$scan")
+link=()
+target=$name
+if [[ $name == bridge ]]; then
+    compile+=(-fPIC)
+    link+=(-shared)
+    target=libkda_cp.so
+fi
+bisheng "${compile[@]}" -DTEST_GATE="$gate" -DTEST_GROUPS="$groups" -I"$prepare" \
     -Wno-macro-redefined -Wno-ignored-attributes -O2 -std=c++17 -xasc \
     --npu-arch=dav-2201 --cce-auto-infer-kernel-type=false \
     -I"$root/include" -I"$root/src" -I"$root/src/device" -I"$sdk/include" \
     -I"$sdk/aarch64-linux/tikcpp/tikcfw" -I"$sdk/aarch64-linux/tikcpp/tikcfw/impl" \
     -I"$sdk/aarch64-linux/tikcpp/tikcfw/interface" -DFFTS_CONFIG=1 \
     -c "$here/$name.cpp" -o "$name.o"
-bisheng --cce-fatobj-link --npu-arch=dav-2201 "$name.o" -L"$root/build/lib" -L"$sdk/lib64" \
-    -lshmem -lshmem_utils -lascendcl -lruntime -lstdc++ -lm -ldl -lpthread -o "$name"
+bisheng "${link[@]}" --cce-fatobj-link --npu-arch=dav-2201 "$name.o" -L"$root/build/lib" -L"$sdk/lib64" \
+    -lshmem -lshmem_utils -lascendcl -lruntime -lstdc++ -lm -ldl -lpthread -o "$target"

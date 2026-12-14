@@ -1,6 +1,6 @@
 # Flash KDA CP 前向接口约定
 
-本文记录研发中的接口。当前可执行入口是独立的 Ascend C 测试程序，尚未注册 ACLNN 或安装 Python 公共入口。
+本文记录研发中的接口。当前可执行入口是独立的 Ascend C 测试程序和配对测试桥接库，尚未注册 ACLNN 或安装 Python 公共入口。
 
 ## 目标与本次范围
 
@@ -8,10 +8,10 @@
 | --- | --- | --- |
 | 会话 | `create_flash_kda_cp_session(*, cp_group, num_heads)` | 测试程序初始化 SHMEM，一次申请对称堆，连续三次发射后释放 |
 | 上下文 | `build_flash_kda_cp_context(cu_seqlens, *, session, partition_layout="contiguous", cu_seqlens_cpu=None)` | 私有 `_kda_cp_plan.build_plan` 从全局边界和 PE 置换生成各 Rank 的计划 |
-| 前向 | `fla_npu.cp.flash_kda_cp(q, k, v, g, beta, *, cp_context=..., ...)` | 独立程序直接发射 C0，策略不作为新的用户参数 |
+| 前向 | `fla_npu.cp.flash_kda_cp(q, k, v, g, beta, *, cp_context=..., ...)` | 独立程序直接发射 C0，测试桥接库可发射 C0 或 C3，策略不作为新的用户参数 |
 | 输入 | BF16 Q/K/V，BF16 或 FP32 Gate 和 beta | BNSD，B=1，HK=HV，K=V=128，五个输入均为 BF16 |
 | 预处理 | L2Norm、Gate 激活、beta sigmoid 分别可选 | 启用 L2Norm 和 beta sigmoid。外部 Gate、普通 Gate、Safe Gate 分别编译。测试程序使用 A_log=0，无偏置 |
-| 输出 | BSND 或 TND BF16，按需返回本地各段尾态及保存项 | BSND BF16，附带全部段的 FP32 入口和尾态用于核验 |
+| 输出 | BSND 或 TND BF16，按需返回本地各段尾态及保存项 | BSND BF16，独立程序附带全部段的 FP32 入口和尾态用于核验，配对测试只返回输出 |
 | 边界 | 全局边界严格递增，首项为零，空序列拒绝 | 每个逻辑片等长，连续切分要求总长整除 CP，Zigzag 要求整除 2×CP。测试程序限制每卡 1～16384 个 token 和至多 64 个本地段 |
 | 尚未接入 | BSND/TND/NTD 输入、正 stride 视图、state_v_first、训练缓存、兼容层 | 等待接入和验收，不对外宣称支持 |
 

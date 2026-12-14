@@ -57,7 +57,29 @@ python "$scripts/device_case.py" compare case --world 2 --tokens 100 --gate G6
 - `TEST_GATE` 取 0、1、2，分别配合 `--mode external`、`--mode softplus`、`--mode safe`。默认 Safe Gate，编译和输入不匹配时提前拒绝。模板声明与 Host 校验使用 Ascend C 模板接口，直接发射以编译时模板参数实例化。公共 ACLNN 分发尚未接入。
 - `TEST_GROUPS` 仅用于测试不同计算组数，上限 20。默认每头一组，余头在本组轮转。串行对照使用 1。该参数不会添加到目标公开接口。
 - 生成、对比时保持形状、布局、PE 置换及门控选项相同。可用 `--world 8 --heads 28 --tokens 130 --layout zigzag --packed --reverse --gate G7` 覆盖余头和折返点。直接程序连续调用三次，保存最后一次的全部有效输出、入口和末态。比较脚本严格检查同序列交接的 FP32 位模式与重置，输出各项误差，不据此替代 ATK。
-- 采集时在每个 PE 的程序前加 `msprof --output="$PROFILE"` 并分别指定独立输出位置。按每次发射的 Task Duration(us) 统计，初始化、分配和释放不能并入 Kernel 耗时。正式端到端基线及多轮计划仍需单独执行。
+- 采集时在每个 PE 的程序前加 `msprof --output="$PROFILE"` 并分别指定独立输出位置。按每次发射的 Task Duration(us) 统计，初始化、分配和释放不能并入 Kernel 耗时。端到端对照按下节另行执行。
+
+## C3 与三段式 CP 配对采集
+
+使用同一 CANN、PyTorch 和 SHMEM 版本。为基线单独编译固定提交的五个算子，确保 `fla_npu.ops.ascendc`、OPP 和 op_api 来自同一份构建。把源码中的 `torch_custom/fla_npu/fla_npu` 加入 Python 搜索路径以加载私有计划模块。指定 `SHMEM_ROOT` 后，在独立构建目录运行以下命令。
+
+```bash
+TEST_SCAN=1 bash "$repo/fla/ops/ascendc/cp/flash_kda_cp/tests/build_transport.sh" bridge
+export KDA_BRIDGE="$PWD/libkda_cp.so"
+scripts="$repo/tests/atk/flash_kda_cp/scripts"
+```
+
+每个 Rank 单独设置 `RANK`、`LOCAL_RANK`、`WORLD_SIZE`、`MASTER_ADDR`、`MASTER_PORT` 和 SHMEM 的 `BOOTSTRAP`，各 Rank 在同一结果目录下写入不同文件。以下示例要求已经启动完整的 128 个进程，且每个进程绑定不同的物理卡。扩展表 CP128 的下标为 180 至 239，可按头数分成每批 6 例。主表 CP2、CP4、CP8 分别取 0～59、60～119、120～179，改用 `--suite main`。
+
+```bash
+msprof --output="profile$RANK" python -u "$scripts/paired.py" \
+    --suite extended --scan --select 180 181 182 183 184 185 --repeat 3 >"rank$RANK" 2>&1
+# 所有 Rank 完成后汇总
+python "$scripts/paired_report.py" . 128
+python "$scripts/paired_report.py" . 128 --host-only
+```
+
+两路共用已生成的输入。会话初始化、进程组初始化、输入生成和输出校验在调用区间外，首次调用包含本次计划构造。首轮与后续轮次分开统计。每轮交换执行顺序，计时区间从显式同步返回开始，到调用后首次设备同步返回结束。默认模式验证设备任务顺序和 Host 同步事件。设备任务缺失时只允许单独导出 `host_paired.csv` 和 `host_intervals.jsonl`，不能据此推断设备任务耗时。缺少 Rank、信号检查失败、同步记录不完整或输入输出不稳定时均拒绝汇总。
 
 ## 未完成的正式验收
 

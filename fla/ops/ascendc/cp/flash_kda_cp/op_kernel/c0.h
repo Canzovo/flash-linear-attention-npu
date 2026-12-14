@@ -24,14 +24,17 @@ struct Segment {
     int part;
 };
 
-// Only one tile is live per worker. The true state is FP32 throughout.
-struct Scratch {
+// Cache only the Prepare outputs. All recurrent steps share one state workspace.
+template<int Tiles>
+struct TileCache {
     uint8_t prepare[KdaPrepare::Arch22::GroupBytes];
-    float gk[TILE];
-    bfloat16_t w[TILE], u[TILE], kg[TILE], qg[TILE], aqk[BT * BT];
+    float gk[TILE * Tiles];
+    bfloat16_t w[TILE * Tiles], u[TILE * Tiles], kg[TILE * Tiles], qg[TILE * Tiles], aqk[BT * BT * Tiles];
     bfloat16_t shadow[K * K], x[TILE];
     float product[TILE], delta[K * K];
 };
+
+using Scratch = TileCache<1>;
 
 template<class T>
 __aicore__ inline GM_ADDR Bytes(__gm__ T* p)
@@ -108,23 +111,28 @@ __aicore__ inline void Store(TPipe& pipe, GM_ADDR dst, int valid, int stride = K
     Fence<HardEvent::FIX_M>(pipe);
 }
 
-__aicore__ inline void CubeStep(__gm__ Scratch& s, GM_ADDR out, int valid, int stride)
+template<bool Output = true, int Tiles>
+__aicore__ inline void CubeStep(__gm__ TileCache<Tiles>& s, GM_ADDR out, int valid, int stride, int tile = 0)
 {
     TPipe pipe;
     CrossCoreWaitFlag<2, PIPE_MTE2>(0);
-    Multiply<BT, K>(pipe, Bytes(s.w), Bytes(s.shadow));
+    Multiply<BT, K>(pipe, Bytes(s.w + tile * TILE), Bytes(s.shadow));
     Store<float, BT>(pipe, Bytes(s.product), BT);
     CrossCoreSetFlag<2, PIPE_FIX>(1);
     CrossCoreWaitFlag<2, PIPE_MTE2>(2);
-    Multiply<K, BT, true>(pipe, Bytes(s.kg), Bytes(s.x));
+    Multiply<K, BT, true>(pipe, Bytes(s.kg + tile * TILE), Bytes(s.x));
     Store<float, K>(pipe, Bytes(s.delta), K);
-    Multiply<BT, K>(pipe, Bytes(s.qg), Bytes(s.shadow));
-    Multiply<BT, BT>(pipe, Bytes(s.aqk), Bytes(s.x), false);
-    Store<bfloat16_t, BT>(pipe, out, valid, stride);
+    if constexpr (Output) {
+        Multiply<BT, K>(pipe, Bytes(s.qg + tile * TILE), Bytes(s.shadow));
+        Multiply<BT, BT>(pipe, Bytes(s.aqk + tile * BT * BT), Bytes(s.x), false);
+        Store<bfloat16_t, BT>(pipe, out, valid, stride);
+    }
     CrossCoreSetFlag<2, PIPE_FIX>(3);
 }
 
-__aicore__ inline void VectorStep(__gm__ Scratch& s, GM_ADDR h, int valid, GM_ADDR entry, GM_ADDR tail)
+template<int Tiles>
+__aicore__ inline void VectorStep(__gm__ TileCache<Tiles>& s, GM_ADDR h, int valid, GM_ADDR entry, GM_ADDR tail,
+                                  int tile = 0)
 {
     TPipe pipe;
     const uint32_t lane = GetSubBlockIdx();
@@ -136,7 +144,7 @@ __aicore__ inline void VectorStep(__gm__ Scratch& s, GM_ADDR h, int valid, GM_AD
     LocalTensor<bfloat16_t> tmp(TPosition::VECCALC, 81920, HALF_H);
     LocalTensor<float> decay(TPosition::VECCALC, 98304, K / 2);
     DataCopy(state, Gm<float>(h)[row], HALF_H);
-    DataCopy(decay, Gm<float>(Bytes(s.gk))[(valid - 1) * K + lane * K / 2], K / 2);
+    DataCopy(decay, Gm<float>(Bytes(s.gk + tile * TILE))[(valid - 1) * K + lane * K / 2], K / 2);
     Fence<HardEvent::MTE2_V>(pipe);
     if (entry) {
         Fence<HardEvent::MTE2_MTE3>(pipe);
@@ -148,7 +156,7 @@ __aicore__ inline void VectorStep(__gm__ Scratch& s, GM_ADDR h, int valid, GM_AD
     DataCopy(Gm<bfloat16_t>(Bytes(s.shadow))[row], tmp, HALF_H);
     CrossCoreSetFlag<2, PIPE_MTE3>(0);
     Fence<HardEvent::MTE3_MTE2>(pipe);
-    DataCopy(tmp, Gm<bfloat16_t>(Bytes(s.u))[token], HALF_X);
+    DataCopy(tmp, Gm<bfloat16_t>(Bytes(s.u + tile * TILE))[token], HALF_X);
     CrossCoreWaitFlag<2, PIPE_MTE2>(1);
     DataCopy(work, Gm<float>(Bytes(s.product))[token], HALF_X);
     Fence<HardEvent::MTE2_V>(pipe);
@@ -164,7 +172,7 @@ __aicore__ inline void VectorStep(__gm__ Scratch& s, GM_ADDR h, int valid, GM_AD
             PipeBarrier<PIPE_V>();
             Duplicate(tmp[count * K], bfloat16_t(0), HALF_X - count * K);
             Fence<HardEvent::V_MTE3>(pipe);
-            DataCopy(Gm<bfloat16_t>(Bytes(s.kg))[token + count * K], tmp[count * K], HALF_X - count * K);
+            DataCopy(Gm<bfloat16_t>(Bytes(s.kg + tile * TILE))[token + count * K], tmp[count * K], HALF_X - count * K);
         }
     }
     Fence<HardEvent::V_MTE3>(pipe);
@@ -190,7 +198,8 @@ __aicore__ inline void VectorStep(__gm__ Scratch& s, GM_ADDR h, int valid, GM_AD
     Fence<HardEvent::MTE3_V>(pipe);
 }
 
-__aicore__ inline void Bind(KdaPrepare::PrepareKernelArgs& a, __gm__ Scratch& s, int valid)
+template<int Tiles>
+__aicore__ inline void Bind(KdaPrepare::PrepareKernelArgs& a, __gm__ TileCache<Tiles>& s, int valid)
 {
     a.workspace = Bytes(s.prepare);
     a.gk = Bytes(s.gk);

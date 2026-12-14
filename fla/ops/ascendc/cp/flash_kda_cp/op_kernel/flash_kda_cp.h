@@ -55,12 +55,12 @@ __aicore__ inline void Transfer(GM_ADDR arena, GM_ADDR state, Segment seg, int t
 
 // Prepare accesses only the current worker's scratch. Its local task
 // and workspace indices start at zero, independent of the physical block.
-template<uint32_t Gate>
+template<uint32_t Gate, bool OnePhysicalHead = false>
 __aicore__ inline void Prepare(const KdaPrepare::PrepareKernelArgs& args)
 {
     TPipe pipe;
     if ASCEND_IS_AIV {
-        KdaPrepare::Arch22::Vector<1, Gate, bfloat16_t, bfloat16_t> vector(args);
+        KdaPrepare::Arch22::Vector<1, Gate, bfloat16_t, bfloat16_t, OnePhysicalHead> vector(args);
         vector.Init(args, &pipe, true);
         vector.Process();
     }
@@ -74,7 +74,8 @@ __aicore__ inline void Prepare(const KdaPrepare::PrepareKernelArgs& args)
 // Direct-launch C0. All PEs use the same head-to-worker mapping.
 // The packed test buffers are BNSD, the output is BSND.
 template<uint32_t Gate>
-__global__ __mix__(1, 2) void KdaC0(uint64_t ffts, GM_ADDR arena, GM_ADDR input, GM_ADDR output, GM_ADDR meta,
+__global__ __mix__(1, 2) void KdaC0(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k, GM_ADDR v,
+                                   GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output, GM_ADDR meta,
                                    GM_ADDR entries, GM_ADDR tails, int epoch, int groups)
 {
     util_set_ffts_config(ffts);
@@ -87,7 +88,6 @@ __global__ __mix__(1, 2) void KdaC0(uint64_t ffts, GM_ADDR arena, GM_ADDR input,
     auto& scratch = *reinterpret_cast<__gm__ Scratch*>(arena + SCRATCH_OFFSET);
     const int tokens = view.tokens;
     const int heads = view.heads;
-    const int feature = tokens * heads * K * 2;
     for (int h = worker; h < heads; h += groups) {
         const int ticket = (epoch - 1) * 128 + h + 1;
         for (int i = 0; i < view.segments; ++i) {
@@ -107,12 +107,12 @@ __global__ __mix__(1, 2) void KdaC0(uint64_t ffts, GM_ADDR arena, GM_ADDR input,
                 Bind(a, scratch, valid);
                 a.tiling.gateMode = Gate;
                 const int pos = h * tokens + t;
-                a.q = input + pos * K * 2;
-                a.k = a.q + feature;
-                a.v = a.k + feature;
-                a.rawGate = a.v + feature;
-                a.beta = input + 4 * feature + pos * 2;
-                a.aLog = input + 4 * feature + ((tokens * heads * 2 + 31) / 32) * 32 + h * 4;
+                a.q = q + pos * K * 2;
+                a.k = k + pos * K * 2;
+                a.v = v + pos * K * 2;
+                a.rawGate = gate + pos * K * 2;
+                a.beta = beta + pos * 2;
+                a.aLog = aLog + h * 4;
                 Prepare<Gate>(a);
                 if ASCEND_IS_AIC {
                     CubeStep(scratch, output + (t * heads + h) * K * 2, valid, heads * K);
@@ -120,8 +120,8 @@ __global__ __mix__(1, 2) void KdaC0(uint64_t ffts, GM_ADDR arena, GM_ADDR input,
                 if ASCEND_IS_AIV {
                     const auto offset = static_cast<uint64_t>(i * heads + h) * STATE_BYTES;
                     VectorStep(scratch, state, valid,
-                               t == seg.start ? entries + offset : nullptr,
-                               t + valid == seg.stop ? tails + offset : nullptr);
+                               entries && t == seg.start ? entries + offset : nullptr,
+                               tails && t + valid == seg.stop ? tails + offset : nullptr);
                 }
             }
             if ASCEND_IS_AIV {
