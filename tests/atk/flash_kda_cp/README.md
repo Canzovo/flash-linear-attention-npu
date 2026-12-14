@@ -66,12 +66,12 @@ python "$scripts/device_case.py" compare case --world 2 --tokens 100 --gate G6
 使用同一 CANN、PyTorch 和 SHMEM 版本。为基线单独编译固定提交的五个算子，确保 `fla_npu.ops.ascendc`、OPP 和 op_api 来自同一份构建。把源码中的 `torch_custom/fla_npu/fla_npu` 加入 Python 搜索路径以加载私有计划模块。指定 `SHMEM_ROOT` 后，在独立构建目录运行以下命令。
 
 ```bash
-TEST_SCAN=1 bash "$REPO/fla/ops/ascendc/cp/flash_kda_cp/tests/build_transport.sh" bridge
+TEST_CACHE_TILES=128 TEST_GROUPS=16 TEST_SCAN=1 bash "$REPO/fla/ops/ascendc/cp/flash_kda_cp/tests/build_transport.sh" bridge
 export KDA_BRIDGE="$PWD/libkda_cp.so"
 scripts="$REPO/tests/atk/flash_kda_cp/scripts"
 ```
 
-桥接库只供测试，构建和运行必须选用同一种策略。下表中的选项只作用于测试脚本。
+桥接库只供测试，构建和运行必须选用同一种策略。复测紧凑缓存时使用 16 组、每组 128 块。原有默认参数为 20 组、每组 64 块。128 块不能配 20 组，编译期检查对称堆容量。下表中的选项只作用于测试脚本。
 
 | 路径 | 编译时 TEST_SCAN | 运行时选项 |
 | --- | ---: | --- |
@@ -91,6 +91,16 @@ python "$scripts/paired_report.py" . 128 --host-only
 ```
 
 两路共用已生成的输入。会话初始化、进程组初始化、输入生成和输出校验在调用区间外，首次调用包含本次计划构造。首轮与后续轮次分开统计。每轮交换执行顺序，计时区间从显式同步返回开始，到调用后首次设备同步返回结束。默认模式验证设备任务顺序和 Host 同步事件。设备任务缺失时只允许单独导出 `host_paired.csv` 和 `host_intervals.jsonl`，不能据此推断设备任务耗时。缺少 Rank、信号检查失败、同步记录不完整或输入输出不稳定时均拒绝汇总。
+
+## 跨批次核对
+
+先对每批结果执行 `paired_report.py --host-only`，并单独尝试严格的设备任务核验。在每批独立的结果目录中保留两类报告。以下示例要求输入目录合计恰好覆盖 CP128 的 18 个 G0 用例，首轮单列，另有至少 5 轮。对全量扩展表去掉 `--worlds 128` 并补齐其他 CP 的结果目录。
+
+```bash
+python "$scripts/suite_report.py" --suite extended --worlds 128 --out "$OUT" "$BATCHES"/*
+```
+
+脚本逐例复核 Rank 数量、形状、布局、策略、同一 Rank 的输入输出哈希和计时区间。每轮取最慢 Rank，随后按各路中位数计算加速比。用例遗漏或跨批次重复均终止汇总。没有完整设备任务的批次只保留端到端结果。汇总同时生成未达两倍的用例、退化用例和逐调用压缩 CSV。
 
 ## Zigzag 设备检查
 
