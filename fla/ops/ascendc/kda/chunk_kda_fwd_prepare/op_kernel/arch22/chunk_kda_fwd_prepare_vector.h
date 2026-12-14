@@ -667,8 +667,8 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
 
 public:
     __aicore__ inline Vector(const PrepareKernelArgs &a):a_(a) {}
-    __aicore__ inline void Init(const PrepareKernelArgs &a,TPipe *pipe) {
-        pipe_=pipe;uint32_t sub=GetSubBlockNum();core_=GetBlockIdx()/sub;lane_=GetSubBlockIdx();
+    __aicore__ inline void Init(const PrepareKernelArgs &a,TPipe *pipe, bool privateGroup=false) {
+        pipe_=pipe;uint32_t sub=GetSubBlockNum();core_=privateGroup ? 0 : GetBlockIdx()/sub;lane_=GetSubBlockIdx();
         pipe_->InitBuffer(ub_,UbBytes);
         // TBuf still owns the same single UB allocation. Explicitly initialize
         // every descriptor field before it persists across stages.

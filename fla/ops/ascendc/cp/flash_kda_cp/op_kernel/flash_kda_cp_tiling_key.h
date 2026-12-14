@@ -1,0 +1,13 @@
+// Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
+#pragma once
+
+#include "ascendc/host_api/tiling/template_argument.h"
+
+namespace FlashKdaCp {
+ASCENDC_TPL_ARGS_DECL(FlashKdaCp,
+    ASCENDC_TPL_UINT_DECL(Gate, 2, ASCENDC_TPL_UI_LIST, 0, 1, 2));
+ASCENDC_TPL_SEL(
+    ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_UINT_SEL(Gate, ASCENDC_TPL_UI_LIST, 0)),
+    ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_UINT_SEL(Gate, ASCENDC_TPL_UI_LIST, 1)),
+    ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_UINT_SEL(Gate, ASCENDC_TPL_UI_LIST, 2)));
+} // namespace FlashKdaCp

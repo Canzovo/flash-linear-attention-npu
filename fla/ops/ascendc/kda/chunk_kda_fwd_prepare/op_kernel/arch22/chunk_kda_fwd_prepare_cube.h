@@ -386,8 +386,8 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
     }
 public:
     __aicore__ inline Cube(const PrepareKernelArgs &a):a_(a) {}
-    __aicore__ inline void Init(const PrepareKernelArgs &a,TPipe *pipe) {
-        pipe_=pipe;core_=GetBlockIdx();
+    __aicore__ inline void Init(const PrepareKernelArgs &a,TPipe *pipe, bool privateGroup=false) {
+        pipe_=pipe;core_=privateGroup ? 0 : GetBlockIdx();
         if constexpr(Norm!=0 && Gate!=0)SetHF32Mode(HF32Mode::DISABLE);
         pipe_->InitBuffer(l1_,L1Bytes);pipe_->InitBuffer(la_,0x10000);
         pipe_->InitBuffer(lb_,0x10000);pipe_->InitBuffer(lc_,0x10000);
