@@ -50,7 +50,8 @@ def compare(control, candidate, suite, world, tokens, allow_host_only=False):
     if {p.resolve() for p in control} & {p.resolve() for p in candidate}:
         raise ValueError("expected two distinct measurements")
     shapes = list(cases(suite))
-    expected = {i for i, s in enumerate(shapes) if s["cp"] == world and s["tokens"] == tokens}
+    expected = {i for i, s in enumerate(shapes)
+                if s["cp"] == world and (tokens is None or s["tokens"] == tokens)}
     if not expected:
         raise ValueError("unsupported world or token count")
     a, ac = read_series(control, suite, shapes, expected, allow_host_only)
@@ -96,7 +97,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("main", "extended", "16k"), required=True)
     parser.add_argument("--world", type=int, required=True)
-    parser.add_argument("--tokens", type=int, required=True)
+    scope = parser.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--tokens", type=int)
+    scope.add_argument("--all-lengths", action="store_true", help="Require every length in the suite for this CP")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--control", type=Path, nargs="+", required=True)
     parser.add_argument("--candidate", type=Path, nargs="+", required=True)

@@ -9,15 +9,15 @@ from matrix import cases
 from suite_report import write_csv
 
 
-def series(folder, hot, count=5, defect=None):
+def series(folder, hot, count=5, defect=None, *, all_lengths=False):
     folder.mkdir()
     header, records = [], []
     for i, shape in enumerate(cases("main")):
-        if shape["cp"] != 2 or shape["tokens"] != 8192:
+        if shape["cp"] != 2 or (not all_lengths and shape["tokens"] != 8192):
             continue
         if defect == "partial" and header:
             continue
-        head = dict(index=i, world=2, heads=shape["heads"], tokens=8192, layout=shape["layout"],
+        head = dict(index=i, world=2, heads=shape["heads"], tokens=shape["tokens"], layout=shape["layout"],
                     rounds=count, base_first=310, fused_first=210, base_us=200, fused_us=hot)
         header.append(head)
         for j in range(count + 1):
@@ -28,7 +28,7 @@ def series(folder, hot, count=5, defect=None):
                         t = 130
                     records.append(dict(
                         index=i, suite="main", gate="G0", scan=2 if defect == "strategy" else 1,
-                        heads=shape["heads"], tokens=8192, layout=shape["layout"], rank=rank,
+                        heads=shape["heads"], tokens=shape["tokens"], layout=shape["layout"], rank=rank,
                         iteration=j, variant=variant, start_us=100, end_us=t + 100, us=t,
                         inputs="new" if defect == "input" else "same",
                         outputs=dict(base="other" if defect == "base" else "base",
@@ -79,3 +79,17 @@ def test_explicit_host_only_comparison(tmp_path):
 def test_disjoint_measurements(tmp_path):
     with pytest.raises(ValueError, match="distinct"):
         compare([tmp_path / "a"], [tmp_path / "b", tmp_path / "a"], "extended", 128, 8192)
+
+
+def test_complete_length_matrix(tmp_path):
+    series(tmp_path / "a", 100, all_lengths=True)
+    series(tmp_path / "b", 90, all_lengths=True)
+    series(tmp_path / "c", 90)
+    rows = compare(tmp_path / "a", tmp_path / "b", "main", 2, None)
+    assert len(rows) == 18
+    assert {row["tokens"] for row in rows} == {2048, 4096, 8192}
+    assert all(row["timing_screen"] and not row["changed_fused_outputs"] for row in rows)
+    with pytest.raises(ValueError, match="incomplete shape set"):
+        compare(tmp_path / "a", tmp_path / "c", "main", 2, None)
+    with pytest.raises(ValueError, match="unexpected or duplicate shape"):
+        compare(tmp_path / "a", tmp_path / "b", "main", 2, 8192)

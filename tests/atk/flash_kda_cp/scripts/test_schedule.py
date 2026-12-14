@@ -3,7 +3,7 @@
 import pytest
 
 from _kda_cp_plan import build_plan
-from schedule import Candidate, Evidence, Uncalibrated, prepare_front, prepare_suffix, select
+from schedule import Candidate, Evidence, Uncalibrated, cached_arena_bytes, prepare_front, prepare_suffix, select
 
 
 def evidence(duration, repeats=5, *, passed=True, tail=True):
@@ -120,3 +120,65 @@ def test_cut_helpers_never_overlap_replayed_prefix():
     assert select(plan, 0, 32, 20, stages, links, {cut: evidence(100)}, cut)[0] == cut
     for n in range(128, 8193, 128):
         assert n * 3 // 4 <= n - prepare_suffix(n, 1)
+
+
+def test_cached_symmetric_heap():
+    ordinary = Candidate("C3", workers=20)
+    staged = Candidate("C3", workers=20, qg_in_output=True)
+    assert cached_arena_bytes(ordinary, 20, 64) == 20 * 6_836_224 + 131_072
+    assert cached_arena_bytes(ordinary, 20) == 20 * 11_587_584 + 131_072
+    assert cached_arena_bytes(staged, 20) == 190_267_392
+    tree = Candidate("C2", workers=16, helpers=4)
+    assert cached_arena_bytes(tree, 20) == 16 * (11_587_584 + 787_456) + 4 * 626_688 + 131_072
+    for invalid in (Candidate("C0"), Candidate("C3", workers=16, helpers=4)):
+        with pytest.raises(ValueError):
+            cached_arena_bytes(invalid, 16)
+    with pytest.raises(ValueError):
+        cached_arena_bytes(staged, 20, 32)
+
+
+@pytest.mark.parametrize("args", [dict(kind="C0"), dict(kind="C2"), dict(kind="C3", state_slots=2)])
+def test_unsupported_qg_storage(args):
+    with pytest.raises(ValueError):
+        Candidate(qg_in_output=True, **args)
+    with pytest.raises(ValueError):
+        Candidate("C3", qg_in_output=1)
+
+
+def test_last_wave_uses_full_output_stride():
+    plan = build_plan((0, 16384), (0, 1))
+    plain = Candidate("C3", workers=20)
+    staged = Candidate("C3", workers=20, qg_in_output=True)
+    evidence_by_plan = {plain: evidence(100), staged: evidence(90)}
+    stages = {(name, 8192, active): 1 for active in (16, 20)
+              for name in ("scan_prepare_summary", "scan_prepare", "scan_finish")}
+    links = {(0, 1, 1, active): 1 for active in (16, 20)}
+    args = (plan, 0, 96, 20, stages, links, evidence_by_plan, plain)
+    # Full storage cannot fit at 128 tiles even with optimistic evidence.
+    # The staged kernel has no independent calibration yet.
+    with pytest.raises(Uncalibrated):
+        select(*args)
+    assert select(*args, cache_tiles=64) == (plain, {plain: 15})
+    for key in list(stages):
+        stages[key + ("qg_in_output", 96 if key[2] == 20 else 16)] = 2
+    with pytest.raises(Uncalibrated):
+        select(*args)
+    for name in ("scan_prepare_summary", "scan_prepare", "scan_finish"):
+        stages[name, 8192, 16, "qg_in_output", 96] = 3
+    assert select(*args) == (staged, {staged: 4 * 5 + 7})
+    with pytest.raises(Uncalibrated):
+        select(*args, budget=191 << 20)
+
+
+def test_staged_cut_requires_replay_measurement():
+    plan = build_plan((0, 3072), range(3))
+    staged = Candidate("C1", 2, workers=16, qg_in_output=True)
+    links = {(0, 1, 1, 16): 1, (1, 2, 1, 16): 1}
+    stages = {("summary", 512, 16): 1, ("apply", 0, 16): 1, ("replay", 512, 16): 1}
+    for name, size in (("cut_prepare", 1024), ("finish", 1024), ("finish", 512)):
+        stages[name, size, 16, "qg_in_output", 16] = 1
+    args = (plan, 0, 16, 20, stages, links, {staged: evidence(100)}, staged)
+    with pytest.raises(Uncalibrated):
+        select(*args)
+    stages["replay", 512, 16, "qg_in_output", 16] = 1
+    assert select(*args) == (staged, {staged: 7})

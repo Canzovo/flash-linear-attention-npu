@@ -21,6 +21,7 @@ class Candidate:
     workers: int = 0  # zero uses the caller's available core count
     helpers: int = 0
     state_slots: int = 0  # zero uses the original blocking handoff
+    qg_in_output: bool = False  # experimental strided storage for complete tiles
 
     def __post_init__(self):
         if self.kind not in {"C0", "C1", "C2", "C3"}:
@@ -37,6 +38,10 @@ class Candidate:
             raise ValueError("invalid state ring depth")
         if self.state_slots and self.kind not in ("C1", "C3"):
             raise ValueError("state rings require C1 or C3")
+        if type(self.qg_in_output) is not bool:
+            raise ValueError("invalid Qg placement")
+        if self.qg_in_output and (self.kind not in ("C1", "C3") or self.state_slots):
+            raise ValueError("output staging requires a blocking C1 or C3 build")
 
 
 @dataclass(frozen=True)
@@ -134,6 +139,24 @@ class _Window:
         return result
 
 
+def cached_arena_bytes(candidate, cores, cache_tiles=128):
+    """Minimum arena inside the symmetric heap, excluding optional ring slots."""
+    if candidate.kind == "C0" or cache_tiles not in (64, 128):
+        raise ValueError("expected a cached kernel with 64 or 128 tiles")
+    groups = candidate.workers or cores
+    if not 1 <= groups <= 20 or groups + candidate.helpers > cores:
+        raise ValueError("invalid group allocation")
+    # Each full tile has W, U, Kg, Qg, Aqk in BF16 plus 128 FP32 gates.
+    # The fixed term contains Prepare scratch, state, channels and padding.
+    row = 64 * 128 * 2
+    group = 2_084_864 + cache_tiles * (4 * row + 64 * 64 * 2 + 128 * 4)
+    if candidate.qg_in_output:
+        group -= (cache_tiles - 1) * row  # one private tile for partial rows
+    if candidate.kind == "C2":
+        group += 787_456
+    return groups * group + candidate.helpers * (622_592 + 4096) + 131_072
+
+
 def prepare_suffix(tokens, segments, cache_tiles=128):
     """Return the helper's token count, matching two-lane Prepare in KdaCpScan."""
     if cache_tiles not in (64, 128):
@@ -151,9 +174,14 @@ def prepare_front(tokens, segments, cache_tiles=128):
     return tokens // (8 * 128) * 128
 
 
-def _wave(chain, runs, pes, variant, active, stages, links, available, assisted, window=None):
+def _wave(chain, runs, pes, variant, active, stages, links, available, assisted, window, heads):
     def cost(stage, length=0):
-        return _latency(stages, (stage, length, active))
+        key = (stage, length, active)
+        # Output is BSND. On a partial last wave, the physical stride still
+        # depends on the full head count. Never borrow contiguous copy costs.
+        if variant.qg_in_output and ("prepare" in stage or stage in ("finish", "replay", "scan_finish")):
+            key += ("qg_in_output", heads)
+        return _latency(stages, key)
 
     def transfer(i, j, matrices=1):
         source, target = pes[chain[i].rank], pes[chain[j].rank]
@@ -255,11 +283,15 @@ def select(plan, seq, heads, cores, stages, links, evidence, incumbent, budget=2
         if not checks.eligible(budget, candidate == incumbent):
             continue
         workers = candidate.workers or cores
-        if workers + candidate.helpers > cores:
+        if workers > 20 or workers + candidate.helpers > cores:
             continue
+        if candidate.kind != "C0":
+            heap = 192 << 20
+            if checks.peak_bytes < heap or cached_arena_bytes(candidate, cores, cache_tiles) >= heap:
+                continue
         assisted = [False] * len(chain)
         if candidate.helpers:
-            if heads < workers or checks.peak_bytes < (192 << 20):
+            if heads < workers:
                 continue
             sizes = [(seg.stop - seg.start, len(plan.partitions[seg.rank].segments)) for seg in chain]
             assisted = ["assisted_" if prepare_suffix(n, count, cache_tiles) else "" for n, count in sizes]
@@ -275,7 +307,7 @@ def select(plan, seq, heads, cores, stages, links, evidence, incumbent, budget=2
             for start in range(0, heads, workers):
                 modes = following if start and candidate.helpers else assisted
                 done = _wave(chain, plan.groups[seq], plan.rank_to_pe, candidate,
-                             min(workers, heads-start), stages, links, done, modes, window)
+                             min(workers, heads-start), stages, links, done, modes, window, heads)
                 if window is not None:
                     window.wave += 1
         except Uncalibrated:
@@ -285,7 +317,7 @@ def select(plan, seq, heads, cores, stages, links, evidence, incumbent, budget=2
         raise Uncalibrated("no eligible, fully calibrated path")
 
     def priority(c):
-        return (scores[c], c != incumbent, c.kind, c.quarter, c.workers, c.helpers, c.state_slots)
+        return (scores[c], c != incumbent, c.kind, c.quarter, c.workers, c.helpers, c.state_slots, c.qg_in_output)
 
     best = min(scores, key=priority)
     if incumbent in scores and scores[best] > 0.98 * scores[incumbent]:

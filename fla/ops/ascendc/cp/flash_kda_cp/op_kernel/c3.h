@@ -3,6 +3,9 @@
 #include "flash_kda_cp.h"
 
 namespace FlashKdaCp {
+#ifndef TEST_CUT_PARTS
+#define TEST_CUT_PARTS 0
+#endif
 // A distance has its own pair of [B, A] channels per worker and per AIV.
 // SHMEM slots are disjoint across levels even for skewed producer progress.
 constexpr int LEVELS = 7;
@@ -533,10 +536,10 @@ struct PrepareJoin {
     {
         if ASCEND_IS_AIV {
             LocalWait(helper->done[slot][GetSubBlockIdx()], ticket, group);
-            CrossCoreSetFlag<2, PIPE_MTE3>(0);
+            CrossCoreSetFlag<2, PIPE_MTE3>(TEST_CUT_PARTS ? 6 : 0);
         }
         if ASCEND_IS_AIC {
-            CrossCoreWaitFlag<2, PIPE_MTE2>(0);
+            CrossCoreWaitFlag<2, PIPE_MTE2>(TEST_CUT_PARTS ? 6 : 0);
         }
     }
 };
@@ -657,13 +660,17 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
 // then accumulate Aqk X in the same L0C and issue just one output Fixpipe.
 // The two vectors retain the FP32 state throughout this batch.
 __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int stride, int span,
-                              int count, bool carry, int offset = 0, const PrepareJoin* next = nullptr)
+                              int count, bool carry, int offset = 0, const PrepareJoin* next = nullptr,
+                              const PrepareJoin* incoming = nullptr)
 {
     auto& s = group.cache;
     TPipe pipe;
     if ASCEND_IS_AIC {
         OutputCube core;
         for (int tile = 0; tile < count; ++tile) {
+            if (incoming && tile + offset == incoming->tile) {
+                incoming->Wait(group);
+            }
             int valid = span - tile * BT < BT ? span - tile * BT : BT;
             auto out = output + tile * BT * stride * 2;
             core.Step(pipe, s, tile + offset, out, valid, stride);
@@ -687,6 +694,9 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
         DataCopy(state, h, HALF_H);
         Fence<HardEvent::MTE2_V>(pipe);
         for (int tile = 0; tile < count; ++tile) {
+            if (incoming && tile + offset == incoming->tile) {
+                incoming->Wait(group);
+            }
             Cast(tmp, state, RoundMode::CAST_RINT, HALF_H);
             Fence<HardEvent::V_MTE3>(pipe);
             DataCopy(Gm<bfloat16_t>(Bytes(s.shadow))[row], tmp, HALF_H);
@@ -812,7 +822,8 @@ __aicore__ inline void CutTransfer(__gm__ ScanGroup& group, GM_ADDR zero, Segmen
 // prefix is summarized. Preserve its original entry for the final pass.
 template<uint32_t Gate>
 __aicore__ inline void RunCut(__gm__ ScanGroup& group, __gm__ Summary& seed, const Inputs& inputs, Segment seg,
-                              int h, int n, int heads, GM_ADDR output, int ticket, int tiles, const PrepareJoin* join)
+                              int h, int n, int heads, GM_ADDR output, int ticket, int tiles, const PrepareJoin* join,
+                              const PrepareJoin* next = nullptr)
 {
     const int len = seg.stop - seg.start;
     const int capacity = CACHE_TILES * BT;
@@ -830,10 +841,12 @@ __aicore__ inline void RunCut(__gm__ ScanGroup& group, __gm__ Summary& seed, con
         }
         AdvanceSummary(group, seed, start, span / BT, span);
     }
-    // The fixed cut is at most three quarters. The helper owns the last
-    // quarter of this head, so all summary inputs were produced locally.
-    if (join) {
-        join->Wait(group);
+    // The fixed cut cannot enter the helper suffix. The segmented
+    // implementation waits only at the suffix's first read in Finish.
+    if constexpr (TEST_CUT_PARTS == 0) {
+        if (join) {
+            join->Wait(group);
+        }
     }
     for (int start = prefix; start < len; start += capacity) {
         const int span = len - start < capacity ? len - start : capacity;
@@ -853,7 +866,8 @@ __aicore__ inline void RunCut(__gm__ ScanGroup& group, __gm__ Summary& seed, con
             }
         }
         Finish(group, dst + start * heads * K * 2, heads * K, span, (span + BT - 1) / BT,
-               start + span < len || seg.to >= 0, resident ? tiles : 0);
+               start + span < len || seg.to >= 0, resident ? tiles : 0, prefix ? nullptr : next,
+               TEST_CUT_PARTS ? join : nullptr);
     }
     if ASCEND_IS_AIV {
         const int lane = GetSubBlockIdx();
@@ -870,7 +884,7 @@ __aicore__ inline void RunCut(__gm__ ScanGroup& group, __gm__ Summary& seed, con
         if (!resident) {
             PrepareBatch<Gate>(group, inputs, h, index + start, span);
         }
-        Finish(group, dst + start * heads * K * 2, heads * K, span, span / BT, start + span < prefix);
+        Finish(group, dst + start * heads * K * 2, heads * K, span, span / BT, start + span < prefix, 0, next);
     }
 }
 
@@ -921,9 +935,56 @@ __aicore__ inline void PrepareSuffix(__gm__ ScanGroup* workers, __gm__ PrepHelpe
     }
 }
 
+// One local ready/done handshake per eligible segment. A peer cannot
+// advance twice without the other peer observing the intermediate sign.
+// The independent remote H channel always uses the positive head ticket.
+__aicore__ inline int LocalTail(int len)
+{
+    return len <= CACHE_TILES * BT && len % (2 * BT) == 0 ? len / (8 * BT) * (2 * BT) : 0;
+}
+
+template<uint32_t Gate>
+__aicore__ inline void AssistParts(__gm__ ScanGroup* workers, __gm__ PrepHelper& helper,
+                                    const Inputs& inputs, int base, int groups, int epoch,
+                                    const __gm__ View& view)
+{
+    const int n = view.tokens, heads = view.heads;
+    for (int wave = base; wave < heads; wave += groups) {
+        int sign = 1;
+        for (int i = 0; i < view.segments; ++i) {
+            const auto& part = view.parts[i];
+            const int len = part.stop - part.start;
+            const int suffix = LocalTail(len);
+            if (!suffix) {
+                continue;
+            }
+            const int prefix = len - suffix;
+            for (int s = 0; s < FANOUT && wave + s < heads; ++s) {
+                const int h = wave + s;
+                const int ticket = sign * ((epoch - 1) * 128 + h + 1);
+                auto& group = workers[base + s];
+                if ASCEND_IS_AIV {
+                    LocalWait(helper.ready[s][GetSubBlockIdx()], ticket, group);
+                    CrossCoreSetFlag<2, PIPE_MTE3>(0);
+                }
+                if ASCEND_IS_AIC {
+                    CrossCoreWaitFlag<2, PIPE_MTE2>(0);
+                }
+                PrepareBatch<Gate>(group, inputs, h, h * n + part.start + prefix, suffix, prefix / BT, Bytes(helper.prepare));
+                if ASCEND_IS_AIV {
+                    // Prepare drains W/U Fixpipe and both lanes' stores.
+                    LocalSignal(helper.done[s][GetSubBlockIdx()], ticket);
+                }
+            }
+            sign = -sign;
+        }
+    }
+}
+
 template<uint32_t Gate>
 __aicore__ inline void PreparePrefix(__gm__ ScanGroup& group, __gm__ PrepHelper& helper,
-                                     const Inputs& inputs, int slot, int ticket, int h, int n, int suffix, int front)
+                                     const Inputs& inputs, int slot, int ticket, int h, int n, int suffix, int front,
+                                     int start = 0)
 {
     if ASCEND_IS_AIC {
         CrossCoreSetFlag<2, PIPE_FIX>(7);
@@ -933,7 +994,7 @@ __aicore__ inline void PreparePrefix(__gm__ ScanGroup& group, __gm__ PrepHelper&
         CrossCoreWaitFlag<2, PIPE_MTE3>(7);
         LocalSignal(helper.ready[slot][GetSubBlockIdx()], ticket);
     }
-    PrepareBatch<Gate>(group, inputs, h, h * n + front, n - suffix - front,
+    PrepareBatch<Gate>(group, inputs, h, h * n + start + front, n - suffix - front,
                        front / BT, Bytes(group.cache.prepare));
     if (front) {
         if ASCEND_IS_AIV {
@@ -967,15 +1028,31 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
     auto& seed = seeds[0];
     auto* helpers = reinterpret_cast<__gm__ PrepHelper*>(seeds + 1);
     int suffix = 0, front = 0;
+    const bool splitParts = TEST_CUT_PARTS && Cut && Helpers > 0 && groups == TEST_GROUPS && view.segments > 1;
     if constexpr (Helpers > 0) {
         static_assert(Helpers * FANOUT == TEST_GROUPS);
         if (groups == TEST_GROUPS && view.segments == 1 && view.parts[0].start == 0 &&
             view.parts[0].stop == n && n <= CACHE_TILES * BT && n % (2 * BT) == 0) {
             suffix = n / (2 * BT * 4) * (2 * BT);
             front = Cut ? 0 : n / (2 * BT * 8) * (2 * BT);
+            if constexpr (Cut) {
+                // A nonzero cut releases the front during prefix replay only.
+                const int tiles = *reinterpret_cast<__gm__ int32_t*>(meta + sizeof(View));
+                if constexpr (TEST_CUT_PARTS == 2) {
+                    if (tiles > 0) {
+                        front = n / (2 * BT * 8) * (2 * BT);
+                    }
+                }
+                if (tiles > 0 && tiles * BT < front) {
+                    front = tiles / 2 * (2 * BT);
+                }
+            }
         }
         if (worker >= groups) {
-            if (suffix) {
+            if (splitParts) {
+                const int index = worker - groups;
+                AssistParts<Gate>(workers, helpers[index], inputs, index * FANOUT, groups, epoch, view);
+            } else if (suffix) {
                 const int index = worker - groups;
                 PrepareSuffix<Gate>(workers, helpers[index], inputs, index * FANOUT, groups, epoch, n, heads, suffix, front);
             }
@@ -985,12 +1062,30 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
     auto& group = workers[worker];
     for (int h = worker; h < heads; h += groups) {
         const int ticket = (epoch - 1) * 128 + h + 1;
+        int sign = 1;
         for (int i = 0; i < view.segments; ++i) {
             const auto& desc = view.parts[i];
             Segment seg{desc.start, desc.stop, desc.from, desc.to, desc.part};
             const int len = seg.stop - seg.start;
             if constexpr (Cut) {
                 const auto cuts = reinterpret_cast<__gm__ int32_t*>(meta + sizeof(View));
+#if TEST_CUT_PARTS
+                const int tail = splitParts ? LocalTail(len) : suffix;
+                const int stamp = sign * ticket;
+                PrepareJoin join{tail ? helpers + worker / FANOUT : nullptr,
+                                 worker % FANOUT, stamp, (len - tail) / BT};
+                if (tail) {
+                    // PreparePrefix indexes heads using the segment length.
+                    // Adjust to the physical head stride and local origin.
+                    PreparePrefix<Gate>(group, helpers[worker / FANOUT], inputs,
+                                        worker % FANOUT, stamp, h, len, tail, h >= groups ? front : 0,
+                                        h * (n - len) + seg.start);
+                    sign = -sign;
+                }
+                PrepareJoin next{join.helper, join.slot, ticket + groups, front / BT};
+                RunCut<Gate>(group, seed, inputs, seg, h, n, heads, output, ticket, cuts[i],
+                             tail ? &join : nullptr, front && h + groups < heads ? &next : nullptr);
+#else
                 PrepareJoin join{suffix ? helpers + worker / FANOUT : nullptr,
                                  worker % FANOUT, ticket, (n - suffix) / BT};
                 if (suffix) {
@@ -999,6 +1094,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                 }
                 RunCut<Gate>(group, seed, inputs, seg, h, n, heads, output, ticket, cuts[i],
                              suffix ? &join : nullptr);
+#endif
                 continue;
             }
             // Every participating leaf of the local tree contributes a summary.

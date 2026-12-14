@@ -19,6 +19,8 @@ def main():
     parser.add_argument("--heads", type=int, choices=HEADS, default=32)
     parser.add_argument("--cut", type=int, choices=range(4))
     parser.add_argument("--reverse", action="store_true")
+    parser.add_argument("--full-chunks", action="store_true",
+                        help="Use 512-token logical pieces to exercise multi-segment Prepare")
     args = parser.parse_args()
     world = int(os.environ["WORLD_SIZE"])
     pe = int(os.environ["RANK"])
@@ -30,7 +32,8 @@ def main():
     checks = {}
     # Include local tails on both sides of the turn and a reset exactly at it.
     fingerprints = {}
-    for width, layout in ((65, "dense"), (129, "packed"), (129, "reset"), (65, "dense")):
+    widths = (512, 512) if args.full_chunks else (65, 129)
+    for width, layout in ((widths[0], "dense"), (widths[1], "packed"), (widths[1], "reset"), (widths[0], "dense")):
         n = width * world * 2
         edges = {"dense": (0, n), "packed": (0, 37, n-43, n), "reset": (0, n//2, n)}[layout]
         plan = build_plan(edges, topology, layout="zigzag")

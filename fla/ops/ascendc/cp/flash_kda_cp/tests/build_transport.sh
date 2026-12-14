@@ -25,7 +25,11 @@ helpers=${TEST_PREP_HELPERS:-0}
 if [[ "$helpers" != 0 ]]; then
     [[ "$helpers" == 4 && "$groups" == 16 && "$scan" != 0 && "$name" == bridge ]] || exit 2
 fi
-compile=(-DTEST_SCAN="$scan" -DTEST_CACHE_TILES="$tiles" -DTEST_PREP_HELPERS="$helpers")
+parts=${TEST_CUT_PARTS:-0}
+if [[ "$parts" != 0 ]]; then
+    [[ ( "$parts" == 1 || "$parts" == 2 ) && "$scan" == 3 && "$helpers" == 4 ]] || exit 2
+fi
+compile=(-DTEST_CUT_PARTS="$parts" -DTEST_SCAN="$scan" -DTEST_CACHE_TILES="$tiles" -DTEST_PREP_HELPERS="$helpers")
 link=()
 target=$name
 if [[ $name == bridge ]]; then
