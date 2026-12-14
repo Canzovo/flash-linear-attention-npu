@@ -56,11 +56,20 @@ __aicore__ inline void Transfer(GM_ADDR arena, GM_ADDR state, Segment seg, int t
 // Prepare accesses only the current worker's scratch. Its local task
 // and workspace indices start at zero, independent of the physical block.
 template<uint32_t Gate, bool OnePhysicalHead = false, bool NegateRhsK = false>
+#ifdef FLA_CP_OVERLAP_SCAN
+__aicore__ inline void Prepare(const KdaPrepare::PrepareKernelArgs& args, GM_ADDR rows = nullptr, uint32_t rowHeads = 0)
+#else
 __aicore__ inline void Prepare(const KdaPrepare::PrepareKernelArgs& args)
+#endif
 {
     TPipe pipe;
     if ASCEND_IS_AIV {
-        KdaPrepare::Arch22::Vector<1, Gate, bfloat16_t, bfloat16_t, OnePhysicalHead, NegateRhsK> vector(args);
+        using PrepareVector = KdaPrepare::Arch22::Vector<1, Gate, bfloat16_t, bfloat16_t, OnePhysicalHead, NegateRhsK>;
+#ifdef FLA_CP_OVERLAP_SCAN
+        PrepareVector vector(args, rows, rowHeads);
+#else
+        PrepareVector vector(args);
+#endif
         vector.Init(args, &pipe, true);
         vector.Process();
     }

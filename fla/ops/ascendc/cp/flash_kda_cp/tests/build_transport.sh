@@ -40,6 +40,19 @@ if [[ "$local_x" != 0 ]]; then
     [[ "$local_x" == 1 && "$scan" != 0 && "$name" == bridge ]] || exit 2
 fi
 compile=(-DTEST_LOCAL_X="$local_x" -DTEST_SCAN_PIPELINE="$pipeline" -DTEST_CUT_PARTS="$parts" -DTEST_SCAN="$scan" -DTEST_CACHE_TILES="$tiles" -DTEST_PREP_HELPERS="$helpers")
+# Isolated benchmark variants. Keep all default and non-CP builds unchanged.
+case "${TEST_CP_OVERLAP:-0}" in
+    0) ;;
+    1)
+        [[ $name == bridge && $gate == 2 && $helpers == 4 && $tiles == 128 && $local_x == 1 ]] || exit 2
+        compile+=(-DFLA_CP_OVERLAP)
+        case "$scan/$pipeline/$parts" in
+            2/2/0) compile+=(-DFLA_CP_OVERLAP_SCAN) ;;
+            3/0/2) ;;
+            *) exit 2 ;;
+        esac ;;
+    *) exit 2 ;;
+esac
 link=()
 target=$name
 if [[ $name == bridge ]]; then

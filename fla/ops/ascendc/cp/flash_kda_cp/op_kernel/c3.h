@@ -35,6 +35,22 @@ constexpr int LEVELS = 7;
 #endif
 constexpr int CACHE_TILES = TEST_CACHE_TILES;
 static_assert(CACHE_TILES == 64 || CACHE_TILES == 128);
+#ifdef FLA_CP_OVERLAP_SCAN
+constexpr bool OVERLAP_SCAN = true;
+#else
+constexpr bool OVERLAP_SCAN = false;
+#endif
+
+// The side buffer holds only the prefix of an odd wave. A summary consumes
+// logical tiles in order even when the physical slot wraps back to the main bank.
+__aicore__ inline int CacheIndex(int tile, int alternate, int offset = 0)
+{
+    if constexpr (OVERLAP_SCAN) {
+        return tile < alternate ? CACHE_TILES + tile : tile + offset;
+    }
+    return tile + offset;
+}
+
 struct Links {
     int left[LEVELS];
     int right[LEVELS];
@@ -425,6 +441,23 @@ struct OutputCube {
         Fixpipe<bfloat16_t, float, KdaPrepare::Arch22::NzOutput>(L1()[49152], L0C(), params);
     }
 
+    __aicore__ inline void LoadQuery(__gm__ TileCache<CACHE_TILES>& s, int t, GM_ADDR out, int stride, int valid)
+    {
+        if constexpr (!OVERLAP_SCAN) {
+            Copy<BT, K>(TILE, Bytes(s.qg + t * TILE));
+        } else if (valid == BT) {
+            // This head owns the output rows until this tile's final write.
+            Nd2NzParams qg{};
+            qg.ndNum = qg.dstNzNStride = 1;
+            qg.nValue = qg.dstNzC0Stride = BT;
+            qg.dValue = K;
+            qg.srcDValue = stride;
+            DataCopy(L1()[TILE], Gm<bfloat16_t>(out), qg);
+        } else {
+            Copy<BT, K>(TILE, Bytes(s.qg));
+        }
+    }
+
     __aicore__ inline void LocalStep(TPipe& pipe, __gm__ TileCache<CACHE_TILES>& s,
                                       int t, GM_ADDR out, int stride)
     {
@@ -435,7 +468,7 @@ struct OutputCube {
         Fence<HardEvent::MTE2_MTE1>(pipe);
         LoadLeft<K>(0);
         LoadRight<K>(0);
-        Copy<BT, K>(TILE, Bytes(s.qg + t * TILE));
+        LoadQuery(s, t, out, stride, BT);
         Copy<BT, BT>(3 * TILE, Bytes(s.aqk + t * BT * BT));
         Copy<BT, K>(2 * TILE, Bytes(s.kg + t * TILE));
         Fence<HardEvent::MTE1_M>(pipe);
@@ -480,7 +513,7 @@ struct OutputCube {
         LoadRight<K>(0);
         Fence<HardEvent::MTE1_M>(pipe);
         Gemm<BT, K>(0, 0, 0);
-        Copy<BT, K>(TILE, Bytes(s.qg + t * TILE));
+        LoadQuery(s, t, out, stride, valid);
         Copy<BT, BT>(3 * TILE, Bytes(s.aqk + t * BT * BT));
         if (valid == BT) {
             Copy<BT, K>(2 * TILE, Bytes(s.kg + t * TILE));
@@ -563,7 +596,7 @@ struct SummaryCube : OutputCube {
         LoadData(dst, FpL1()[src], p);
     }
 
-    __aicore__ inline void StepPrefetched(TPipe& pipe, __gm__ ScanGroup& g, int t, bool first)
+    __aicore__ inline void StepPrefetched(TPipe& pipe, __gm__ ScanGroup& g, int t, bool first, bool needA)
     {
         auto& s = g.cache;
         CrossCoreWaitFlag<2, PIPE_MTE2>(2);
@@ -574,7 +607,8 @@ struct SummaryCube : OutputCube {
             Copy<BT, K>(2 * TILE, Bytes(s.w + t * TILE));
             CopyFp<BT>(3 * TILE, Bytes(g.kg));
             Copy<BT, K>(0, Bytes(s.kg + t * TILE));
-            if (t > 0) {
+            // t is a physical cache index. Only a noninitial logical tile waits.
+            if (needA) {
                 CrossCoreWaitFlag<2, PIPE_MTE2>(7);
             }
         }
@@ -739,12 +773,12 @@ struct SummaryCube : OutputCube {
 };
 
 __aicore__ inline void PrepareWeights(TPipe& pipe, __gm__ ScanGroup& group,
-                                  LocalTensor<bfloat16_t> tmp, LocalTensor<float> fp, int tile, int span)
+                                  LocalTensor<bfloat16_t> tmp, LocalTensor<float> fp, int tile, int span, int alternate)
 {
     auto& s = group.cache;
     const int lane = GetSubBlockIdx();
     const int tok = lane * HALF_X;
-    const int off = tile * TILE + tok;
+    const int off = CacheIndex(tile, alternate) * TILE + tok;
     const int valid = span - tile * BT < BT ? span - tile * BT : BT;
     DataCopy(tmp, Gm<bfloat16_t>(Bytes(s.w))[off], HALF_X);
     DataCopy(tmp[HALF_X], Gm<bfloat16_t>(Bytes(s.kg))[off], HALF_X);
@@ -831,21 +865,21 @@ struct PrepareJoin {
 // Both paths reuse tmp after the current shadow has been stored. The
 // next tile may be the first one owned by the suffix helper.
 __aicore__ inline void NextWeights(TPipe& pipe, __gm__ ScanGroup& group, LocalTensor<bfloat16_t> tmp,
-                                   LocalTensor<float> fp, int next, int span, const PrepareJoin* join)
+                                   LocalTensor<float> fp, int next, int span, const PrepareJoin* join, int alternate)
 {
     Fence<HardEvent::MTE3_MTE2>(pipe);
     Fence<HardEvent::MTE3_V>(pipe);
     if (join && next == join->tile) {
         join->Wait(group);
     }
-    PrepareWeights(pipe, group, tmp, fp, next, span);
+    PrepareWeights(pipe, group, tmp, fp, next, span, alternate);
 }
 
 // Keep B resident through the batch. Compute WA while the vector cores
 // form the BF16 residual. The left summary is dead until the first exchange,
 // so its two matrices can hold WA and Kg^T WA.
 __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& seed, int start, int count, int span,
-                                      const PrepareJoin* join = nullptr)
+                                      const PrepareJoin* join = nullptr, int alternate = 0)
 {
     auto& s = group.cache;
     TPipe pipe;
@@ -853,13 +887,14 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
         SetHF32Mode(HF32Mode::DISABLE);
         SummaryCube core;
         for (int tile = 0; tile < count; ++tile) {
+            const int slot = CacheIndex(tile, alternate);
             if (join && tile == join->tile) {
                 join->Wait(group);
             }
             if constexpr (PREFETCH_SCAN) {
-                core.StepPrefetched(pipe, group, tile, start == 0 && tile == 0);
+                core.StepPrefetched(pipe, group, slot, start == 0 && tile == 0, tile != 0);
             } else {
-                core.StepSummary(pipe, group, tile, start == 0 && tile == 0);
+                core.StepSummary(pipe, group, slot, start == 0 && tile == 0);
             }
         }
     }
@@ -880,15 +915,16 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
         DataCopy(a, Gm<float>(start ? Bytes(group.right.a) : Bytes(seed.a))[row], HALF_H);
         Fence<HardEvent::MTE2_V>(pipe);
         if constexpr (PREFETCH_SCAN) {
-            PrepareWeights(pipe, group, tmp, fp, 0, span);
+            PrepareWeights(pipe, group, tmp, fp, 0, span, alternate);
             PublishWeights(group, fp, tok);
         }
         for (int tile = 0; tile < count; ++tile) {
+            const int slot = CacheIndex(tile, alternate);
             if (!PREFETCH_SCAN && join && tile == join->tile) {
                 join->Wait(group);
             }
             const int valid = span - tile * BT < BT ? span - tile * BT : BT;
-            const int off = tile * TILE + tok;
+            const int off = slot * TILE + tok;
             if constexpr (PREFETCH_SCAN) {
                 Fence<HardEvent::MTE3_V>(pipe);
                 PipeBarrier<PIPE_V>();
@@ -897,7 +933,7 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
             Fence<HardEvent::V_MTE3>(pipe);
             DataCopy(Gm<bfloat16_t>(Bytes(s.shadow))[row], tmp, HALF_H);
             CrossCoreSetFlag<2, PIPE_MTE3>(0);
-            DataCopy(decay, Gm<float>(Bytes(s.gk))[tile * K + lane * K / 2], K / 2);
+            DataCopy(decay, Gm<float>(Bytes(s.gk))[slot * K + lane * K / 2], K / 2);
             DataCopy(u, Gm<bfloat16_t>(Bytes(s.u))[off], HALF_X);
 #if TEST_SCAN_PIPELINE
             const int begin = lane * (BT / 2);
@@ -924,7 +960,7 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
             CrossCoreSetFlag<2, PIPE_MTE3>(2);
 #endif
             if (EARLY_WEIGHTS && tile + 1 < count) {
-                NextWeights(pipe, group, tmp, fp, tile + 1, span, join);
+                NextWeights(pipe, group, tmp, fp, tile + 1, span, join, alternate);
             }
             CrossCoreWaitFlag<2, PIPE_MTE2>(1);
             DataCopy(work, Gm<float>(Bytes(s.product))[tok], HALF_X);
@@ -957,7 +993,7 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
             Mul(b[64], b[64], factors, 64, K / 2, p);
             Fence<HardEvent::V_MTE2>(pipe);
             if (PREFETCH_SCAN && !EARLY_WEIGHTS && tile + 1 < count) {
-                NextWeights(pipe, group, tmp, fp, tile + 1, span, join);
+                NextWeights(pipe, group, tmp, fp, tile + 1, span, join, alternate);
             }
             CrossCoreWaitFlag<2, PIPE_MTE2>(3);
             DataCopy(work, Gm<float>(Bytes(group.left.a))[row], HALF_H);
@@ -994,7 +1030,7 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
 // The two vectors retain the FP32 state throughout this batch.
 __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int stride, int span,
                               int count, bool carry, int offset = 0, const PrepareJoin* next = nullptr,
-                              const PrepareJoin* incoming = nullptr)
+                              const PrepareJoin* incoming = nullptr, int alternate = 0)
 {
     auto& s = group.cache;
     TPipe pipe;
@@ -1010,9 +1046,9 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
             int valid = span - tile * BT < BT ? span - tile * BT : BT;
             auto out = output + tile * BT * stride * 2;
             if (LOCAL_X && valid == BT) {
-                core.LocalStep(pipe, s, tile + offset, out, stride);
+                core.LocalStep(pipe, s, CacheIndex(tile, alternate, offset), out, stride);
             } else {
-                core.Step(pipe, s, tile + offset, out, valid, stride);
+                core.Step(pipe, s, CacheIndex(tile, alternate, offset), out, valid, stride);
             }
             if (next && tile + 1 == next->tile) {
                 next->Release();
@@ -1042,15 +1078,15 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
             DataCopy(Gm<bfloat16_t>(Bytes(s.shadow))[row], tmp, HALF_H);
             CrossCoreSetFlag<2, PIPE_MTE3>(0);
             if (LOCAL_X && span - tile * BT >= BT) {
-                DataCopy(decay, Gm<float>(Bytes(s.gk))[(tile + offset) * K + lane * K / 2], K / 2);
+                DataCopy(decay, Gm<float>(Bytes(s.gk))[CacheIndex(tile, alternate, offset) * K + lane * K / 2], K / 2);
                 Fence<HardEvent::MTE2_V>(pipe);
                 Exp(decay, decay, K / 2);
                 PipeBarrier<PIPE_V>();
                 Brcb(factors, decay, 8, {1, 8});
                 PipeBarrier<PIPE_V>();
             } else {
-                DataCopy(u, Gm<bfloat16_t>(Bytes(s.u))[(tile + offset) * TILE + tok], HALF_X);
-                DataCopy(decay, Gm<float>(Bytes(s.gk))[(tile + offset) * K + lane * K / 2], K / 2);
+                DataCopy(u, Gm<bfloat16_t>(Bytes(s.u))[CacheIndex(tile, alternate, offset) * TILE + tok], HALF_X);
+                DataCopy(decay, Gm<float>(Bytes(s.gk))[CacheIndex(tile, alternate, offset) * K + lane * K / 2], K / 2);
                 Fence<HardEvent::MTE2_V>(pipe);
                 Cast(residual, u, RoundMode::CAST_NONE, HALF_X);
                 CrossCoreWaitFlag<2, PIPE_MTE2>(1);
@@ -1068,7 +1104,7 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
                     PipeBarrier<PIPE_V>();
                     Duplicate(u[n], bfloat16_t(0), HALF_X - n);
                     Fence<HardEvent::V_MTE3>(pipe);
-                    DataCopy(Gm<bfloat16_t>(Bytes(s.kg))[(tile + offset) * TILE + tok + n], u[n], HALF_X - n);
+                    DataCopy(Gm<bfloat16_t>(Bytes(s.kg))[CacheIndex(tile, alternate, offset) * TILE + tok + n], u[n], HALF_X - n);
                 }
                 Fence<HardEvent::V_MTE3>(pipe);
                 DataCopy(Gm<bfloat16_t>(Bytes(s.x))[tok], u, HALF_X);
@@ -1106,6 +1142,11 @@ struct Inputs {
     GM_ADDR gate;
     GM_ADDR beta;
     GM_ADDR aLog;
+#ifdef FLA_CP_OVERLAP_SCAN
+    GM_ADDR output;
+    int tokens;
+    int heads;
+#endif
 };
 
 template<uint32_t Gate>
@@ -1121,7 +1162,9 @@ __aicore__ inline void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, 
         a.w += offset * TILE * sizeof(bfloat16_t);
         a.u += offset * TILE * sizeof(bfloat16_t);
         a.kg += offset * TILE * sizeof(bfloat16_t);
-        a.qgScaled += offset * TILE * sizeof(bfloat16_t);
+        if constexpr (!OVERLAP_SCAN) {
+            a.qgScaled += offset * TILE * sizeof(bfloat16_t);
+        }
         a.aqk += offset * BT * BT * sizeof(bfloat16_t);
     }
     a.tiling.gateMode = Gate;
@@ -1141,7 +1184,12 @@ __aicore__ inline void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, 
     a.rawGate = src.gate + pos * K * 2;
     a.beta = src.beta + pos * 2;
     a.aLog = src.aLog + h * 4;
+#ifdef FLA_CP_OVERLAP_SCAN
+    auto dst = src.output + ((pos - h * src.tokens) * src.heads + h) * K * sizeof(bfloat16_t);
+    Prepare<Gate, true, LOCAL_X>(a, dst, src.heads);
+#else
     Prepare<Gate, true, LOCAL_X>(a);
+#endif
 }
 
 // Cut mode never performs a doubling exchange. Reuse its unused symmetric
@@ -1263,6 +1311,23 @@ __aicore__ inline void PrepareSuffix(__gm__ ScanGroup* workers, __gm__ PrepHelpe
     const int prefix = n - suffix;
     for (int wave = base; wave < heads; wave += groups) {
         if (wave >= groups && front) {
+#ifdef FLA_CP_OVERLAP_SCAN
+            // The preceding suffix handshakes guaranteed that the last
+            // consumer of this parity has finished. The other parity of
+            // the prefix is still in use by the previous head.
+            const bool odd = (wave / groups) % 2;
+            for (int s = 0; s < FANOUT && wave + s < heads; ++s) {
+                const int h = wave + s;
+                const int ticket = (epoch - 1) * 128 + h + 1;
+                auto& group = workers[base + s];
+                PrepareBatch<Gate>(group, inputs, h, h * n, front,
+                                   odd ? CACHE_TILES : 0, Bytes(helper.prepare));
+                if ASCEND_IS_AIV {
+                    auto* word = odd ? helper.prepared[s][GetSubBlockIdx()] : helper.early[s][GetSubBlockIdx()];
+                    LocalSignal(word, ticket);
+                }
+            }
+#else
             // Consume the previous generation's released prefix before
             // waiting for its final output tile.
             for (int s = 0; s < FANOUT && wave + s < heads; ++s) {
@@ -1281,6 +1346,7 @@ __aicore__ inline void PrepareSuffix(__gm__ ScanGroup* workers, __gm__ PrepHelpe
                     LocalSignal(helper.prepared[s][GetSubBlockIdx()], ticket);
                 }
             }
+#endif
         }
         for (int s = 0; s < FANOUT && wave + s < heads; ++s) {
             const int h = wave + s;
@@ -1365,7 +1431,13 @@ __aicore__ inline void PreparePrefix(__gm__ ScanGroup& group, __gm__ PrepHelper&
                        front / BT, Bytes(group.cache.prepare));
     if (front) {
         if ASCEND_IS_AIV {
+#ifdef FLA_CP_OVERLAP_SCAN
+            const bool odd = (h / TEST_GROUPS) % 2;
+            auto* word = odd ? helper.prepared[slot][GetSubBlockIdx()] : helper.early[slot][GetSubBlockIdx()];
+            LocalWait(word, ticket, group);
+#else
             LocalWait(helper.prepared[slot][GetSubBlockIdx()], ticket, group);
+#endif
             CrossCoreSetFlag<2, PIPE_MTE3>(0);
         }
         if ASCEND_IS_AIC {
@@ -1387,7 +1459,11 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
         worker /= GetSubBlockNum();
     }
     auto* workers = reinterpret_cast<__gm__ ScanGroup*>(arena);
+#ifdef FLA_CP_OVERLAP_SCAN
+    Inputs inputs{q, k, v, gate, beta, aLog, output, view.tokens, view.heads};
+#else
     Inputs inputs{q, k, v, gate, beta, aLog};
+#endif
     const int n = view.tokens, heads = view.heads;
     // All groups share immutable zero and identity matrices. Keep the
     // common arena prefix identical when alternating C2 and C3.
@@ -1401,7 +1477,11 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
         if (groups == TEST_GROUPS && view.segments == 1 && view.parts[0].start == 0 &&
             view.parts[0].stop == n && n <= CACHE_TILES * BT && n % (2 * BT) == 0) {
             suffix = n / (2 * BT * 4) * (2 * BT);
-            front = Cut ? 0 : n / (2 * BT * 8) * (2 * BT);
+            if constexpr (OVERLAP_SCAN) {
+                front = Cut ? 0 : n * 3 / (2 * BT * 16) * (2 * BT);
+            } else {
+                front = Cut ? 0 : n / (2 * BT * 8) * (2 * BT);
+            }
             if constexpr (Cut) {
                 // A nonzero cut releases the front during prefix replay only.
                 const int tiles = *reinterpret_cast<__gm__ int32_t*>(meta + sizeof(View));
@@ -1493,17 +1573,23 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                         }
                     }
                     PrepareJoin join{suffix ? helpers + worker / FANOUT : nullptr, worker % FANOUT, ticket, (n - suffix) / BT};
+                    const int alternate = OVERLAP_SCAN && (h / groups) % 2 ? front / BT : 0;
                     if (pass == 0) {
-                        AdvanceSummary(group, seed, start, count, span, suffix ? &join : nullptr);
+                        AdvanceSummary(group, seed, start, count, span, suffix ? &join : nullptr, alternate);
                         continue;
                     }
                     if (!summarize && suffix) {
                         join.Wait(group);
                     }
                     auto dst = output + ((seg.start + start) * heads + h) * K * 2;
+#ifdef FLA_CP_OVERLAP_SCAN
+                    Finish(group, dst, heads * K, span, count, start + span < len, 0,
+                           nullptr, nullptr, alternate);
+#else
                     PrepareJoin next{join.helper, join.slot, h + groups < heads ? ticket + groups : 0, front / BT};
                     Finish(group, dst, heads * K, span, count, start + span < len, 0,
                            front && h + groups < heads ? &next : nullptr);
+#endif
                 }
             }
         }

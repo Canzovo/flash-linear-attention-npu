@@ -89,6 +89,24 @@ TEST_LOCAL_X=1 TEST_SCAN_PIPELINE=2 TEST_CUT_PARTS=2 TEST_PREP_HELPERS=4 \
 export KDA_BRIDGE="$PWD/libkda_cp.so"
 ```
 
+### 输入与评分重叠的独立测试
+
+使用两个独立的构建目录，`build` 指向同一版 `build_transport.sh`。下列第一组配置使用 C3 的 `--scan`，第二组使用 C1 的 `--cut 0 --send-first` 或 `--cut 3 --send-first`。C1 的首末段都取零切点，只有内部段的分工随切点变化。两组均使用 Safe Gate。在任一构建目录完成编译后，将该目录的 `libkda_cp.so` 设为 `KDA_BRIDGE`，所有 Rank 核对动态库散列。
+
+```bash
+# C3
+TEST_CP_OVERLAP=1 TEST_LOCAL_X=1 TEST_SCAN_PIPELINE=2 TEST_CUT_PARTS=0 \
+    TEST_PREP_HELPERS=4 TEST_CACHE_TILES=128 TEST_GROUPS=16 TEST_SCAN=2 bash "$build" bridge
+
+# C1
+TEST_CP_OVERLAP=1 TEST_LOCAL_X=1 TEST_SCAN_PIPELINE=0 TEST_CUT_PARTS=2 \
+    TEST_PREP_HELPERS=4 TEST_CACHE_TILES=128 TEST_GROUPS=16 TEST_SCAN=3 bash "$build" bridge
+```
+
+未设置 `TEST_CP_OVERLAP` 时沿用默认构建。C3 的实验开关同时包含前缀双缓冲与 Qg 输出行复用。只做开关对比时不能将全部差值归因于输入搬运。验证表中的分项对照固定了相同缓存布局。
+
+### 多卡配对采集
+
 每个 Rank 单独设置 `RANK`、`LOCAL_RANK`、`WORLD_SIZE`、`MASTER_ADDR`、`MASTER_PORT` 和 SHMEM 的 `BOOTSTRAP`，各 Rank 在同一结果目录下写入不同文件。以下示例要求已经启动完整的 128 个进程，且每个进程绑定不同的物理卡。扩展表 CP128 的下标为 54 至 71，可按头数分成每批 6 例。主表 CP2、CP4、CP8 分别取 0～17、18～35、36～53，改用 `--suite main`。
 
 ```bash
@@ -112,6 +130,8 @@ python "$scripts/suite_report.py" --suite extended --worlds 128 --out "$OUT" "$B
 脚本逐例复核 Rank 数量、形状、布局、策略、同一 Rank 的输入输出哈希和计时区间。每轮取最慢 Rank，随后按各路中位数计算加速比。用例遗漏或跨批次重复均终止汇总。没有完整设备任务的批次只保留端到端结果。汇总同时生成未达两倍的用例、退化用例和逐调用压缩 CSV。
 
 ## 最慢 Rank 和预算核对
+
+完成 `paired_report.py` 的设备任务核验后，执行 `python "$scripts/sync_windows.py" "$OUT" "$WORLD_SIZE" "$OUT/windows.csv"`。保留各 Rank 的首次调用和全部热轮。脚本核对同一进程线程的同步事件、调用起止与跨 Rank 顺序。以最后一次设备同步的入口为界，`before_sync_us` 和 `sync_us` 两段之和等于该次端到端时间。首段包含异步发射期间已执行的设备工作，末段包含尚未完成的计算和通信。两段都不能直接当作纯 Host 成本。用同一 Rank、轮次和路径关联设备任务时长，不对 Host 和设备的时间戳做减法。
 
 将逐例 `coverage.csv` 及同批次的逐卡任务 `tasks/<sample>.csv.gz` 放在同一实验目录，执行 `python "$scripts/rank_budget.py" "$OUT"`。所有时长以 us 为单位。每个形状先用三段式各轮最慢 Rank 的时长中位数计算 2× 的时间上限。首次调用不参与中位数。计时缺失、Rank 重复、融合发射多次或报告与实际时长不一致时停止汇总。
 
