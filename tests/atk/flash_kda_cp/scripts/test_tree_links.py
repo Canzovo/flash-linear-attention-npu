@@ -6,10 +6,10 @@ from _kda_cp_plan import build_plan
 from scan_links import LEVELS, LOCAL_LEVELS, fixed_cuts, tree_links
 
 
-def replay(plan):
+def replay(plan, owner=15):
     rows = {}
     for rank, part in enumerate(plan.partitions):
-        table = tree_links(plan, rank)
+        table = tree_links(plan, rank, owner)
         width = 2 * LEVELS + 3
         assert len(table) == len(part.segments) * width
         for i, seg in enumerate(part.segments):
@@ -28,8 +28,12 @@ def replay(plan):
                     assert links[left][LEVELS+d] == p
                     assert ("up", p, d) not in used
                     used.add(("up", p, d))
-                    saved[p, d] = last[left]
-                    full[p] = last[left] + last[p]
+                    if d < LOCAL_LEVELS and not (owner >> d) & 1:
+                        saved[p, d] = last[p]
+                        full[p] = last[p] + last[left]
+                    else:
+                        saved[p, d] = last[left]
+                        full[p] = last[left] + last[p]
                 if right >= 0:
                     assert links[right][d] == p
         entries = {}
@@ -50,8 +54,11 @@ def replay(plan):
                     assert child not in entries
                     assert ("down", child, d) not in used
                     used.add(("down", child, d))
-                    entries[child] = entries[p]
-                    entries[p] = entries[p] + saved[p, d]
+                    if (owner >> d) & 1:
+                        entries[child] = entries[p]
+                        entries[p] = entries[p] + saved[p, d]
+                    else:
+                        entries[child] = entries[p] + saved[p, d]
         assert [entries[p] for p in pes] == [pes[:i] for i in range(len(pes))]
 
 
@@ -92,3 +99,26 @@ def test_cut_turn():
     # A packed reset at the turn breaks the physical self-edge.
     plan = build_plan((0, 1024, 2048), (3, 2, 1, 0), layout="zigzag")
     assert fixed_cuts(plan, 3, 3) == [0, 0]
+
+
+@pytest.mark.parametrize("owner", range(16))
+def test_tree_owners(owner):
+    for size in (*range(2, 19), 31, 32, 63, 64, 126, 128):
+        n = size * 100
+        hosts = tuple(pe // 16 for pe in range(size))
+        for ranks in (tuple(range(size)), tuple(reversed(range(size)))):
+            plan = build_plan((0, n), ranks, hosts_by_pe=hosts)
+            replay(plan, owner)
+            # On a full run a worker's four choices identify its sole root.
+            if size % 16 == 0:
+                for first in range(0, size, 16):
+                    roots = [i for i in range(16) if tree_links(plan, first + i, owner)[-3]]
+                    assert roots == [owner]
+            replay(build_plan((0, 37, n//2+1, n-43, n), ranks, hosts_by_pe=hosts), owner)
+    replay(build_plan((0, 300, 700), (0, 2, 1, 3, 4, 6, 5), hosts_by_pe=(0, 0, 1, 1, 0, 1, 0)), owner)
+
+
+@pytest.mark.parametrize("owner", [-1, 16, True, 2.5])
+def test_reject_bad_owner(owner):
+    with pytest.raises(ValueError):
+        tree_links(build_plan((0, 200), range(2)), 0, owner)

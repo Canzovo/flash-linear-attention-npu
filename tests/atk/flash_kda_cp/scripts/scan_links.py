@@ -26,8 +26,14 @@ def scan_links(plan, rank):
 LOCAL_LEVELS = 4
 
 
-def tree_links(plan, rank):
-    """Encode adjacent runs on each host, then scan just their representatives."""
+def tree_links(plan, rank, owner=(1 << LOCAL_LEVELS) - 1):
+    """Bit d picks the first (0) or second (1) representative at local depth d.
+
+    The default keeps the rightmost representative. Local receive and send
+    fields encode edge direction. The chosen side fixes operand order.
+    """
+    if type(owner) is not int or not 0 <= owner < 1 << LOCAL_LEVELS:
+        raise ValueError("invalid local owner mask")
     if plan.layout != "contiguous":
         raise ValueError("the device tree needs one logical slot per rank")
     table = []
@@ -40,16 +46,23 @@ def tree_links(plan, rank):
         roots = []
         for run in runs:
             nodes = [plan.rank_to_pe[x.rank] for x in run]
-            roots.append(nodes[-1])
-            if me not in nodes:
+            if owner == (1 << LOCAL_LEVELS) - 1 and me not in nodes:
+                roots.append(nodes[-1])
                 continue
             for depth in range(LOCAL_LEVELS):
-                for first, second in zip(nodes[::2], nodes[1::2]):
-                    if me == first:
-                        right[depth] = second
-                    elif me == second:
-                        left[depth] = first
-                nodes = nodes[1::2] + (nodes[-1:] if len(nodes) % 2 else [])
+                if len(nodes) == 1:
+                    break
+                side = (owner >> depth) & 1
+                parents = []
+                for pair in zip(nodes[::2], nodes[1::2]):
+                    parent, child = pair[side], pair[1 - side]
+                    if me == child:
+                        right[depth] = parent
+                    elif me == parent:
+                        left[depth] = child
+                    parents.append(parent)
+                nodes = parents + (nodes[-1:] if len(nodes) % 2 else [])
+            roots.append(nodes[0])
         prev_root = next_root = -1
         if me in roots:
             index = roots.index(me)
@@ -92,3 +105,11 @@ def cut_order(plan, rank, send_first=False):
         if len(order) > 1 and part.segments[-1] != plan.chains[part.segments[-1].seq][-1]:
             order.insert(0, order.pop())
     return order
+
+
+def tree_wave_safe(plan):
+    """A slot may change peer only within one communicating sequence."""
+    if plan.layout != "contiguous":
+        return False
+    return all(sum(len(plan.chains[seg.seq]) > 1 for seg in part.segments) <= 1
+               for part in plan.partitions)
