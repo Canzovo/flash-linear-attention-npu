@@ -58,7 +58,7 @@ def join(rows, calls, rank):
     return matched
 
 
-def scan_sequence(rows, windows):
+def scan_sequence(rows, windows, stream_cases=()):
     """Match ordered scan launches without assigning times to baseline kernels."""
     scans = [r for r in rows if "KdaC" in r["Op Name"]]
     calls = [w for w in windows if w["variant"] == "fused"]
@@ -69,7 +69,8 @@ def scan_sequence(rows, windows):
     last = None
     for task, w in zip(scans, calls):
         start = positive(task["Task Start Time(us)"])
-        if last == start or task["Task Type"] != "MIX_AIC" or "KdaCpScan" not in task["Op Name"]:
+        expected = "KdaCpStream" if stream_cases and w["index"] in stream_cases else "KdaCpScan"
+        if last == start or task["Task Type"] != "MIX_AIC" or expected not in task["Op Name"]:
             raise ValueError("ambiguous or invalid scan task")
         last = start
         fields = {name: positive(task.get(src)) for name, src in FIELDS.items()}
@@ -91,7 +92,8 @@ def collect_scan(root, world):
             raise ValueError("inconsistent rank order")
         reference = order
         with exactly_one(folder.glob("op_summary_*.csv")).open(encoding="utf-8-sig", newline="") as stream:
-            result.extend(scan_sequence(csv.DictReader(stream), windows))
+            stream_cases = {row["index"] for row in calls if row.get("stream_heads", False)}
+            result.extend(scan_sequence(csv.DictReader(stream), windows, stream_cases))
     return result
 
 
@@ -125,7 +127,7 @@ if __name__ == "__main__":
     parser.add_argument("world", type=int)
     parser.add_argument("output", type=Path)
     parser.add_argument("--scan-only", action="store_true",
-                        help="Check complete KdaCpScan sequences against Host pairs independently of baseline tasks")
+                        help="Check complete KdaCpScan or KdaCpStream sequences against Host pairs independently of baseline tasks")
     args = parser.parse_args()
     reader = collect_scan if args.scan_only else collect
     records = reader(args.directory, args.world)

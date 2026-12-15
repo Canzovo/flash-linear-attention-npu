@@ -36,6 +36,11 @@ def strategy(row):
     pair_heads = row.get("pair_heads", False)
     if type(pair_heads) is not bool or (pair_heads and (scan != 3 or cut != 0 or not send_first)):
         raise ValueError("invalid paired strategy")
+    stream = row.get("stream_heads", False)
+    if type(stream) is not bool or (stream and (scan != 3 or cut != 0 or not send_first or local_first or pair_heads)):
+        raise ValueError("invalid dedicated producer strategy")
+    if stream:
+        return "C1-0/4-send-first-stream"
     if local_first or pair_heads:
         return "C1-0/4-send-first" + ("-local-first" if local_first else "") + ("-paired" if pair_heads else "")
     if scan == 3 and cut in range(5):

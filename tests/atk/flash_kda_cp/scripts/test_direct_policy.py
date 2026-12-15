@@ -7,7 +7,7 @@ import pytest
 
 from _kda_cp_plan import build_plan
 from direct_policy import DirectPolicy
-from direct_wave import pair_eligible
+from direct_wave import StreamCost, WaveCost, pair_eligible, project
 from suite_report import strategy
 
 
@@ -94,3 +94,70 @@ def test_frozen_table_matches_median_of_folds():
     policy = DirectPolicy(Path(__file__).with_name("calibration") / "a3_direct.csv")
     assert policy.costs[1][0].prepare == pytest.approx(4.886830265591879)
     assert policy.costs[2][0].finish == pytest.approx(3.3771491964843805)
+
+
+@pytest.mark.parametrize("tokens", [1, 63, 64])
+def test_stream_first_receive_overlaps_prepare(tokens):
+    plan = build_plan((0, 2 * tokens), (1, 0), hosts_by_pe=(0, 0))
+    timing = project(plan, 32, WaveCost(0, 0, 1, 1, 0), {(1, 0): 1}, stream=StreamCost(0, 3, 0, 2))
+    # Both ranks prepare until 3. Rank zero finishes at 5, then hands
+    # off at 6, 9, 12 and 15. The receiver needs two more units.
+    assert timing.first_wait_us == (0, 3)
+    assert timing.wait_us == (0, 6)
+    assert timing.end_us == (15, 17)
+
+
+def test_four_slot_reuse_preserves_both_rank_orders():
+    costs = WaveCost(0, 0, 1, 1, 0)
+    for ranks in ((0, 1), (1, 0)):
+        plan = build_plan((0, 32768), ranks, hosts_by_pe=(0, 0))
+        timing = project(plan, 32, costs, {ranks: 1}, stream=StreamCost(0, 3, 0, 2))
+        # Four 64-block windows per wave. The first producer takes 192,
+        # then the consumer runs for 512 per wave, plus one per handoff.
+        assert timing.end_us == (2244, 2756)
+        assert timing.first_wait_us == (0, 513)
+        assert timing.slow_rank == 1
+
+
+def test_stream_calibration_can_be_omitted():
+    parent = Path(__file__).with_name("calibration")
+    old = DirectPolicy(parent / "a3_direct.csv")
+    new = DirectPolicy(parent / "a3_direct.csv", parent / "a3_stream.csv")
+    assert new.stream == StreamCost(34.75, 4.940625, 2.0, 3.3421875)
+    for n in (4096, 4097, 16384):
+        plan = build_plan((0, 2 * n), (1, 0), hosts_by_pe=(0, 0))
+        original = old.choose(plan, 32)
+        selected = new.choose(plan, 32)
+        assert not original.stream
+        if n < 16384:
+            assert selected == original
+        else:
+            assert selected.stream and not selected.paired and not selected.local_first
+            assert selected.end_us <= 0.95 * original.end_us
+
+
+@pytest.mark.parametrize("key,bad", [
+    ("delay", 1), ("setup", 2), ("excluded_hv", 64), ("prepare_block", 0),
+    ("finish_block", float("nan")), ("prepare_setup", -1), ("finish_setup", float("inf")),
+])
+def test_invalid_producer_calibration(tmp_path, key, bad):
+    make_policy(tmp_path)
+    table = tmp_path / "stream.csv"
+    with table.open("w", newline="") as f:
+        rows = [dict(excluded_hv=h, delay=2, setup=0, prepare_setup=2, prepare_block=3,
+                     finish_setup=0, finish_block=1) for h in (32, 64, 96)]
+        rows[0][key] = bad
+        writer = csv.DictWriter(f, list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    with pytest.raises(ValueError):
+        DirectPolicy(tmp_path / "fit.csv", table)
+
+
+def test_stream_strategy_is_exclusive():
+    row = dict(scan=3, cut=0, send_first=True, stream_heads=True)
+    assert strategy(row) == "C1-0/4-send-first-stream"
+    for change in (dict(pair_heads=True), dict(local_first=True), dict(cut=1), dict(scan=2),
+                   dict(stream_heads=1), dict(send_first=False)):
+        with pytest.raises(ValueError):
+            strategy({**row, **change})

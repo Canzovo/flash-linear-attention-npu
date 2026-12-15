@@ -70,6 +70,12 @@ case "${TEST_CP_PAIR:-0}" in
        compile+=(-DFLA_CP_PAIR) ;;
     *) exit 2 ;;
 esac
+case "${TEST_CP_STREAM:-0}" in
+    0) ;;
+    1) [[ "${TEST_CP_PAIR:-0}" == 1 ]] || exit 2
+       compile+=(-DFLA_CP_STREAM) ;;
+    *) exit 2 ;;
+esac
 link=()
 target=$name
 if [[ $name == bridge ]]; then

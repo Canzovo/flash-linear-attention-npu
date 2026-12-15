@@ -37,7 +37,7 @@ DEFAULT_GATES = ("G0", "G6")
 
 
 def run(reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES, *, native=False, local_first=False,
-        direct_table=None, pair_heads=False, hosts_by_pe=None):
+        direct_table=None, pair_heads=False, hosts_by_pe=None, stream_table=None):
     import torch
     from matrix import g0_npu_inputs
     from paired import Bridge, digest
@@ -49,7 +49,7 @@ def run(reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES, *, native=False, l
     scan = 1 if cut is None else 3
     session = Bridge(rank, world, scan, cut=cut, rank_to_pe=topology, send_first=cut is not None,
                      native=native, local_first=local_first, hosts_by_pe=hosts_by_pe,
-                     direct_table=direct_table, pair_heads=pair_heads)
+                     direct_table=direct_table, pair_heads=pair_heads, stream_table=stream_table)
     shapes = list(cases(world, matrix))
     records = {}
     # A local mismatch must not strand peers in the next collective. Defer
@@ -68,7 +68,8 @@ def run(reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES, *, native=False, l
                     finite = bool(torch.isfinite(y).all().item())
                     key = case["heads"], case["tokens"], case["layout"], gate
                     record = dict(pe=pe, rank=rank, world=world, heads=key[0], tokens=key[1],
-                                  layout=key[2], gate=gate, inputs=fingerprint, output=digest((y,)))
+                                  layout=key[2], gate=gate, cu_seqlens=list(case["cu_seqlens"]),
+                                  inputs=fingerprint, output=digest((y,)))
                     if cut is not None:
                         record.update(scan=scan, cut=cut, send_first=True)
                     after = digest(inputs)
@@ -93,8 +94,9 @@ def run(reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES, *, native=False, l
 
 
 def audit(directory, world, reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES):
-    expected = [(x["heads"], x["tokens"], x["layout"], gate)
-                for x in cases(world, matrix) for gate in gates]
+    shapes = list(cases(world, matrix))
+    expected = [(x["heads"], x["tokens"], x["layout"], gate) for x in shapes for gate in gates]
+    edges = [list(x["cu_seqlens"]) for x in shapes for _ in gates]
     rows = []
     for pe in range(world):
         if f"validated {pe}" not in (directory / f"rank{pe}").read_text().splitlines():
@@ -102,7 +104,11 @@ def audit(directory, world, reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES
         records = [json.loads(v) for v in (directory / f"cache-{pe}.jsonl").read_text().splitlines()]
         if [(r["heads"], r["tokens"], r["layout"], r["gate"]) for r in records] != expected:
             raise ValueError("unexpected cache sequence")
-        for row in records:
+        for row, expected_edges in zip(records, edges):
+            # Earlier captures predate boundary recording. Do not infer their
+            # boundaries from the tensor hash or silently equate missing fields.
+            if "cu_seqlens" in row and row["cu_seqlens"] != expected_edges:
+                raise ValueError("cache input sequence boundaries differ")
             if (row["pe"], row["rank"], row["world"]) != (pe, world - 1 - pe if reverse else pe, world):
                 raise ValueError("unexpected topology")
             if cut is None:
@@ -122,6 +128,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hosts-by-pe", type=int, nargs="+")
     parser.add_argument("--direct-table", type=Path)
+    parser.add_argument("--stream-table", type=Path)
     parser.add_argument("--pair-heads", action="store_true")
     parser.add_argument("--local-first", action="store_true", help="C1 terminal receive after local sequences")
     parser.add_argument("--native", action="store_true", help="Exercise the optional ATen adapter")
@@ -139,6 +146,8 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if (args.pair_heads or args.direct_table) and args.cut != 0:
         parser.error("paired waves require --cut 0")
+    if args.stream_table and not args.direct_table:
+        parser.error("stream-table requires direct-table")
     if args.direct_table and (args.local_first or args.pair_heads):
         parser.error("direct-table decides both local order and pairing")
     if args.direct_table and (not args.hosts_by_pe or len(set(args.hosts_by_pe)) != 1):
@@ -163,4 +172,5 @@ if __name__ == "__main__":
         print(len(a), "matched records")
     else:
         run(args.reverse, gates, args.cut, matrix, native=args.native, local_first=args.local_first,
-            direct_table=args.direct_table, pair_heads=args.pair_heads, hosts_by_pe=args.hosts_by_pe)
+            direct_table=args.direct_table, pair_heads=args.pair_heads, hosts_by_pe=args.hosts_by_pe,
+            stream_table=args.stream_table)

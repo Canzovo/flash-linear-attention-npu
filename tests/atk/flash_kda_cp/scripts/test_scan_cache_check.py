@@ -81,7 +81,7 @@ def test_cache_matrix():
         list(cases(1))
 
 
-@pytest.mark.parametrize("defect", (None, "rank", "count", "digest", "incomplete", "reorder"))
+@pytest.mark.parametrize("defect", (None, "rank", "count", "digest", "incomplete", "reorder", "boundary"))
 def test_cache_audit(tmp_path, defect):
     shapes = list(cases(2))
     for pe in range(2):
@@ -89,6 +89,8 @@ def test_cache_audit(tmp_path, defect):
                      gate=gate, layout=c["layout"], inputs="e"*64, output="0"*64)
                 for c in shapes for gate in ("G0", "G6")]
         if pe == 1:
+            if defect == "boundary":
+                rows[-1]["cu_seqlens"] = [0, 2 * rows[-1]["tokens"]]
             if defect == "rank":
                 rows[-1]["rank"] = pe
             if defect == "count":
@@ -203,3 +205,11 @@ def test_direct_policy_needs_single_host():
         with pytest.raises(SystemExit):
             parse_args(opts + topology)
     assert parse_args(opts + ["--hosts-by-pe", "1", "1"]).hosts_by_pe == [1, 1]
+
+
+def test_stream_requires_direct_table():
+    flags = ["--stream-table", "stream.csv", "--cut", "0", "--hosts-by-pe", "0", "0"]
+    with pytest.raises(SystemExit):
+        parse_args(flags)
+    args = parse_args(flags + ["--direct-table", "direct.csv"])
+    assert args.stream_table.name == "stream.csv"

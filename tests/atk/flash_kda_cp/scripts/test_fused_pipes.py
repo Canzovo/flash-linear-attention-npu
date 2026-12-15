@@ -133,3 +133,14 @@ def test_scan_only_complete_group(tmp_path):
     path.write_text("\n".join(path.read_text().splitlines()[:-1]))
     with pytest.raises(ValueError, match="incomplete"):
         collect_scan(tmp_path, 2)
+
+
+def test_stream_kernel_name_must_match_the_plan():
+    first, _ = event(7)
+    second, _ = event(8)
+    second["Op Name"] = "KdaCpStream"
+    windows = [dict(variant="fused", rank=0, index=i, round=1, duration_us=70) for i in (1, 2)]
+    assert len(scan_sequence([first, second], windows, {2})) == 2
+    for indices in (set(), {1}, {1, 2}):
+        with pytest.raises(ValueError):
+            scan_sequence([first, second], windows, indices)

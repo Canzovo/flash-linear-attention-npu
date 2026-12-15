@@ -16,7 +16,12 @@ constexpr size_t BYTES_PER_GROUP = TEST_SCAN ? sizeof(ScanGroup) +
 static_assert(TEST_GROUPS > 0 && TEST_GROUPS <= MAX_GROUPS);
 constexpr int HELPERS = TEST_PREP_HELPERS;
 static_assert(HELPERS == 0 || (HELPERS == 4 && TEST_SCAN != 0 && TEST_GROUPS == HELPERS * FANOUT));
-constexpr size_t ALLOCATION = TEST_GROUPS * BYTES_PER_GROUP + HELPERS * sizeof(PrepHelper) +
+#ifdef FLA_CP_STREAM
+constexpr size_t STREAM_BYTES = FlashKdaCp::BT * FlashKdaCp::BT * sizeof(uint16_t);
+#else
+constexpr size_t STREAM_BYTES = 0;
+#endif
+constexpr size_t ALLOCATION = STREAM_BYTES + TEST_GROUPS * BYTES_PER_GROUP + HELPERS * sizeof(PrepHelper) +
                               (TEST_SCAN ? sizeof(Summary) : 0);
 static_assert(ALLOCATION < HEAP_BYTES && TEST_GROUPS + HELPERS <= MAX_GROUPS);
 }
@@ -45,6 +50,13 @@ extern "C" int kda_whole_cut()
 extern "C" int kda_pair_tiles()
 {
     return DIRECT_TOKENS / FlashKdaCp::BT;
+}
+#endif
+
+#ifdef FLA_CP_STREAM
+extern "C" int kda_stream_tiles()
+{
+    return 64;
 }
 #endif
 
@@ -78,6 +90,17 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
         }
         auto* seed = reinterpret_cast<Summary*>(arena + TEST_GROUPS * sizeof(ScanGroup));
         rc = aclrtMemcpy(seed->a, sizeof(eye), eye, sizeof(eye), ACL_MEMCPY_HOST_TO_DEVICE);
+#ifdef FLA_CP_STREAM
+        if (!rc) {
+            constexpr int rows = FlashKdaCp::BT;
+            uint16_t identity[rows * rows] = {};
+            for (int i = 0; i < rows; ++i) {
+                identity[i * (rows + 1)] = 0x3f80;
+            }
+            rc = aclrtMemcpy(arena + ALLOCATION - STREAM_BYTES, STREAM_BYTES, identity, STREAM_BYTES,
+                             ACL_MEMCPY_HOST_TO_DEVICE);
+        }
+#endif
         if (rc) {
             aclshmem_free(arena);
             arena = nullptr;
@@ -96,9 +119,20 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
 {
     if (!arena || !stream || !q || !k || !v || !g || !beta || !aLog || !out || !meta ||
         heads <= 0 || heads > 128 || nextEpoch > 0xffffff || gate > 2 ||
-        scan > 4) {
+        scan > 5) {
         return -1;
     }
+#ifdef FLA_CP_STREAM
+    if (scan == 5 && gate == TEST_GATE && (heads == 32 || heads == 64 || heads == 96)) {
+        const auto key = GET_TPL_TILING_KEY(gate, scan, HELPERS);
+        if (key != GET_TPL_TILING_KEY(TEST_GATE, 5, HELPERS)) {
+            return -1;
+        }
+        KdaCpStream<TEST_GATE><<<TEST_GROUPS + HELPERS, nullptr, stream>>>(
+            ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch++);
+        return 0;
+    }
+#endif
 #ifdef FLA_CP_PAIR
     if (scan == 4 && gate == TEST_GATE && (heads == 32 || heads == 64 || heads == 96)) {
         const auto key = GET_TPL_TILING_KEY(gate, scan, HELPERS);
