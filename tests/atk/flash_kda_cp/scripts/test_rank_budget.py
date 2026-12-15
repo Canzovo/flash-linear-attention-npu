@@ -82,6 +82,49 @@ def test_match_coverage(tmp_path):
                fused_device_us="10.5", shortfall_us="2.5")
     output, = report([row], tmp_path)
     assert output["host_rounds_over"] == 2 and output["device_rounds_over"] == 1
-    for invalid in ([], [row, row], [dict(row, index="5")], [dict(row, fused_us="12")]):
+    compact = dict(row)
+    del compact["shortfall_us"]
+    assert list(report([compact], tmp_path)) == [output]
+    for invalid in ([], [dict(row, shortfall_us="0")], [row, row], [dict(row, index="5")], [dict(row, fused_us="12")]):
         with pytest.raises(ValueError):
             list(report(invalid, tmp_path))
+
+
+def breakdown():
+    rows = list(sample())
+    for row in rows:
+        if row["variant"] == "base":
+            row.update(prepare="1", fwdh="1", finalize="1", preprocess="0", merge="0",
+                       copy="0", stack="0", zero=0)
+            if row["round"] == 1 and row["rank"] == 1:
+                row["device_us"] = "20"
+            row["collective"] = str(Decimal(row["device_us"]) - 3)
+    return rows
+
+
+def test_baseline_shares_use_same_round_and_rank():
+    result = inspect_case(reversed(breakdown()), 2, 2)
+    assert result["base_host_ranks"] == "0 1"
+    assert result["base_device_ranks"] == "1 1"
+    assert result["base_host_local_pct"] == (Decimal(300) / 18 + Decimal(300) / 22) / 2
+    assert result["base_device_collective_pct"] == (Decimal(1700) / 20 + Decimal(1800) / 21) / 2
+    assert inspect_case(sample(), 2, 2)["base_host_local_pct"] == ""
+
+
+@pytest.mark.parametrize("change", ("missing", "total", "negative", "nonfinite", "partial", "empty"))
+def test_reject_invalid_stage_coverage(change):
+    rows = breakdown()
+    if change == "missing":
+        del rows[0]["collective"]
+    elif change == "partial":
+        rows[0] = next(sample())
+    elif change == "empty":
+        rows[0].update(prepare="0", merge="1")
+    elif change == "negative":
+        rows[0].update(stack="-1", copy="1")
+    elif change == "nonfinite":
+        rows[0]["prepare"] = "NaN"
+    else:
+        rows[0]["merge"] = "0.5"
+    with pytest.raises(ValueError):
+        inspect_case(rows, 2, 2)
