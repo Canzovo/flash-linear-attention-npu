@@ -168,6 +168,18 @@ python "$scripts/fused_pipes.py" "$OUT" "$WORLD_SIZE" "$OUT/fused_pipes.csv.gz"
 
 `rank_budget.csv` 的 `slowest_ranks`、`slowest_host_us`、`same_rank_device_us` 和 `same_rank_gap_us` 按热轮对应，保留每轮最慢 Rank 及其同卡设备时长和差值。并列时采用较小的 Rank。`median_same_rank_gap_us` 先计算同卡差值再取中位数。该差值可能含发射和等待等开销，无法单独测量计划查询成本。
 
+## 对齐各 Rank 的实际计算量
+
+`scan_roles.py` 接收 `suite_report.py` 导出的全形状汇总及同一批 `fused_pipes.py` 生成的逐 Rank 流水表。一个输入批次需要有相同的 suite 和形状集合。若 `suite_report.py` 合并了多批，先按一一对应的 suite 与 index 选取本批记录。流水文件支持 CSV 和 gzip。分析仅依赖 Python 标准库，沿用上面的 PYTHONPATH。
+
+```bash
+python "$scripts/scan_roles.py" "$jobs" "$pipes" "$roles"
+```
+
+脚本用全局边界重建连续分区，按本地段数、前驱数、后继数和需要构造摘要的分块总数分组。C3 只统计有后继的段。C2 还统计有前驱的链尾。C1 根据实际切点计算本地前缀，C0 为零。例子中 CP32 的 packed 场景有四个链尾，序号分别是 1、5、25、31。物理卡号不会改变这些逻辑依赖。
+
+先验证每轮全体 Rank 完整且不重复，再核对两种逐轮峰值的热轮中位数与配对报告一致。首轮仅检查覆盖。每组每轮对固定成员取中位数，再对热轮取中位数。slowest_host_rounds 与 slowest_device_rounds 分别统计该组在全体 Rank 中出现端到端和设备最大值的次数，同值取较小 Rank。逐组统计用于分析计数器。判断是否达到 2× 时仍按所有 Rank 的端到端峰值。
+
 ## C1 与 C3 缓存复访
 
 使用同一个桥接库配置、相同 PE 映射和相同切点，对比两个独立构建。每个 PE 独立写记录，运行环境设置同配对测试。C1 按四分之一为单位传入切点，并对独立发送段优先排序。省略 `--cut` 时使用原有 C3 检查。C1 的零切点需要显式传入 `--cut 0`。

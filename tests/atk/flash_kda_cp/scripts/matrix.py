@@ -5,8 +5,6 @@ import argparse
 import json
 from itertools import product
 
-import torch
-
 HEADS = (32, 64, 96)
 
 
@@ -24,6 +22,8 @@ def cases(suite="main"):
 
 def g0_npu_inputs(case, rank):
     """Match the original NPU RNG order from relay_batch.make_inputs."""
+    import torch
+
     if not 0 <= rank < case["cp"] or case["gate"] != "G0":
         raise ValueError("invalid rank or gate for the original inputs")
     seed = case["seed"] + rank
