@@ -7,7 +7,8 @@ import gzip
 import json
 from pathlib import Path
 
-from paired_report import exactly_one
+from paired_report import exactly_one, read_sync, rows as paired_rows, summarize
+from sync_windows import match_sync
 
 
 TIMES = ("aicore_time", "aic_mac_time", "aic_scalar_time", "aic_mte1_time", "aic_mte2_time",
@@ -57,6 +58,43 @@ def join(rows, calls, rank):
     return matched
 
 
+def scan_sequence(rows, windows):
+    """Match ordered scan launches without assigning times to baseline kernels."""
+    scans = [r for r in rows if "KdaC" in r["Op Name"]]
+    calls = [w for w in windows if w["variant"] == "fused"]
+    if not calls or len(scans) != len(calls):
+        raise ValueError("incomplete or extra scan tasks")
+    scans.sort(key=lambda t: positive(t["Task Start Time(us)"]))
+    result = []
+    last = None
+    for task, w in zip(scans, calls):
+        start = positive(task["Task Start Time(us)"])
+        if last == start or task["Task Type"] != "MIX_AIC" or "KdaCpScan" not in task["Op Name"]:
+            raise ValueError("ambiguous or invalid scan task")
+        last = start
+        fields = {name: positive(task.get(src)) for name, src in FIELDS.items()}
+        result.append(dict(**w, device_us=positive(task["Task Duration(us)"]), **fields))
+    return result
+
+
+def collect_scan(root, world):
+    """Require a full group and all Host pairs, even when msprof lost a baseline task."""
+    groups = paired_rows(root, world, host_only=True)
+    summarize(groups, world, host_only=True)
+    result, reference = [], None
+    for rank in range(world):
+        folder = exactly_one(root.glob(f"profile{rank}/PROF_*/mindstudio_profiler_output"))
+        calls = [group[rank] for group in groups.values()]
+        windows = match_sync(read_sync(folder), calls)
+        order = [(w["index"], w["round"], w["variant"]) for w in windows]
+        if reference is not None and order != reference:
+            raise ValueError("inconsistent rank order")
+        reference = order
+        with exactly_one(folder.glob("op_summary_*.csv")).open(encoding="utf-8-sig", newline="") as stream:
+            result.extend(scan_sequence(csv.DictReader(stream), windows))
+    return result
+
+
 def collect(root, world):
     if world <= 0:
         raise ValueError("invalid group size")
@@ -86,8 +124,11 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("world", type=int)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--scan-only", action="store_true",
+                        help="Check complete KdaCpScan sequences against Host pairs independently of baseline tasks")
     args = parser.parse_args()
-    records = collect(args.directory, args.world)
+    reader = collect_scan if args.scan_only else collect
+    records = reader(args.directory, args.world)
     opener = gzip.open if args.output.suffix == ".gz" else open
     with opener(args.output, "wt", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(records[0]))

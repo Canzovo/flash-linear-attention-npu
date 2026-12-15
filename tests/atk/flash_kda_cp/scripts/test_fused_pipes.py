@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from fused_pipes import FIELDS, collect, join
+from fused_pipes import FIELDS, collect, collect_scan, join, scan_sequence
 
 
 def event(start):
@@ -75,3 +75,61 @@ def test_two_ranks(tmp_path):
     path.write_text("".join(json.dumps(row) + "\n" for row in records))
     with pytest.raises(ValueError, match="rank coverage"):
         collect(tmp_path, 2)
+
+
+def test_scan_launch_order():
+    a, _ = event("1797292306496832.677")
+    b, _ = event("1797292306496832.678")
+    b["Task Duration(us)"] = "41.125"
+    windows = [dict(variant=name, rank=0, index=2, round=i, duration_us=70)
+               for i, name in enumerate(["fused", "base", "fused"])]
+    rows = scan_sequence([b, {"Op Name": "ChunkKdaFwdPrepare"}, a], windows)
+    assert [(r["round"], r["device_us"]) for r in rows] == [(0, Decimal("43.125")), (2, Decimal("41.125"))]
+
+
+@pytest.mark.parametrize("change", [
+    {"Task Type": "AI_CPU"}, {"Op Name": "KdaCpOther"}, {"Task Start Time(us)": "1"},
+    {"aic_mac_time(us)": "0"}, {"Task Duration(us)": "-1"},
+])
+def test_invalid_scan(change):
+    a, _ = event(1)
+    b, _ = event(2)
+    b.update(change)
+    with pytest.raises(ValueError):
+        scan_sequence([a, b], [dict(variant="fused")] * 2)
+
+
+def test_scan_only_complete_group(tmp_path):
+    folders = []
+    for rank in range(2):
+        folder = tmp_path / f"profile{rank}/PROF_test/mindstudio_profiler_output"
+        folder.mkdir(parents=True)
+        folders.append(folder)
+        events = [dict(name="AscendCL@aclrtSynchronizeDeviceWithTimeout", ph="X", pid=1, tid=2,
+                       ts=100*t, dur=1) for t in range(21)]
+        (folder / "msprof_test.json").write_text(json.dumps(events, separators=(",", ":")))
+        (tmp_path / f"rank{rank}").write_text(f"validated {rank}\n")
+        records = [dict(index=1, rank=rank, suite="main", gate="G0", scan=1, finite=True,
+                        stable=True, iteration=i, order=order, inputs="input",
+                        outputs={"base": "a", "fused": "b"}, abs_max=0) for i, order in enumerate([["base", "fused"], ["fused", "base"]])]
+        (tmp_path / f"records-{rank}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+        a, _ = event(10)
+        b, _ = event(110)
+        with (folder / "op_summary_test.csv").open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(a))
+            writer.writeheader()
+            writer.writerows([a, b])
+    rows = collect_scan(tmp_path, 2)
+    assert [(r["rank"], r["round"]) for r in rows] == [(0, 0), (0, 1), (1, 0), (1, 1)]
+    assert all(r["duration_us"] == 100 and r["sync_us"] == 1 and r["device_us"] == Decimal("43.125")
+               for r in rows)
+    rank_log = tmp_path / "records-1.jsonl"
+    original = rank_log.read_text()
+    rank_log.write_text(original.replace('"input"', '"changed"', 1))
+    with pytest.raises(ValueError, match="input changed"):
+        collect_scan(tmp_path, 2)
+    rank_log.write_text(original)
+    path = folders[-1] / "op_summary_test.csv"
+    path.write_text("\n".join(path.read_text().splitlines()[:-1]))
+    with pytest.raises(ValueError, match="incomplete"):
+        collect_scan(tmp_path, 2)

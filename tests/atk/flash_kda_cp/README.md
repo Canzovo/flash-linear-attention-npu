@@ -169,6 +169,8 @@ python "$scripts/fused_pipes.py" "$OUT" "$WORLD_SIZE" "$OUT/fused_pipes.csv.gz"
 
 脚本使用 `intervals.jsonl` 中的 Rank、设备任务起始时间、名称和时长逐项匹配 `op_summary`。时间戳保留十进制精度。每次融合必须有且只有一个 MIX_AIC 任务。重复、遗漏、跨 Rank 顺序不同、设备时长不符或计数器无效时终止导出。首次调用的轮号为 0。分析每轮的最慢卡时，按端到端时长和按设备时长选出的 Rank 可能不同，需要分别保留。各流水存在重叠，不能相加为总耗时，也不宜将向量核标量计数直接解释成通信等待。
 
+若三段式缺失部分设备任务，可另跑 `python "$scripts/fused_pipes.py" "$OUT" "$WORLD_SIZE" "$OUT/scan_only.csv.gz" --scan-only`。仅适用于每次融合调用发射一个 KdaCpScan 的配对驱动。脚本重新核对所有 Rank 的原始调用记录和 Host 同步窗口，按每卡的发射顺序与设备上按起始时间排序的融合任务一一配对，不对齐两种时钟。融合任务数不符、时间戳重复或任一 Rank 缺失时不导出。该表只用于分析融合设备耗时和流水，不能据此补算三段式设备耗时，也不把原批次标为设备任务完整。
+
 将逐例 `coverage.csv` 及同批次的逐卡任务 `tasks/<sample>.csv.gz` 放在同一实验目录，执行 `python "$scripts/rank_budget.py" "$OUT"`。所有时长以 us 为单位。每个形状先用三段式各轮最慢 Rank 的时长中位数计算 2× 的时间上限。首次调用不参与中位数。计时缺失、Rank 重复、融合发射多次或报告与实际时长不一致时停止汇总。
 
 `rank_budget.csv` 的 `slowest_ranks`、`slowest_host_us`、`same_rank_device_us` 和 `same_rank_gap_us` 按热轮对应，保留每轮最慢 Rank 及其同卡设备时长和差值。并列时采用较小的 Rank。`median_same_rank_gap_us` 先计算同卡差值再取中位数。该差值可能含发射和等待等开销，无法单独测量计划查询成本。

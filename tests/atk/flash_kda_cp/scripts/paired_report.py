@@ -144,13 +144,8 @@ def hot_median(group, field):
     return median(Decimal(str(max(x[field] for x in batch))) for batch in group[1:])
 
 
-def report(root, world, host_only=False):
-    measurements = rows(root, world, host_only)
-    prefix = "host_" if host_only else ""
-    with (root / (prefix + "intervals.jsonl")).open("w") as handle:
-        for group in measurements.values():
-            for row in group.values():
-                print(json.dumps(row), file=handle)
+def summarize(measurements, world, host_only=False):
+    """Validate repeated inputs, outputs and shapes before writing any reports."""
     table = []
     for i in sorted(set(key[0] for key in measurements)):
         iters = sorted({key[1] for key in measurements if key[0] == i})
@@ -180,6 +175,17 @@ def report(root, world, host_only=False):
         result["speedup"] = round(result["base_us"] / result["fused_us"], 4)
         result["abs_max"] = max(x["abs_max"] for batch in group for x in batch)
         table.append(result)
+    return table
+
+
+def report(root, world, host_only=False):
+    measurements = rows(root, world, host_only)
+    table = summarize(measurements, world, host_only)
+    prefix = "host_" if host_only else ""
+    with (root / (prefix + "intervals.jsonl")).open("w") as handle:
+        for group in measurements.values():
+            for row in group.values():
+                print(json.dumps(row), file=handle)
     with (root / (prefix + "paired.csv")).open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(table[0]))
         writer.writeheader()
