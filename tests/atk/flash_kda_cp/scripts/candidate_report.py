@@ -50,10 +50,13 @@ def compare(control, candidate, suite, world, tokens, allow_host_only=False):
     if {p.resolve() for p in control} & {p.resolve() for p in candidate}:
         raise ValueError("expected two distinct measurements")
     shapes = list(cases(suite))
-    expected = {i for i, s in enumerate(shapes)
-                if s["cp"] == world and (tokens is None or s["tokens"] == tokens)}
-    if not expected:
-        raise ValueError("unsupported world or token count")
+    available = {s["tokens"] for s in shapes if s["cp"] == world}
+    lengths = available if tokens is None else tokens
+    if isinstance(lengths, int):
+        lengths = (lengths,)
+    if not lengths or len(set(lengths)) != len(lengths) or not set(lengths) <= available:
+        raise ValueError("unsupported world or token count, or duplicate length")
+    expected = {i for i, s in enumerate(shapes) if s["cp"] == world and s["tokens"] in lengths}
     a, ac = read_series(control, suite, shapes, expected, allow_host_only)
     b, bc = read_series(candidate, suite, shapes, expected, allow_host_only)
     if ac.keys() != bc.keys():
@@ -75,6 +78,7 @@ def compare(control, candidate, suite, world, tokens, allow_host_only=False):
             for key in ("base_us", "fused_us", "fused_max_us", "fused_device_us", "task_trace",
                         "speedup", "reached_2x", "abs_max"):
                 result[name + "_" + key] = sample[key]
+            result[name + "_margin_us"] = sample["base_us"] / 2 - sample["fused_us"]
             for j in range(1, new["rounds"] + 1):
                 result[f"{name}_round{j}_us"] = sample[f"fused_round{j}_us"]
         for prefix, key in (("host", "fused_us"), ("device", "fused_device_us"), ("base", "base_us")):
@@ -83,6 +87,10 @@ def compare(control, candidate, suite, world, tokens, allow_host_only=False):
                 continue
             gain = 100 * (1 - Decimal(new[key]) / Decimal(old[key]))
             result[prefix + "_reduction_pct"] = round(gain, 6)
+        # A faster baseline reduces the time available to hit 2x. Keep
+        # that change separate from the savings in the fused kernel path.
+        result["budget_change_us"] = (new["base_us"] - old["base_us"]) / 2
+        result["fused_savings_us"] = old["fused_us"] - new["fused_us"]
         # Only a timing screen. Numerical acceptance and production routing
         # also require independent validation of the implementation.
         result["max_not_worse"] = new["fused_max_us"] <= old["fused_max_us"]
@@ -98,7 +106,7 @@ if __name__ == "__main__":
     parser.add_argument("--suite", choices=SUITES, required=True)
     parser.add_argument("--world", type=int, required=True)
     scope = parser.add_mutually_exclusive_group(required=True)
-    scope.add_argument("--tokens", type=int)
+    scope.add_argument("--tokens", type=int, nargs="+", help="Require all shapes for exactly these lengths")
     scope.add_argument("--all-lengths", action="store_true", help="Require every length in the suite for this CP")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--control", type=Path, nargs="+", required=True)

@@ -9,16 +9,16 @@ from matrix import cases
 from suite_report import write_csv
 
 
-def series(folder, hot, count=5, defect=None, *, all_lengths=False):
+def series(folder, hot, count=5, defect=None, *, base=200, lengths=(8192,)):
     folder.mkdir()
     header, records = [], []
     for i, shape in enumerate(cases("main")):
-        if shape["cp"] != 2 or (not all_lengths and shape["tokens"] != 8192):
+        if shape["cp"] != 2 or shape["tokens"] not in lengths:
             continue
         if defect == "partial" and header:
             continue
         head = dict(index=i, world=2, heads=shape["heads"], tokens=shape["tokens"], layout=shape["layout"],
-                    rounds=count, base_first=310, fused_first=210, base_us=200, fused_us=hot)
+                    rounds=count, base_first=310, fused_first=210, base_us=base, fused_us=hot)
         header.append(head)
         for j in range(count + 1):
             for rank in range(2):
@@ -82,8 +82,8 @@ def test_disjoint_measurements(tmp_path):
 
 
 def test_complete_length_matrix(tmp_path):
-    series(tmp_path / "a", 100, all_lengths=True)
-    series(tmp_path / "b", 90, all_lengths=True)
+    series(tmp_path / "a", 100, lengths=(2048, 4096, 8192))
+    series(tmp_path / "b", 90, lengths=(2048, 4096, 8192))
     series(tmp_path / "c", 90)
     rows = compare(tmp_path / "a", tmp_path / "b", "main", 2, None)
     assert len(rows) == 18
@@ -93,3 +93,26 @@ def test_complete_length_matrix(tmp_path):
         compare(tmp_path / "a", tmp_path / "c", "main", 2, None)
     with pytest.raises(ValueError, match="unexpected or duplicate shape"):
         compare(tmp_path / "a", tmp_path / "b", "main", 2, 8192)
+
+
+def test_margin_when_faster_fusion_loses_2x(tmp_path):
+    lengths = (4096, 8192)
+    series(tmp_path / "a", 100, base=201, lengths=lengths)
+    series(tmp_path / "b", 94, base=187, lengths=lengths)
+    rows = compare(tmp_path / "a", tmp_path / "b", "main", 2, list(lengths))
+    assert len(rows) == 12 and {r["tokens"] for r in rows} == set(lengths)
+    for row in rows:
+        assert row["control_reached_2x"] and not row["candidate_reached_2x"]
+        assert row["control_margin_us"] == Decimal("0.5")
+        assert row["candidate_margin_us"] == Decimal("-0.5")
+        assert row["budget_change_us"] == -7
+        assert row["fused_savings_us"] == 6
+        assert row["timing_screen"]
+
+
+@pytest.mark.parametrize("lengths", [[], [8192, 8192], [8192, 4097], [4096, 8192]])
+def test_require_every_requested_length(tmp_path, lengths):
+    series(tmp_path / "a", 100)
+    series(tmp_path / "b", 95)
+    with pytest.raises(ValueError, match="length|token count|incomplete shape set"):
+        compare(tmp_path / "a", tmp_path / "b", "main", 2, lengths)
