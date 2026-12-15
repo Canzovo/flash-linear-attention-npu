@@ -8,6 +8,13 @@ import pytest
 from scan_cache_check import BANK_CASES, CASES, RECEIVER_CASES, audit, cases, parse_args, run
 
 
+def test_native_adapter_keeps_case_selection():
+    assert not parse_args([]).native
+    args = parse_args(["--native", "--all-gates", "--reverse", "--cut", "0"])
+    assert args.native and args.all_gates and args.reverse and args.cut == 0
+    assert args.matrix == CASES
+
+
 def test_bank_boundaries():
     matrix = list(cases(4, BANK_CASES))
     assert len(matrix) == 14

@@ -3,6 +3,7 @@
 import argparse
 import ctypes as ct
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -55,7 +56,7 @@ class Bridge:
     """One device and one stream. The input tensors are owned by the caller."""
 
     def __init__(self, rank, world, scan, hosts_by_pe=None, cut=None, rank_to_pe=None, policy=None,
-                 send_first=False):
+                 send_first=False, native=False):
         self.rank_to_pe = tuple(range(world)) if rank_to_pe is None else tuple(rank_to_pe)
         if sorted(self.rank_to_pe) != list(range(world)):
             raise ValueError("invalid SHMEM PE mapping")
@@ -85,6 +86,17 @@ class Bridge:
             raise ValueError("unsupported local scan depth")
         self.lib.kda_init.argtypes = [ct.c_int, ct.c_int, ct.c_char_p]
         self.lib.kda_forward.argtypes = [ct.c_void_p, ct.c_int, ct.c_uint32, ct.c_uint32] + [ct.c_void_p] * 8
+        self.native = None
+        if native:
+            if not scan and self.policy is None:
+                raise ValueError("native adapter requires a C1, C2 or C3 plan")
+            path = Path(os.environ["KDA_BRIDGE"]).resolve().with_name("kda_native.so")
+            spec = importlib.util.spec_from_file_location("kda_native", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            if module.launch_address() != ct.cast(self.lib.kda_forward, ct.c_void_p).value:
+                raise ValueError("native adapter and SHMEM session use different bridges")
+            self.native = module.forward
         check(self.lib.kda_init(self.rank_to_pe[rank], world, os.environ["BOOTSTRAP"].encode()))
         self.cache = {}
 
@@ -134,10 +146,17 @@ class Bridge:
         shape = (1, h, n, 128)
         if (case["gate"] not in SYNTHETIC_GATES or not 1 <= h <= 128 or not 0 < n <= 16384 or
                 rank != self.rank or case["cp"] != self.world or len(inputs) != 6 or
-                q.device.type != "npu" or any(
-                    t.device != q.device or not t.is_contiguous() or t.shape != s or t.dtype != d
-                    for t, s, d in zip(inputs, [shape]*4 + [shape[:-1], (h,)],
-                                       [torch.bfloat16]*5 + [torch.float32]))):
+                q.device.type != "npu"):
+            raise ValueError("benchmark expects Safe Gate BNSD and matching rank/device")
+        if self.native is not None:
+            # The adapter checks all tensor metadata and allocates a new output
+            # on every call. Only the existing session plan is cached.
+            meta = self.view(case, q.device)
+            return self.native(*inputs, meta, h, n, self.last_scan)
+        if any(
+                t.device != q.device or not t.is_contiguous() or t.shape != s or t.dtype != d
+                for t, s, d in zip(inputs, [shape]*4 + [shape[:-1], (h,)],
+                                   [torch.bfloat16]*5 + [torch.float32])):
             raise ValueError("benchmark expects Safe Gate BNSD and matching rank/device")
         meta = self.view(case, q.device)
         out = torch.empty((1, n, h, 128), dtype=q.dtype, device=q.device)
@@ -167,6 +186,7 @@ def main():
     strategy.add_argument("--tree", action="store_const", dest="scan", const=2)
     strategy.add_argument("--cut", type=int, choices=range(5), help="Fixed prefix in quarters")
     strategy.add_argument("--policy", type=Path, help="Offline C2/C3 calibration for this benchmark build")
+    parser.add_argument("--native", action="store_true", help="Use the optional ATen adapter for the same bridge")
     parser.add_argument("--send-first", action="store_true", help="C1/C3 independent outgoing segment first")
     parser.add_argument("--hosts-by-pe", type=int, nargs="+",
                         help="Physical host index of each SHMEM PE in launcher order")
@@ -186,7 +206,8 @@ def main():
     # Prime the process group only. Neither path's KDA operators nor plans run here.
     dist.barrier()
     torch.npu.synchronize()
-    fused = Bridge(rank, world, args.scan, topology, args.cut, policy=args.policy, send_first=args.send_first)
+    fused = Bridge(rank, world, args.scan, topology, args.cut, policy=args.policy,
+                   send_first=args.send_first, native=args.native)
     sync = ct.CDLL("libascendcl.so").aclrtSynchronizeDeviceWithTimeout
     sync.argtypes = [ct.c_int32]
     matrix = list(cases(args.suite))

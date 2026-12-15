@@ -36,7 +36,7 @@ def cases(world, shapes=CASES):
 DEFAULT_GATES = ("G0", "G6")
 
 
-def run(reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES):
+def run(reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES, *, native=False):
     import torch
     from matrix import g0_npu_inputs
     from paired import Bridge, digest
@@ -46,7 +46,8 @@ def run(reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES):
     topology = tuple(reversed(range(world))) if reverse else tuple(range(world))
     rank = topology.index(pe)
     scan = 1 if cut is None else 3
-    session = Bridge(rank, world, scan, cut=cut, rank_to_pe=topology, send_first=cut is not None)
+    session = Bridge(rank, world, scan, cut=cut, rank_to_pe=topology, send_first=cut is not None,
+                     native=native)
     shapes = list(cases(world, matrix))
     records = {}
     # A local mismatch must not strand peers in the next collective. Defer
@@ -117,6 +118,7 @@ def audit(directory, world, reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--native", action="store_true", help="Exercise the optional ATen adapter")
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--compare", type=Path, nargs=2, metavar=("CONTROL", "CANDIDATE"))
     parser.add_argument("--world", type=int)
@@ -146,4 +148,4 @@ if __name__ == "__main__":
             raise ValueError(f"fingerprint mismatch at record {mismatch}")
         print(len(a), "matched records")
     else:
-        run(args.reverse, gates, args.cut, matrix)
+        run(args.reverse, gates, args.cut, matrix, native=args.native)
