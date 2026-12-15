@@ -9,7 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 from statistics import median
 
-from matrix import cases
+from matrix import SUITES, cases
 
 
 def read_csv(file):
@@ -156,7 +156,7 @@ def collect(directories, out, suite, worlds):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", required=True, choices=("main", "extended", "16k"))
+    parser.add_argument("--suite", required=True, choices=SUITES)
     parser.add_argument("--worlds", nargs="+", type=int)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("directories", nargs="+", type=Path)

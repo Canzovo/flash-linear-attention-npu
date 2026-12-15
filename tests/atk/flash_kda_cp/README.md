@@ -15,9 +15,10 @@ python -m pytest -q "$scripts"/test*.py
 python "$scripts/matrix.py" main
 python "$scripts/matrix.py" 16k
 python "$scripts/matrix.py" extended
+python "$scripts/matrix.py" extended-16k
 ```
 
-三套性能矩阵仅使用 HV 32、64、96。主表共 54 例，扩展表共 72 例，16K 专项共 18 例。下标从零开始，每套独立编号，依次按 CP、HV、长度、dense / packed 排列。历史用例须用形状和布局关联，不直接使用旧下标。
+性能矩阵仅使用 HV 32、64、96。主表共 54 例，扩展表共 72 例。16K 单独统计，`16k` 为 CP2、4、8 的 18 例，`extended-16k` 为 CP16、32、64、128 的 24 例。生成清单不代表已实测。下标从零开始，每套独立编号，依次按 CP、HV、长度、dense / packed 排列。历史用例须用形状和布局关联，不直接使用旧下标。
 
 `matrix.py` 的 G0 构造器使用原始 Rank 级 NPU 随机数顺序和种子。主矩阵的 packed 边界为总长的 0、1/16、3/16、13/16 和 1。开发期 `device_case.py` 使用可跨设备复现的 CPU 全序列输入，packed 烟测包含首尾短序列。两者不能混算。
 
@@ -167,6 +168,12 @@ python "$scripts/fused_pipes.py" "$OUT" "$WORLD_SIZE" "$OUT/fused_pipes.csv.gz"
 将逐例 `coverage.csv` 及同批次的逐卡任务 `tasks/<sample>.csv.gz` 放在同一实验目录，执行 `python "$scripts/rank_budget.py" "$OUT"`。所有时长以 us 为单位。每个形状先用三段式各轮最慢 Rank 的时长中位数计算 2× 的时间上限。首次调用不参与中位数。计时缺失、Rank 重复、融合发射多次或报告与实际时长不一致时停止汇总。
 
 `rank_budget.csv` 的 `slowest_ranks`、`slowest_host_us`、`same_rank_device_us` 和 `same_rank_gap_us` 按热轮对应，保留每轮最慢 Rank 及其同卡设备时长和差值。并列时采用较小的 Rank。`median_same_rank_gap_us` 先计算同卡差值再取中位数。该差值可能含发射和等待等开销，无法单独测量计划查询成本。
+
+## 长段缓存验证
+
+已有的 C2/C3 双缓冲构建在段长超过 128 块时保留首批 Prepare 结果。全局分段和有效行数决定是否需要备用区。C1 仍按实际切点回放。用 `scan_cache_check.py --reverse --all-gates` 检查缓存边界和重复访问，覆盖 8192 附近、备用区第一次写满的 10240 附近及后续回绕。对比两次运行时使用同一版本的检查脚本。
+
+16K 每个 CP 各六例。使用配对脚本的 `--suite extended-16k` 配合 `--select`，CP16 的索引为 0～5，CP32 为 6～11，CP64 为 12～17，CP128 为 18～23。启动时使用完整的对应卡组。用 `suite_report.py` 指定同名 suite 和实际运行的 `--worlds`，即可独立汇总。CP128 不足 128 卡时不可代测。
 
 ## 对齐各 Rank 的实际计算量
 

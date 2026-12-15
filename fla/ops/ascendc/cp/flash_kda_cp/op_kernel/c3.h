@@ -1561,20 +1561,30 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             }
             // Every participating leaf of the local tree contributes a summary.
             const bool summarize = seg.to >= 0 || (TreeGroups != 0 && seg.from >= 0);
-            // On long segments using summaries, recompute only
-            // Prepare (not the state or output) when the full cache does not fit.
+            // Long segments cannot overlap heads. Keep the first batch for Finish
+            // and stream later summary tiles through the spare prefix bank. In a
+            // single-bank build every batch of a long segment is prepared again.
+            constexpr int capacity = CACHE_TILES * BT;
+#ifdef FLA_CP_OVERLAP_SCAN
+            constexpr int spare = (TileCache<CACHE_TILES>::Capacity - CACHE_TILES) * BT;
+#else
+            constexpr int spare = 0;
+#endif
             for (int pass = summarize ? 0 : 1; pass <= 1; ++pass) {
-                for (int start = 0; start < len; start += CACHE_TILES * BT) {
-                    const int span = len - start < CACHE_TILES * BT ? len - start : CACHE_TILES * BT;
+                for (int start = 0, span = 0; start < len; start += (spare ? span : capacity)) {
+                    const bool stream = spare != 0 && pass == 0 && start != 0;
+                    const int limit = stream ? spare : capacity;
+                    span = len - start < limit ? len - start : limit;
                     const int count = (span + BT - 1) / BT;
-                    // Prepare does not read H. The last PE works on its own
-                    // first batch before waiting for its exclusive prefix.
-                    if (pass == 0 || !summarize || len > CACHE_TILES * BT) {
+                    // Prepare never reads H. A terminal rank without a summary
+                    // still prepares its own first batch before receiving H.
+                    if (pass == 0 || !summarize || (len > capacity && (spare == 0 || start != 0))) {
                         if (suffix) {
                             PreparePrefix<Gate>(group, helpers[worker / FANOUT], inputs,
                                                 worker % FANOUT, ticket, h, n, suffix, h >= groups ? front : 0);
                         } else {
-                            PrepareBatch<Gate>(group, inputs, h, h * n + seg.start + start, span);
+                            PrepareBatch<Gate>(group, inputs, h, h * n + seg.start + start, span,
+                                               stream ? CACHE_TILES : 0, spare ? Bytes(group.cache.prepare) : nullptr);
                         }
                     }
                     if (pass == 1 && start == 0) {
@@ -1590,7 +1600,8 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                     PrepareJoin join{suffix ? helpers + worker / FANOUT : nullptr, worker % FANOUT, ticket, (n - suffix) / BT};
                     const int alternate = OVERLAP_SCAN && (h / groups) % 2 ? front / BT : 0;
                     if (pass == 0) {
-                        AdvanceSummary(group, seed, start, count, span, suffix ? &join : nullptr, alternate);
+                        AdvanceSummary(group, seed, start, count, span, suffix ? &join : nullptr,
+                                       stream ? count : alternate);
                         continue;
                     }
                     if (!summarize && suffix) {

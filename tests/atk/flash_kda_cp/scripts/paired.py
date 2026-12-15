@@ -13,7 +13,7 @@ import torch.distributed as dist
 from fla_npu.ops import ascendc as ops
 
 from _kda_cp_plan import build_plan
-from matrix import cases, g0_npu_inputs
+from matrix import SUITES, cases, g0_npu_inputs
 from scan_links import LOCAL_LEVELS, cut_order, fixed_cuts, scan_links, tree_links
 from scan_policy import ScanPolicy
 
@@ -171,7 +171,7 @@ def main():
     parser.add_argument("--hosts-by-pe", type=int, nargs="+",
                         help="Physical host index of each SHMEM PE in launcher order")
     parser.add_argument("--gate", choices=("G0", "G6"), default="G0")
-    parser.add_argument("--suite", choices=("main", "extended", "16k"), default="main")
+    parser.add_argument("--suite", choices=SUITES, default="main")
     args = parser.parse_args()
     rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     if args.cut is not None:

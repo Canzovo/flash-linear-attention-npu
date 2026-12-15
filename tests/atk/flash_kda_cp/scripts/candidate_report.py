@@ -5,7 +5,7 @@ from decimal import Decimal
 from pathlib import Path
 from statistics import median
 
-from matrix import cases
+from matrix import SUITES, cases
 from suite_report import audit_batch, write_csv
 
 
@@ -95,7 +95,7 @@ def compare(control, candidate, suite, world, tokens, allow_host_only=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("main", "extended", "16k"), required=True)
+    parser.add_argument("--suite", choices=SUITES, required=True)
     parser.add_argument("--world", type=int, required=True)
     scope = parser.add_mutually_exclusive_group(required=True)
     scope.add_argument("--tokens", type=int)

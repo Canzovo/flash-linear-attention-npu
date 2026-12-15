@@ -357,6 +357,28 @@ def select(plan, seq, heads, cores, stages, links, evidence, incumbent, budget=2
                 c.qg_in_output, c.scan_pipeline, c.local_levels)
 
     best = min(scores, key=priority)
-    if incumbent in scores and scores[best] > 0.98 * scores[incumbent]:
-        best = incumbent
+
+    def worthwhile(faster, slower):
+        # Include exactly 2%. A fallback must clear the incumbent independently.
+        return 100 * Decimal(str(scores[faster])) <= 98 * Decimal(str(scores[slower]))
+
+    if incumbent in scores and (best == incumbent or not worthwhile(best, incumbent)):
+        return incumbent, scores
+
+    def options(c):
+        return c.helpers, c.state_slots, c.qg_in_output, c.scan_pipeline
+
+    def simpler(a, b):
+        # Compare only the same scan, cut, tree and effective worker count.
+        # Removing an option must not require adding a different one.
+        return (a.kind == b.kind and a.quarter == b.quarter and a.local_levels == b.local_levels and
+                (a.workers or cores) == (b.workers or cores) and options(a) != options(b) and
+                all(x <= y for x, y in zip(options(a), options(b))))
+
+    # Always bound the total trade-off by the fastest estimate, even if several
+    # optional stages can be removed one by one.
+    close = [c for c in scores if simpler(c, best) and not worthwhile(best, c)
+             and (incumbent not in scores or worthwhile(c, incumbent))]
+    if close:
+        best = min((c for c in close if not any(simpler(o, c) for o in close)), key=priority)
     return best, scores

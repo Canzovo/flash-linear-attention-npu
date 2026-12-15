@@ -259,3 +259,35 @@ def test_depth_costs_and_missing_links():
     assert select(*args) == (mid, {mid: 27, full: 30})
     stages.pop(("apply", 0, 2, "C2_pipeline", "local_levels", 2))
     assert select(*args) == (full, {full: 30})
+
+
+@pytest.mark.parametrize("duration,expected", [(99, "plain"), (98, "staged"), (96, "staged")])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_small_gain_prefers_fewer_options(duration, expected, reverse):
+    plan = build_plan((0, 4096), range(2))
+    plain = Candidate("C3")
+    staged = Candidate("C3", workers=16, qg_in_output=True)
+    direct = Candidate("C0")
+    entries = [(direct, evidence(100)), (plain, evidence(90)), (staged, evidence(85))]
+    stages = {("direct_prepare", 2048, 16): 120, ("direct_finish", 2048, 16): 0}
+    for name in ("scan_prepare", "scan_prepare_summary", "scan_finish"):
+        stages[name, 2048, 16] = 0 if name == "scan_finish" else 100
+        stages[name, 2048, 16, "qg_in_output", 16] = 0 if name == "scan_finish" else duration
+    links = {(0, 1, 1, 16): 0}
+
+    def choose():
+        return select(plan, 0, 16, 16, stages, links, dict(entries[::-1] if reverse else entries), direct)
+
+    choice, scores = choose()
+    assert scores == {plain: 100, staged: duration, direct: 120}
+    assert choice == (plain if expected == "plain" else staged)
+
+    # A simplification cannot replace a valid incumbent on a sub-2% estimate.
+    stages["direct_prepare", 2048, 16] = 102
+    assert choose()[0] == staged
+    stages["direct_prepare", 2048, 16] = duration + 1
+    assert choose()[0] == direct
+
+    stages["direct_prepare", 2048, 16] = 120
+    entries[1] = (plain, evidence(90, tail=False))
+    assert choose()[0] == staged

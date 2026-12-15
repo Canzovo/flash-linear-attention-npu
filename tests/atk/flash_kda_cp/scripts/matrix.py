@@ -6,13 +6,14 @@ import json
 from itertools import product
 
 HEADS = (32, 64, 96)
+SUITES = ("main", "16k", "extended", "extended-16k")
 
 
 def cases(suite="main"):
-    if suite not in ("main", "16k", "extended"):
+    if suite not in SUITES:
         raise ValueError("unknown suite")
-    worlds = (16, 32, 64, 128) if suite == "extended" else (2, 4, 8)
-    lengths = (16384,) if suite == "16k" else (2048, 4096, 8192)
+    worlds = (16, 32, 64, 128) if suite.startswith("extended") else (2, 4, 8)
+    lengths = (16384,) if suite.endswith("16k") else (2048, 4096, 8192)
     for cp, heads, tokens, layout in product(worlds, HEADS, lengths, ("dense", "packed")):
         total = tokens * cp
         edges = [0, total] if layout == "dense" else [0, total // 16, 3 * total // 16, 13 * total // 16, total]
@@ -37,7 +38,7 @@ def g0_npu_inputs(case, rank):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("suite", choices=("main", "16k", "extended"))
+    parser.add_argument("suite", choices=SUITES)
     args = parser.parse_args()
     for row in cases(args.suite):
         print(json.dumps(row))

@@ -6,10 +6,13 @@ import math
 import os
 from pathlib import Path
 
-# Deliberately include invalid rows on both sides of the 128-block capacity.
+# Cover the 128-tile boundary and subsequent wraps of the 32-tile bank.
+# Packed sequences also cross the same boundaries with partial last tiles.
 CASES = ((32, 63), (32, 64), (32, 65), (64, 127), (64, 128), (64, 129),
          (32, 511), (32, 512), (32, 1024), (64, 1152), (96, 2048),
-         (64, 8064), (32, 8191), (96, 8192), (32, 8193), (32, 8320), (32, 16384))
+         (64, 8064), (32, 8191), (96, 8192), (32, 8193), (32, 8320),
+         (32, 10239), (32, 10240), (32, 10241), (32, 12289), (32, 14337),
+         (32, 16383), (32, 16384))
 
 
 def cases(world):

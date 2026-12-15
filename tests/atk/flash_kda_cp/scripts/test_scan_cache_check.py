@@ -11,7 +11,8 @@ def test_cache_matrix():
     assert {c["heads"] for c in matrix} == {32, 64, 96}
     for layout in ("dense", "packed"):
         lengths = {c["tokens"] for c in matrix if c["layout"] == layout}
-        assert {63, 64, 65, 127, 128, 129, 511, 512, 1024, 8064, 8191, 8192, 8193, 8320, 16384} <= lengths
+        assert {63, 64, 65, 127, 128, 129, 511, 512, 1024, 8064, 8191, 8192, 8193, 8320} <= lengths
+        assert {10239, 10240, 10241, 12289, 14337, 16383, 16384} <= lengths
     for case in matrix:
         edges = case["cu_seqlens"]
         assert edges[0] == 0 and edges[-1] == 4 * case["tokens"]

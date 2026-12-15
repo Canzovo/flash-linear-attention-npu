@@ -8,6 +8,7 @@ import argparse
 import json
 from pathlib import Path
 
+from matrix import SUITES, cases
 from scan_policy import signature
 
 
@@ -67,7 +68,6 @@ def timings(folder, suite, matrix, expected, world, name, switched, reference):
 
 
 def build(library, hosts, suite, switch, cut, tree, doubling):
-    from matrix import cases
 
     world = len(hosts)
     matrix = list(cases(suite))
@@ -96,7 +96,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("library", "switch", "cut", "tree", "doubling", "out"):
         parser.add_argument("--" + flag, type=Path, required=True)
-    parser.add_argument("--suite", required=True, choices=("main", "extended", "16k"))
+    parser.add_argument("--suite", required=True, choices=SUITES)
     parser.add_argument("--hosts-by-pe", nargs="+", type=int, required=True)
     args = parser.parse_args()
     policy = build(args.library, args.hosts_by_pe, args.suite, args.switch, args.cut, args.tree, args.doubling)

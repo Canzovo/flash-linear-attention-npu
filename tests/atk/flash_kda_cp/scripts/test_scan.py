@@ -206,16 +206,18 @@ def test_pinned_fla_naive():
     torch.testing.assert_close(state, states.float())
 
 
-@pytest.mark.parametrize("suite,count", [("main", 54), ("16k", 18), ("extended", 72)])
+@pytest.mark.parametrize("suite,count", [("main", 54), ("16k", 18), ("extended", 72), ("extended-16k", 24)])
 def test_matrix(suite, count):
     rows = list(cases(suite))
     assert len(rows) == len({(r["cp"], r["heads"], r["layout"], r["tokens"]) for r in rows}) == count
-    worlds = (16, 32, 64, 128) if suite == "extended" else (2, 4, 8)
+    worlds = (16, 32, 64, 128) if suite in ("extended", "extended-16k") else (2, 4, 8)
     assert {r["cp"] for r in rows} == set(worlds)
     for world in worlds:
         selected = [r for r in rows if r["cp"] == world]
         assert {r["heads"] for r in selected} == {32, 64, 96}
-        assert len(selected) == (6 if suite == "16k" else 18)
+        lengths = {16384} if suite in ("16k", "extended-16k") else {2048, 4096, 8192}
+        assert {r["tokens"] for r in selected} == lengths
+        assert len(selected) == 6 * len(lengths)
     for case in rows:
         plan = build_plan(case["cu_seqlens"], range(case["cp"]))
         assert all(p.cu_seqlens[-1] == case["tokens"] for p in plan.partitions)
