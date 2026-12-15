@@ -76,3 +76,38 @@ def test_group_requires_every_rank(tmp_path, monkeypatch):
     path.write_text("Op Name\nChunkKdaFwdPrepare\n")
     with pytest.raises(ValueError, match="rank 1 expected 2 scan tasks, found 0"):
         scan_device.collect(tmp_path, 2)
+
+
+def test_device_only_launch_order():
+    tasks = [task(23, "1.25"), task(12, "2.50"), {"Op Name": "ChunkKdaFwdFinalize"}]
+    records = scan_device.ordered_scans(tasks, 2, 0)
+    assert [t["device_us"] for t in records] == [Decimal("2.50"), Decimal("1.25")]
+    with pytest.raises(ValueError, match="expected 3"):
+        scan_device.ordered_scans(tasks, 3, 0)
+
+
+def peak_row(rank, duration, mac):
+    return dict(index=62, round=1, rank=rank, tag="C2", build="v1", device_us=Decimal(duration),
+                aic_mac_time_us=Decimal(mac))
+
+
+def test_peak_task_keeps_pipes_from_one_rank():
+    rows = [peak_row(3, 12, 5), peak_row(0, 10, 8), peak_row(2, 5, 3), peak_row(1, 12, 4)]
+    assert scan_device.peak_task(reversed(rows), 4) == dict(rows[-1], rank_gap_us=Decimal("1"))
+    assert "rank_gap_us" not in rows[-1]
+
+
+@pytest.mark.parametrize("change", [
+    {"index": 68}, {"round": 0}, {"tag": "C3"}, {"build": "v2"}, {"rank": 0}, {"rank": True},
+    {"rank": 2}, {"device_us": 0}, {"device_us": "NaN"},
+])
+def test_peak_rejects_mixed_or_incomplete_records(change):
+    with pytest.raises(ValueError):
+        scan_device.peak_task([peak_row(0, 10, 6), {**peak_row(1, 12, 2), **change}], 2)
+
+
+def test_peak_requires_all_128_ranks():
+    rows = [peak_row(rank, 256 - rank, 3) for rank in range(128)]
+    assert scan_device.peak_task(rows, 128)["rank_gap_us"] == Decimal("63.5")
+    with pytest.raises(ValueError, match="task per rank"):
+        scan_device.peak_task(rows[:-1], 128)

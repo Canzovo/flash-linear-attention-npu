@@ -4,13 +4,14 @@ import argparse
 import csv
 from decimal import Decimal
 from pathlib import Path
+from statistics import median
 
 from fused_pipes import FIELDS, positive
 from paired_report import exactly_one, rows
 
 
-def scan_tasks(tasks, calls, rank):
-    """Match by launch order on each clock. Never use a Host window to cut device time."""
+def ordered_scans(tasks, expected, rank):
+    """Require a complete device sequence before associating tasks with launches."""
     scan = []
     for task in tasks:
         name = task["Op Name"]
@@ -19,14 +20,24 @@ def scan_tasks(tasks, calls, rank):
         if "KdaCpScan" not in name or task["Task Type"] != "MIX_AIC":
             raise ValueError(f"unexpected fused kernel on rank {rank}")
         scan.append((positive(task["Task Start Time(us)"]), task))
-    if len(scan) != len(calls) or not scan:
-        raise ValueError(f"rank {rank} expected {len(calls)} scan tasks, found {len(scan)}")
+    if len(scan) != expected or not scan:
+        raise ValueError(f"rank {rank} expected {expected} scan tasks, found {len(scan)}")
     if len({ts for ts, _ in scan}) != len(scan):
         raise ValueError(f"duplicate scan task on rank {rank}")
+    result = []
+    for _, task in sorted(scan, key=lambda x: x[0]):
+        pipes = {field: positive(task.get(src)) for field, src in FIELDS.items()}
+        result.append(dict(device_us=positive(task["Task Duration(us)"]), **pipes))
+    return result
+
+
+def scan_tasks(tasks, calls, rank):
+    """Match by launch order on each clock. Never use a Host window to cut device time."""
+    scan = ordered_scans(tasks, len(calls), rank)
     ordered = sorted(calls, key=lambda x: Decimal(x["start_us"]))
     seen, result = set(), []
     previous = None
-    for call, (_, task) in zip(ordered, sorted(scan, key=lambda x: x[0])):
+    for call, task in zip(ordered, scan):
         key = call["index"], call["iteration"]
         if (key in seen or call["rank"] != rank or call["variant"] != "fused"
                 or call["scan"] not in (1, 2)):
@@ -38,10 +49,23 @@ def scan_tasks(tasks, calls, rank):
                 previous is not None and previous > lo):
             raise ValueError("inconsistent host timing")
         previous = hi
-        values = {name: positive(task.get(src)) for name, src in FIELDS.items()}
-        result.append(dict(index=key[0], rank=rank, round=key[1], duration_us=duration,
-                           device_us=positive(task["Task Duration(us)"]), **values))
+        result.append(dict(index=key[0], rank=rank, round=key[1], duration_us=duration, **task))
     return result
+
+
+def peak_task(records, world):
+    """Keep every pipe from the slowest task, breaking ties by smaller rank."""
+    records = list(records)
+    if type(world) is not int or world < 1 or len(records) != world:
+        raise ValueError("expected one task per rank")
+    if any(type(r["rank"]) is not int for r in records) or {r["rank"] for r in records} != set(range(world)):
+        raise ValueError("missing or duplicate rank")
+    keys = {(r["index"], r["round"], r.get("tag"), r.get("build")) for r in records}
+    if len(keys) != 1:
+        raise ValueError("inconsistent launch across ranks")
+    times = {r["rank"]: positive(r["device_us"]) for r in records}
+    peak = max(records, key=lambda r: (times[r["rank"]], -r["rank"]))
+    return dict(peak, rank_gap_us=times[peak["rank"]] - median(times.values()))
 
 
 def collect(root, world):
