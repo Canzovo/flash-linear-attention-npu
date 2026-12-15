@@ -4,7 +4,7 @@ import pytest
 
 from _kda_cp_plan import build_plan
 from schedule import (Candidate, Evidence, LinkTiming, Uncalibrated, cached_arena_bytes,
-                      prepare_front, prepare_suffix, select)
+                      family_wave, prepare_front, prepare_suffix, select)
 
 
 def evidence(duration, repeats=5, *, passed=True, tail=True):
@@ -291,3 +291,104 @@ def test_small_gain_prefers_fewer_options(duration, expected, reverse):
     stages["direct_prepare", 2048, 16] = 120
     entries[1] = (plain, evidence(90, tail=False))
     assert choose()[0] == staged
+
+
+def family(kind="C3", quarter=0):
+    return Candidate(kind, quarter=quarter, workers=16, helpers=4, family=True)
+
+
+def test_shared_arena():
+    for kind in ("C1", "C2", "C3"):
+        assert cached_arena_bytes(family(kind), 20) == 200_179_712
+        with pytest.raises(ValueError):
+            cached_arena_bytes(family(kind), 20, 64)
+        with pytest.raises(ValueError):
+            cached_arena_bytes(family(kind), 19)
+    for options in (dict(scan_pipeline=True), dict(qg_in_output=True), dict(state_slots=2)):
+        with pytest.raises(ValueError):
+            Candidate("C3", workers=16, helpers=4, family=True, **options)
+    with pytest.raises(ValueError):
+        Candidate("C1", family=True)
+
+
+@pytest.mark.parametrize("heads,tiles", [(32, 10240), (64, 18432), (96, 26624)])
+def test_family_long_sequence(heads, tiles):
+    plan = build_plan((0, 32768), (1, 0))
+    first, last = plan.chains[0]
+    for kind, seg, expected in (("C2", last, tiles), ("C3", first, tiles), ("C3", last, 256 * heads)):
+        waves = [family_wave(plan, seg, family(kind), heads, h) for h in range(0, heads, 16)]
+        assert sum(w.prepare_tiles for w in waves) == expected
+        assert all(w.helper_front == 0 and w.helper_suffix == 3072 for w in waves)
+        assert waves[-1].saved_banks == 0
+
+
+@pytest.mark.parametrize("tokens,banks", [(8193, 0), (10240, 0), (10241, 1), (12288, 1),
+                                          (12289, 1), (14337, 1), (14463, 1), (14464, 2), (16384, 2)])
+def test_family_partial_wave(tokens, banks):
+    plan = build_plan((0, 2 * tokens), (0, 1))
+    wave = family_wave(plan, plan.chains[0][0], family(), 17, 0)
+    assert wave.saved_banks == banks
+    assert family_wave(plan, plan.chains[0][0], family(), 17, 16).saved_banks == 0
+
+
+def test_family_segment_roles():
+    plan = build_plan((0, 512, 3 * 16384), (1, 0, 2))
+    first, middle, last = plan.chains[1]
+    part = family_wave(plan, first, family(), 64, 0)
+    assert (part.local_tokens, part.local_start, part.segments) == (16384, 512, 2)
+    assert part.saved_banks == part.helper_suffix == 0
+    assert part.prepare_tiles == 16 * (248 + 96)
+    for seg, prefix in ((first, 0), (middle, 192), (last, 0)):
+        cut = family_wave(plan, seg, family("C1", 3), 64, 0)
+        assert cut.summary_tiles == prefix
+        assert cut.prepare_tiles == 16 * (seg.chunks + prefix)
+    with pytest.raises(ValueError):
+        family_wave(plan, first, family(), 64, 1)
+
+
+def test_family_stage_and_link_calibration():
+    plan = build_plan((0, 8192), (1, 0))
+    variant = family()
+    timings = {}
+    for start, prefix in ((0, "assisted_"), (16, "pipelined_")):
+        for seg, stage in zip(plan.chains[0], ("scan_prepare_summary", "scan_prepare")):
+            wave = family_wave(plan, seg, variant, 32, start)
+            assert (wave.helper_suffix, wave.helper_front) == (1024, 768 if start else 0)
+            for name, value in ((prefix + stage, 3), ("scan_finish", 2)):
+                timings[name, 4096, 16, wave, "family_C3"] = value
+    link = {(1, 0, 1, 16, "family_C3"): LinkTiming(1, 1, 1)}
+    args = (plan, 0, 32, 20, timings, link, {variant: evidence(100)}, variant)
+    assert select(*args) == (variant, {variant: 16})
+    with pytest.raises(Uncalibrated):
+        select(*args, cache_tiles=64)
+    with pytest.raises(Uncalibrated):
+        select(plan, 0, 64, *args[3:])
+    link[1, 0, 1, 16, "C3_pipeline"] = link.pop((1, 0, 1, 16, "family_C3"))
+    with pytest.raises(Uncalibrated):
+        select(*args)
+
+
+@pytest.mark.parametrize("kind,elapsed", [("C1", 8), ("C2", 10)])
+def test_shared_direct_and_tree(kind, elapsed):
+    plan = build_plan((0, 8192), (1, 0), hosts_by_pe=(0, 0))
+    variant = family(kind)
+    key = "family_" + kind
+    timings = {}
+    links = {}
+    if kind == "C1":
+        stages = {"assisted_cut_prepare": 3, "finish": 2}
+        links[1, 0, 1, 16, key] = 1
+    else:
+        stages = {"assisted_scan_prepare_summary": 3, "scan_finish": 1}
+        timings["compose", 0, 16, key] = 1
+        timings["apply", 0, 16, key] = 2
+        links[1, 0, 2, 16, key] = 2
+        links[0, 1, 1, 16, key] = 1
+    for seg in plan.chains[0]:
+        wave = family_wave(plan, seg, variant, 16, 0)
+        for stage, duration in stages.items():
+            timings[stage, 4096, 16, wave, key] = duration
+    args = (plan, 0, 16, 20, timings, links, {variant: evidence(100)}, variant)
+    assert select(*args) == (variant, {variant: elapsed})
+    with pytest.raises(Uncalibrated):
+        select(plan, 0, 16, 19, *args[4:])

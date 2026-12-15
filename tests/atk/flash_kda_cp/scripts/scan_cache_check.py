@@ -14,11 +14,14 @@ CASES = ((32, 63), (32, 64), (32, 65), (64, 127), (64, 128), (64, 129),
          (32, 10239), (32, 10240), (32, 10241), (32, 12289), (32, 14337),
          (32, 16383), (32, 16384))
 
+# One more evicted bank at 12289 and 14337, two banks per future head at 14464.
+BANK_CASES = tuple((64, n) for n in (12288, 12289, 14336, 14337, 14463, 14464, 14465))
 
-def cases(world):
+
+def cases(world, shapes=CASES):
     if world < 2 or world > 128:
         raise ValueError("expected a distributed CP group")
-    for heads, n in CASES:
+    for heads, n in shapes:
         length = n * world
         for layout, edges in (("dense", (0, length)), ("packed", (0, 37, length - 43, length))):
             yield dict(cp=world, tokens=n, heads=heads, layout=layout, cu_seqlens=edges,
@@ -42,7 +45,7 @@ def set_gate(raw, gate):
     raw[..., ::2 if gate == "G7" else 1] = math.log(step / (1 - step))
 
 
-def run(reverse, gates=DEFAULT_GATES, cut=None):
+def run(reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES):
     import torch
     from matrix import g0_npu_inputs
     from paired import Bridge, digest
@@ -53,7 +56,7 @@ def run(reverse, gates=DEFAULT_GATES, cut=None):
     rank = topology.index(pe)
     scan = 1 if cut is None else 3
     session = Bridge(rank, world, scan, cut=cut, rank_to_pe=topology, send_first=cut is not None)
-    shapes = list(cases(world))
+    shapes = list(cases(world, matrix))
     records = {}
     # A local mismatch must not strand peers in the next collective. Defer
     # value checks until close, but let runtime and transport errors propagate.
@@ -95,9 +98,9 @@ def run(reverse, gates=DEFAULT_GATES, cut=None):
     print("validated", pe, flush=True)
 
 
-def audit(directory, world, reverse, gates=DEFAULT_GATES, cut=None):
+def audit(directory, world, reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES):
     expected = [(x["heads"], x["tokens"], x["layout"], gate)
-                for x in cases(world) for gate in gates]
+                for x in cases(world, matrix) for gate in gates]
     rows = []
     for pe in range(world):
         if f"validated {pe}" not in (directory / f"rank{pe}").read_text().splitlines():
@@ -128,15 +131,20 @@ if __name__ == "__main__":
     parser.add_argument("--world", type=int)
     parser.add_argument("--all-gates", action="store_true", help="Also check G3, G4, G5, G7 and G8")
     parser.add_argument("--cut", type=int, choices=range(5), help="Use a C1 prefix in quarters and send first")
+    parser.add_argument("--bank-boundaries", action="store_true",
+                        help="Check long C2/C3 cache edges using the C3 bridge")
     args = parser.parse_args()
+    if args.bank_boundaries and args.cut is not None:
+        parser.error("the evicted bank path requires a scan")
+    matrix = BANK_CASES if args.bank_boundaries else CASES
     gates = ALL_GATES if args.all_gates else DEFAULT_GATES
     if args.compare:
         if not args.world or args.compare[0].resolve() == args.compare[1].resolve():
             parser.error("supply a world and distinct measurements")
-        a, b = (audit(d, args.world, args.reverse, gates, args.cut) for d in args.compare)
+        a, b = (audit(d, args.world, args.reverse, gates, args.cut, matrix) for d in args.compare)
         if a != b:
             mismatch = next(i for i, (x, y) in enumerate(zip(a, b)) if x != y)
             raise ValueError(f"fingerprint mismatch at record {mismatch}")
         print(len(a), "matched records")
     else:
-        run(args.reverse, gates, args.cut)
+        run(args.reverse, gates, args.cut, matrix)

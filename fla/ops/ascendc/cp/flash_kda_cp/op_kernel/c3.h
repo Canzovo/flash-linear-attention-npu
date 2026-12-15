@@ -352,6 +352,21 @@ __aicore__ inline void TreePrefix(__gm__ ScanGroup& group, GM_ADDR zero, __gm__ 
     }
 }
 
+#ifdef FLA_CP_OVERLAP_SCAN
+// Each half of an evicted bank has a fixed W/U/Kg/Aqk/gk layout.
+constexpr int BANK_TILES = TileCache<CACHE_TILES>::Capacity - CACHE_TILES;
+static_assert(LOCAL_X && K == 2 * BT && BANK_TILES % 2 == 0);
+constexpr int BANK_ROWS = BANK_TILES * (3 * BT + BT / 2 + 2);
+
+__aicore__ inline GM_ADDR FutureRows(GM_ADDR head, int stride, int perHead, int batch, int lane)
+{
+    const int delta = (1 + batch / perHead) * TEST_GROUPS;
+    const int r = (batch % perHead) * BANK_ROWS + lane * (BANK_ROWS / 2);
+    return head + r * stride * 2 + delta * K * 2;
+}
+
+#endif
+
 // Offsets in the copy and multiply helpers count elements. W, Qg, Kg and Aqk occupy 56 KiB
 // in L0A. H and X occupy 48 KiB in L0B and each has two consumers.
 // The three L0C ranges [0,32), [32,64), [64,128) KiB have one Fixpipe each.
@@ -377,12 +392,13 @@ struct OutputCube {
     }
 
     template<int Rows, int Cols>
-    __aicore__ inline void Copy(int off, GM_ADDR src)
+    __aicore__ inline void Copy(int off, GM_ADDR src, int pitch = Cols)
     {
         Nd2NzParams p{};
         p.ndNum = p.dstNzNStride = 1;
         p.nValue = p.dstNzC0Stride = Rows;
-        p.dValue = p.srcDValue = Cols;
+        p.dValue = Cols;
+        p.srcDValue = pitch;
         DataCopy(L1()[off], Gm<bfloat16_t>(src), p);
     }
 
@@ -466,10 +482,17 @@ struct OutputCube {
     }
 
     __aicore__ inline void LocalStep(TPipe& pipe, __gm__ TileCache<CACHE_TILES>& s,
-                                      int t, GM_ADDR out, int stride)
+                                      int t, GM_ADDR out, int stride, GM_ADDR saved)
     {
-        Copy<BT, K>(0, Bytes(s.w + t * TILE));
-        Copy<BT, K>(32768 + U_POS, Bytes(s.u + t * TILE));
+        // Direct ND-to-NZ reads avoid restoring the three largest matrices.
+        const int pitch = saved ? stride : K;
+#ifdef FLA_CP_OVERLAP_SCAN
+        const int step = stride * (BANK_TILES / 2) * BT * 2;
+#else
+        constexpr int step = 0;
+#endif
+        Copy<BT, K>(0, saved ? saved : Bytes(s.w + t * TILE), pitch);
+        Copy<BT, K>(32768 + U_POS, saved ? saved + step : Bytes(s.u + t * TILE), pitch);
         CrossCoreWaitFlag<2, PIPE_MTE2>(0);
         Copy<K, K>(32768, Bytes(s.shadow));
         Fence<HardEvent::MTE2_MTE1>(pipe);
@@ -477,7 +500,7 @@ struct OutputCube {
         LoadRight<K>(0);
         LoadQuery(s, t, out, stride, BT);
         Copy<BT, BT>(3 * TILE, Bytes(s.aqk + t * BT * BT));
-        Copy<BT, K>(2 * TILE, Bytes(s.kg + t * TILE));
+        Copy<BT, K>(2 * TILE, saved ? saved + 2 * step : Bytes(s.kg + t * TILE), pitch);
         Fence<HardEvent::MTE1_M>(pipe);
         Gemm<BT, K>(0, 0, 0);
         LoadLeft<BT>(I_POS);
@@ -1037,7 +1060,8 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
 // The two vectors retain the FP32 state throughout this batch.
 __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int stride, int span,
                               int count, bool carry, int offset = 0, const PrepareJoin* next = nullptr,
-                              const PrepareJoin* incoming = nullptr, int alternate = 0)
+                              const PrepareJoin* incoming = nullptr, int alternate = 0,
+                              GM_ADDR head = nullptr, int fromRows = 0, int perHead = 0)
 {
     auto& s = group.cache;
     TPipe pipe;
@@ -1053,7 +1077,15 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
             int valid = span - tile * BT < BT ? span - tile * BT : BT;
             auto out = output + tile * BT * stride * 2;
             if (LOCAL_X && valid == BT) {
-                core.LocalStep(pipe, s, CacheIndex(tile, alternate, offset), out, stride);
+                GM_ADDR saved = nullptr;
+#ifdef FLA_CP_OVERLAP_SCAN
+                if (tile < fromRows) {
+                    constexpr int half = BANK_TILES / 2;
+                    saved = FutureRows(head, stride, perHead, tile / BANK_TILES, (tile % BANK_TILES) / half);
+                    saved += (tile % half) * BT * stride * 2;
+                }
+#endif
+                core.LocalStep(pipe, s, CacheIndex(tile, alternate, offset), out, stride, saved);
             } else {
                 core.Step(pipe, s, CacheIndex(tile, alternate, offset), out, valid, stride);
             }
@@ -1155,6 +1187,74 @@ struct Inputs {
     int heads;
 #endif
 };
+
+#ifdef FLA_CP_OVERLAP_SCAN
+// The output layout is [token, head, K]. A long segment has no early
+// cross-head Prepare. Until this worker releases the next head, its rows are
+// private and unused. Store complete, evicted batches there, never Qg (which
+// is already in its own head's output rows).
+template<bool Save>
+__aicore__ inline void TransferRows(TPipe& pipe, GM_ADDR buffer, GM_ADDR rows, int heads, int count)
+{
+    constexpr int STEP = 512;
+    auto local = LocalTensor<bfloat16_t>(TPosition::VECCALC, 0, STEP * K);
+    for (int r = 0; r < count; r += STEP) {
+        const int span = count - r < STEP ? count - r : STEP;
+        auto compact = Gm<bfloat16_t>(buffer)[r * K];
+        auto row = Gm<bfloat16_t>(rows)[r * heads * K];
+        DataCopyParams load{static_cast<uint16_t>(span), K / 16,
+                            static_cast<uint16_t>(Save ? 0 : (heads - 1) * K / 16), 0};
+        DataCopyParams store{static_cast<uint16_t>(span), K / 16, 0,
+                             static_cast<uint16_t>(Save ? (heads - 1) * K / 16 : 0)};
+        if constexpr (Save) {
+            DataCopy(local, compact, load);
+        } else {
+            DataCopy(local, row, load);
+        }
+        Fence<HardEvent::MTE2_MTE3>(pipe);
+        if constexpr (Save) {
+            DataCopy(row, local, store);
+        } else {
+            DataCopy(compact, local, store);
+        }
+        Fence<HardEvent::MTE3_MTE2>(pipe);
+    }
+}
+
+template<bool Save>
+__aicore__ inline void TransferBank(__gm__ ScanGroup& group, const Inputs& src, int h, int batch, int slot)
+{
+    if ASCEND_IS_AIV {
+        TPipe pipe;
+        // Both lanes finish the preceding summary before the spare bank is
+        // prepared again. Each lane copies its own disjoint half. On replay
+        // only Aqk and gk return to compact slots. OutputCube reads the rest.
+        const int perHead = src.tokens / BANK_ROWS;
+        const int lane = GetSubBlockIdx();
+        constexpr int half = BANK_TILES / 2;
+        constexpr int fullRows = half * BT;
+        const int tile = slot + lane * half;
+        const int stride = src.heads * K * 2;
+        auto rows = FutureRows(src.output + h * K * 2, src.heads * K, perHead, batch, lane);
+        auto& s = group.cache;
+        if constexpr (Save) {
+            TransferRows<Save>(pipe, Bytes(s.w + tile * TILE), rows, src.heads, fullRows);
+            TransferRows<Save>(pipe, Bytes(s.u + tile * TILE), rows + fullRows * stride, src.heads, fullRows);
+            TransferRows<Save>(pipe, Bytes(s.kg + tile * TILE), rows + 2 * fullRows * stride, src.heads, fullRows);
+        }
+        TransferRows<Save>(pipe, Bytes(s.aqk + tile * BT * BT), rows + 3 * fullRows * stride, src.heads, fullRows / 2);
+        // Each FP32 gate vector occupies two rows of BF16 storage. Copy the bits.
+        TransferRows<Save>(pipe, Bytes(s.gk + tile * K), rows + 7 * fullRows / 2 * stride, src.heads, 2 * half);
+        CrossCoreSetFlag<2, PIPE_MTE3>(6);
+        CrossCoreWaitFlag<2, PIPE_MTE2>(7);
+    }
+    if ASCEND_IS_AIC {
+        // Join both writers before the next Prepare or Finish claims these rows.
+        CrossCoreWaitFlag<2, PIPE_MTE2>(6);
+        CrossCoreSetFlag<2, PIPE_MTE2>(7);
+    }
+}
+#endif
 
 template<uint32_t Gate>
 __aicore__ inline void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, int span,
@@ -1584,6 +1684,19 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
 #else
             constexpr int spare = 0;
 #endif
+#ifdef FLA_CP_OVERLAP_SCAN
+            // The final spare batch stays resident. A partial tail is never saved.
+            // Limit reuse to one replay batch after the first CACHE_TILES tiles.
+            int keep = 0;
+            if (summarize && suffix && extent > capacity && len > extent && len <= 2 * capacity) {
+                const int evicted = (len - capacity - 1) / spare;
+                // Future heads in this residue class are owned by this worker.
+                // They have no early prefix, and their suffix helper waits for
+                // the next ready ticket after this head's final Fixpipe.
+                const int space = ((heads - h - 1) / TEST_GROUPS) * (n / BANK_ROWS);
+                keep = evicted < space ? evicted : space;
+            }
+#endif
             for (int pass = summarize ? 0 : 1; pass <= 1; ++pass) {
                 for (int start = 0, span = 0; start < len; start += (spare ? span : capacity)) {
                     const bool stream = spare != 0 && pass == 0 && start != 0;
@@ -1611,14 +1724,28 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                             offset = (capacity - fresh) / BT;
                         }
                     }
+#ifdef FLA_CP_OVERLAP_SCAN
+                    if (keep && stream && start <= capacity + keep * spare) {
+                        TransferBank<true>(group, inputs, h, (start - capacity) / spare - 1, CACHE_TILES);
+                    }
+                    if (keep && pass && start == capacity) {
+                        for (int b = 0; b < keep; ++b) {
+                            TransferBank<false>(group, inputs, h, b, offset + b * BANK_TILES);
+                        }
+                        fresh -= keep * spare;
+                    }
+                    const int reused = pass && start == capacity ? keep * spare : 0;
+#else
+                    constexpr int reused = 0;
+#endif
                     if (pass == 0 || !summarize || (len > capacity && (spare == 0 || (start && fresh)))) {
                         if (assisted) {
                             PreparePrefix<Gate>(group, helpers[worker / FANOUT], inputs,
                                                 worker % FANOUT, ticket, h, extent, suffix, h >= groups ? front : 0,
                                                 h * (n - extent));
                         } else {
-                            PrepareBatch<Gate>(group, inputs, h, h * n + seg.start + start, fresh,
-                                               offset, spare ? Bytes(group.cache.prepare) : nullptr);
+                            PrepareBatch<Gate>(group, inputs, h, h * n + seg.start + start + reused, fresh,
+                                               offset + reused / BT, spare ? Bytes(group.cache.prepare) : nullptr);
                         }
                     }
                     if (pass == 1 && start == 0) {
@@ -1645,7 +1772,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                     auto dst = output + ((seg.start + start) * heads + h) * K * 2;
 #ifdef FLA_CP_OVERLAP_SCAN
                     Finish(group, dst, heads * K, span, count, start + span < len, offset,
-                           nullptr, nullptr, alternate);
+                           nullptr, nullptr, alternate, output + h * K * 2, reused / BT, n / BANK_ROWS);
 #else
                     PrepareJoin next{join.helper, join.slot, h + groups < heads ? ticket + groups : 0, front / BT};
                     Finish(group, dst, heads * K, span, count, start + span < len, 0,

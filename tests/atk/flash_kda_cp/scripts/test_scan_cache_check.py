@@ -5,7 +5,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from scan_cache_check import audit, cases, run
+from scan_cache_check import BANK_CASES, audit, cases, run
+
+
+def test_bank_boundaries():
+    matrix = list(cases(4, BANK_CASES))
+    assert len(matrix) == 14
+    for layout in ("dense", "packed"):
+        lengths = [c["tokens"] for c in matrix if c["layout"] == layout]
+        assert [((n - 8192 - 1) // 2048, n // 7232) for n in lengths] == [
+            (1, 1), (2, 1), (2, 1), (3, 1), (3, 1), (3, 2), (3, 2)]
+        assert all(c["heads"] == 64 for c in matrix)
 
 
 def test_cache_matrix():
@@ -108,7 +118,7 @@ def test_worker_does_not_leave_peers_on_value_mismatch(tmp_path, monkeypatch, de
     paired = SimpleNamespace(Bridge=Session, digest=lambda values: "".join(values))
     for name, module in (("torch", torch), ("matrix", matrix), ("paired", paired)):
         monkeypatch.setitem(sys.modules, name, module)
-    monkeypatch.setattr("scan_cache_check.cases", lambda world: shapes)
+    monkeypatch.setattr("scan_cache_check.cases", lambda world, matrix: shapes)
     monkeypatch.chdir(tmp_path)
     for key, val in (("RANK", "0"), ("LOCAL_RANK", "0"), ("WORLD_SIZE", "4")):
         monkeypatch.setenv(key, val)

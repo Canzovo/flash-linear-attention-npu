@@ -26,8 +26,13 @@ class Candidate:
     qg_in_output: bool = False  # experimental strided storage for complete tiles
     scan_pipeline: bool = False  # TEST_SCAN_PIPELINE in the bridge
     local_levels: int = LOCAL_LEVELS  # C2 reduction depth within each host run
+    family: bool = False  # TEST_CP_FAMILY fixes the cache and protocol for each scan
 
     def __post_init__(self):
+        if type(self.family) is not bool or (self.family and (
+                self.kind == "C0" or self.workers != 16 or self.helpers != 4 or
+                self.local_levels != LOCAL_LEVELS or self.scan_pipeline or self.qg_in_output or self.state_slots)):
+            raise ValueError("invalid shared C1/C2/C3 build")
         if (type(self.local_levels) is not int or not 1 <= self.local_levels <= LOCAL_LEVELS or
                 (self.kind != "C2" and self.local_levels != LOCAL_LEVELS)):
             raise ValueError("invalid local tree depth")
@@ -171,9 +176,15 @@ def cached_arena_bytes(candidate, cores, cache_tiles=128):
     # The fixed term contains Prepare scratch, state, channels and padding.
     row = 64 * 128 * 2
     group = 2_084_864 + cache_tiles * (4 * row + 64 * 64 * 2 + 128 * 4)
-    if candidate.qg_in_output:
+    if candidate.family and cache_tiles != 128:
+        raise ValueError("the shared build has 128 primary tiles")
+    if candidate.qg_in_output or candidate.family:
         group -= (cache_tiles - 1) * row  # one private tile for partial rows
-    if candidate.kind == "C2":
+    if candidate.family:
+        # Extra 32 tiles without Qg. Both directions, the local turn and
+        # channel padding coexist with all four left subtree slots.
+        group += 32 * (3 * row + 64 * 64 * 2 + 128 * 4) + 3 * 65_536 + 4096
+    if candidate.kind == "C2" or candidate.family:
         group += 787_456
     return groups * group + candidate.helpers * (622_592 + 4096) + 131_072
 
@@ -195,22 +206,82 @@ def prepare_front(tokens, segments, cache_tiles=128):
     return tokens // (8 * 128) * 128
 
 
-def _wave(chain, runs, pes, variant, active, stages, links, available, assisted, window, heads):
+@dataclass(frozen=True)
+class FamilyWave:
+    """Resource counts, never latency estimates. Cells are measured separately."""
+    heads: int
+    start: int
+    local_tokens: int
+    local_start: int
+    segments: int
+    summary_tiles: int
+    helper_suffix: int
+    helper_front: int
+    prepare_tiles: int
+    saved_banks: int
+
+
+def family_wave(plan, segment, variant, heads, start):
+    """Describe one 16-head wave of the shared 128+32 tile test build."""
+    if (not variant.family or plan.layout != "contiguous" or not 16 <= heads <= 128 or
+            plan.boundaries[-1] > 16384 * len(plan.rank_to_pe) or
+            start not in range(0, heads, 16)):
+        raise ValueError("unsupported family wave")
+    chain = plan.chains[segment.seq]
+    parts = plan.partitions[segment.rank].segments
+    tokens = sum(s.stop - s.start for s in parts)
+    size = segment.stop - segment.start
+    count = segment.chunks
+    active = min(16, heads - start)
+    cut = variant.kind == "C1"
+    blocks = banks = front = 0
+    if cut:
+        interior = segment not in (chain[0], chain[-1])
+        summary = count * variant.quarter // 4 if interior else 0
+        suffix = prepare_suffix(size, 1)
+        if count > 128:
+            blocks = summary * active
+    else:
+        need = len(chain) > 1 and (variant.kind == "C2" or segment != chain[-1])
+        summary = count if need else 0
+        suffix = prepare_suffix(size, len(parts))
+        if suffix and start:
+            front = size * 3 // (16 * 128) * 128
+        if len(parts) == 1 and size >= 160 * 64:
+            suffix = 48 * 64
+        if need and count > 128:
+            # The final spare batch remains in the cache. Borrow only rows of
+            # heads still owned by this worker. A partial wave can be uneven.
+            evicted = (count - 129) // 32
+            if suffix and count <= 256:
+                banks = sum(min(evicted, ((heads - h - 1) // 16) * (tokens // 7232))
+                            for h in range(start, start + active))
+            blocks = (evicted * active - banks) * 32
+    return FamilyWave(heads, start, tokens, segment.local_start, len(parts), summary, suffix,
+                      front, active * count + blocks, banks)
+
+
+def _wave(chain, runs, pes, variant, active, stages, links, available, assisted, window, heads, waves=None):
     # Never borrow a blocking or state-ring calibration. The two pipeline
     # kernels use a common slot layout but distinct send and merge protocols.
     pipeline_key = (variant.kind + "_pipeline",) if variant.scan_pipeline else ()
+
+    if variant.family:
+        pipeline_key = ("family_" + variant.kind,)
 
     # Maintain existing keys for the original four-level bridge. Shorter
     # trees have different concurrency and need their own measured timings.
     if variant.local_levels != LOCAL_LEVELS:
         pipeline_key += ("local_levels", variant.local_levels)
 
-    def cost(stage, length=0):
+    def cost(stage, length=0, rank=None):
         key = (stage, length, active)
         # Output is BSND. On a partial last wave, the physical stride still
         # depends on the full head count. Never borrow contiguous copy costs.
         if variant.qg_in_output and ("prepare" in stage or stage in ("finish", "replay", "scan_finish")):
             key += ("qg_in_output", heads)
+        if waves is not None and rank is not None:
+            key += (waves[rank],)
         return _latency(stages, key + pipeline_key)
 
     def transfer(i, j, matrices=1):
@@ -240,9 +311,9 @@ def _wave(chain, runs, pes, variant, active, stages, links, available, assisted,
             prep = "direct_prepare" if variant.kind == "C0" else "cut_prepare"
             if assisted[i]:
                 prep = assisted[i] + prep
-            at = available[i] + cost(prep, size)
+            at = available[i] + cost(prep, size, i)
             if cut:
-                at += cost("summary", cut)
+                at += cost("summary", cut, i)
             # Previous rank can be in flight while this rank prepares.
             if i:
                 if window is None:
@@ -252,11 +323,11 @@ def _wave(chain, runs, pes, variant, active, stages, links, available, assisted,
                     at = window.consume(message, at)
             if cut:
                 at += cost("apply")
-            sent = at + cost("direct_finish" if variant.kind == "C0" else "finish", size-cut)
+            sent = at + cost("direct_finish" if variant.kind == "C0" else "finish", size-cut, i)
             if window is not None and i + 1 < n:
                 message = window.send(i, i+1, 1, active, sent)
                 sent = message[0]
-            done.append(sent + (cost("replay", cut) if cut else 0))
+            done.append(sent + (cost("replay", cut, i) if cut else 0))
         return done
 
     tree = variant.kind == "C2"
@@ -266,7 +337,7 @@ def _wave(chain, runs, pes, variant, active, stages, links, available, assisted,
         stage = "scan_prepare_summary" if constructs else "scan_prepare"
         if assisted[i]:
             stage = assisted[i] + stage
-        clock.append(available[i] + cost(stage, size))
+        clock.append(available[i] + cost(stage, size, i))
     levels = []
     if tree:
         try:
@@ -298,13 +369,13 @@ def _wave(chain, runs, pes, variant, active, stages, links, available, assisted,
         distance *= 2
     shifts = zip(roots, roots[1:])
     clock = exchange(clock, shifts, 1) if window is None else window.exchange(clock, shifts, 1, active)
-    if variant.scan_pipeline and not tree:
+    if (variant.scan_pipeline or variant.family) and not tree:
         clock = window.finish_prefix(clock)
     for edges in reversed(levels):
         clock = exchange(clock, ((b, a) for a, b in edges), 1)
         for _, b in edges:
             clock[b] += cost("apply")
-    return [at + cost("scan_finish", size) for at, size in zip(clock, sizes)]
+    return [at + cost("scan_finish", sizes[i], i) for i, at in enumerate(clock)]
 
 
 def select(plan, seq, heads, cores, stages, links, evidence, incumbent, budget=200 << 20, *, cache_tiles=128):
@@ -319,12 +390,15 @@ def select(plan, seq, heads, cores, stages, links, evidence, incumbent, budget=2
         workers = candidate.workers or cores
         if workers > 20 or workers + candidate.helpers > cores:
             continue
+        if candidate.family and (cache_tiles != 128 or not 16 <= heads <= 128 or
+                                 plan.boundaries[-1] > 16384 * len(plan.rank_to_pe)):
+            continue
         if candidate.kind != "C0":
             heap = 192 << 20
             if checks.peak_bytes < heap or cached_arena_bytes(candidate, cores, cache_tiles) >= heap:
                 continue
         assisted = [False] * len(chain)
-        if candidate.helpers:
+        if candidate.helpers and not candidate.family:
             if heads < workers:
                 continue
             sizes = [(seg.stop - seg.start, len(plan.partitions[seg.rank].segments)) for seg in chain]
@@ -335,15 +409,22 @@ def select(plan, seq, heads, cores, stages, links, evidence, incumbent, budget=2
                 continue
         done = [0.0] * len(chain)
         window = None
-        if candidate.scan_pipeline and candidate.kind == "C3":
-            window = _Window(1, [plan.rank_to_pe[s.rank] for s in chain], links, "C3_pipeline")
+        if (candidate.scan_pipeline or candidate.family) and candidate.kind == "C3":
+            protocol = "family_C3" if candidate.family else "C3_pipeline"
+            window = _Window(1, [plan.rank_to_pe[s.rank] for s in chain], links, protocol)
         elif candidate.state_slots:
             window = _Window(candidate.state_slots, [plan.rank_to_pe[s.rank] for s in chain], links)
         try:
             for start in range(0, heads, workers):
-                modes = following if start and candidate.helpers else assisted
+                waves = None
+                if candidate.family:
+                    waves = [family_wave(plan, seg, candidate, heads, start) for seg in chain]
+                    modes = ["pipelined_" if w.helper_front else "assisted_" if w.helper_suffix else ""
+                             for w in waves]
+                else:
+                    modes = following if start and candidate.helpers else assisted
                 done = _wave(chain, plan.groups[seq], plan.rank_to_pe, candidate,
-                             min(workers, heads-start), stages, links, done, modes, window, heads)
+                             min(workers, heads-start), stages, links, done, modes, window, heads, waves)
                 if window is not None:
                     window.wave += 1
         except Uncalibrated:
@@ -354,7 +435,7 @@ def select(plan, seq, heads, cores, stages, links, evidence, incumbent, budget=2
 
     def priority(c):
         return (scores[c], c != incumbent, c.kind, c.quarter, c.workers, c.helpers, c.state_slots,
-                c.qg_in_output, c.scan_pipeline, c.local_levels)
+                c.qg_in_output, c.scan_pipeline, c.local_levels, c.family)
 
     best = min(scores, key=priority)
 
@@ -366,7 +447,7 @@ def select(plan, seq, heads, cores, stages, links, evidence, incumbent, budget=2
         return incumbent, scores
 
     def options(c):
-        return c.helpers, c.state_slots, c.qg_in_output, c.scan_pipeline
+        return c.helpers, c.state_slots, c.qg_in_output, c.scan_pipeline, c.family
 
     def simpler(a, b):
         # Compare only the same scan, cut, tree and effective worker count.
