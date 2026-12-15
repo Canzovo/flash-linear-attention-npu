@@ -2,9 +2,10 @@
 """Exercise C1 or C3 tile reuse across layout, gate, wave and capacity changes."""
 import argparse
 import json
-import math
 import os
 from pathlib import Path
+
+from matrix import SYNTHETIC_GATES as ALL_GATES, set_gate
 
 # Cover the 128-tile boundary and subsequent wraps of the 32-tile bank.
 # Packed sequences also cross the same boundaries with partial last tiles.
@@ -33,20 +34,6 @@ def cases(world, shapes=CASES):
 
 
 DEFAULT_GATES = ("G0", "G6")
-ALL_GATES = ("G0", "G3", "G4", "G5", "G6", "G7", "G8")
-
-
-def set_gate(raw, gate):
-    """Change only the input distribution. All cases run Safe Gate."""
-    if gate == "G0":
-        return
-    if gate == "G8":
-        raw[..., ::2] = -100
-        raw[..., 1::2] = 100
-        return
-    retention = dict(G3=0.9, G4=0.99, G5=0.999, G6=0.9999, G7=0.9999)[gate]
-    step = -math.log(retention) / 5
-    raw[..., ::2 if gate == "G7" else 1] = math.log(step / (1 - step))
 
 
 def run(reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES):

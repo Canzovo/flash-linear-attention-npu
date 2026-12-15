@@ -157,6 +157,18 @@ python "$scripts/suite_report.py" --suite extended --worlds 128 --out "$OUT" "$B
 
 脚本逐例复核 Rank 数量、形状、布局、策略、同一 Rank 的输入输出哈希和计时区间。每轮取最慢 Rank，随后按各路中位数计算加速比。用例遗漏或跨批次重复均终止汇总。没有完整设备任务的批次只保留端到端结果。汇总同时生成未达两倍的用例、退化用例和逐调用压缩 CSV。
 
+### 合成门控的配对复测
+
+`paired.py` 和 `suite_report.py` 都接受 `--gate`。默认 G0 沿用原始采样和文件名。G3、G4、G5、G6 分别以 0.9、0.99、0.999、0.9999 为目标保留率。G7 的偶数通道使用 G6，奇数通道保留原始 G0 采样。G8 在交替通道使用 −100 和 100。构造过程沿用同一随机种子和抽样顺序，门控在计算输入指纹和计时前设置，两个实现共用同一份输入。G1、G2 需要真实模型样本。
+
+以每卡 2K 至 8K 的 G7 为例，在各 Rank 的配对命令中增加 `--gate G7`，分别用 CP2、CP4、CP8 执行主表各自的 18 个形状。把三批数据按上节流程独立导出后汇总。
+
+```bash
+python "$scripts/suite_report.py" --suite main --gate G7 --out "$OUT" "$CP2" "$CP4" "$CP8"
+```
+
+该命令生成 `main_G7_54.csv`、`main_G7_calls.csv.gz` 及相应的未达标和退化明细。扩展表使用 `--suite extended` 并提供 CP16、CP32、CP64、CP128 各批结果。每批日志的门控必须与指定值一致，禁止跨门控拼表。各形状的设备时间只在任务记录完整时用于比较。
+
 ## 最慢 Rank 和预算核对
 
 完成 `paired_report.py` 的设备任务核验后，执行 `python "$scripts/sync_windows.py" "$OUT" "$WORLD_SIZE" "$OUT/windows.csv"`。保留各 Rank 的首次调用和全部热轮。脚本核对同一进程线程的同步事件、调用起止与跨 Rank 顺序。以最后一次设备同步的入口为界，`before_sync_us` 和 `sync_us` 两段之和等于该次端到端时间。首段包含异步发射期间已执行的设备工作，末段包含尚未完成的计算和通信。两段都不能直接当作纯 Host 成本。用同一 Rank、轮次和路径关联设备任务时长，不对 Host 和设备的时间戳做减法。

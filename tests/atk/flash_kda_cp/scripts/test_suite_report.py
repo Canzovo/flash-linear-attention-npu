@@ -1,15 +1,17 @@
 # Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
 import csv
+import gzip
 import io
+import math
 import json
 
 import pytest
 
-from matrix import cases
+from matrix import SYNTHETIC_GATES, cases, set_gate
 from suite_report import audit_batch, collect, strategy, write_csv
 
 
-def fixture(directory, defect=None):
+def fixture(directory, defect=None, gate="G0"):
     header = dict(index=0, world=2, heads=32, tokens=2048, layout="dense", rounds=5,
                   base_first=35, fused_first=15, base_us=13, fused_us=6.5)
     data = []
@@ -22,11 +24,13 @@ def fixture(directory, defect=None):
                     elapsed = 35 if name == "base" else 15
                 if rank != j % 2:
                     elapsed -= 2
-                data.append(dict(index=0, suite="main", gate="G0", scan=3, cut=0, heads=32,
+                data.append(dict(index=0, suite="main", gate=gate, scan=3, cut=0, heads=32,
                                  tokens=2048, layout="dense", rank=rank, iteration=j, variant=name,
                                  start_us="100.000", end_us=str(100 + elapsed), us=elapsed, inputs="a",
                                  outputs={"base": "b", "fused": "c"}, finite=True, stable=True, abs_max=0.1))
-    if defect == "rank":
+    if defect == "gate":
+        data[-1]["gate"] = "G0"
+    elif defect == "rank":
         data.pop()
     elif defect == "duplicate":
         data.append(data[0])
@@ -82,3 +86,50 @@ def test_no_shape_selection(tmp_path):
         collect([tmp_path], tmp_path / "partial", "main", [2])
     with pytest.raises(ValueError, match="duplicate shape"):
         collect([tmp_path, tmp_path], tmp_path / "duplicate", "main", [2])
+
+
+@pytest.mark.parametrize("gate", SYNTHETIC_GATES)
+def test_gate_inputs(gate):
+    import torch
+
+    raw = torch.arange(64, dtype=torch.bfloat16).reshape(1, 2, 4, 8)
+    ref = raw.clone()
+    set_gate(raw, gate)
+    if gate == "G8":
+        ref[..., ::2] = -100
+        ref[..., 1::2] = 100
+    elif gate != "G0":
+        probability = -math.log({"G3": 0.9, "G4": 0.99, "G5": 0.999}.get(gate, 0.9999)) / 5
+        ref.fill_(math.log(probability / (1 - probability)))
+        if gate == "G7":
+            ref[..., 1::2] = torch.arange(1, 64, 2, dtype=ref.dtype).reshape(1, 2, 4, 4)
+    assert torch.equal(raw, ref)
+
+
+@pytest.mark.parametrize("gate", ["G1", "G2", "unknown"])
+def test_no_synthetic_model_samples(gate):
+    with pytest.raises(ValueError, match="synthetic gate"):
+        set_gate(None, gate)
+
+
+def test_mixed_gates_are_rejected(tmp_path):
+    fixture(tmp_path, defect="gate", gate="G7")
+    with pytest.raises(ValueError, match="invalid metadata"):
+        list(audit_batch(tmp_path, "main", list(cases("main")), csv.writer(io.StringIO()), "G7"))
+
+
+def test_separate_reports_for_g7(tmp_path, monkeypatch):
+    fixture(tmp_path, gate="G7")
+    with pytest.raises(ValueError, match="invalid metadata"):
+        batches(tmp_path)
+    shape = next(cases("main"))
+    monkeypatch.setattr("suite_report.cases", lambda suite: iter([shape]))
+    out = tmp_path / "reports"
+    collect([tmp_path], out, "main", [2], "G7")
+    with gzip.open(out / "main_G7_calls.csv.gz", "rt") as source:
+        calls = list(csv.DictReader(source))
+    assert len(calls) == 24 and {row["gate"] for row in calls} == {"G7"}
+    with (out / "main_G7_1.csv").open() as source:
+        row, = csv.DictReader(source)
+        assert row["gate"] == "G7" and float(row["speedup"]) == 2
+    assert not (out / "main_calls.csv.gz").exists()

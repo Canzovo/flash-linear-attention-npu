@@ -1,12 +1,29 @@
 # Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
-"""Generate the three requested HV configurations for each G0 suite."""
+"""Generate KDA CP shapes and Safe Gate inputs for paired and cache tests."""
 
 import argparse
 import json
+import math
 from itertools import product
 
 HEADS = (32, 64, 96)
 SUITES = ("main", "16k", "extended", "extended-16k")
+SYNTHETIC_GATES = ("G0", "G3", "G4", "G5", "G6", "G7", "G8")
+
+
+def set_gate(raw, gate):
+    """Keep the G0 draw for odd G7 channels and use 0.9999 retention for even channels."""
+    if gate not in SYNTHETIC_GATES:
+        raise ValueError(f"expected a synthetic gate, got {gate!r}")
+    if gate == "G0":
+        return
+    if gate == "G8":
+        raw[..., ::2] = -100
+        raw[..., 1::2] = 100
+        return
+    retention = dict(G3=0.9, G4=0.99, G5=0.999, G6=0.9999, G7=0.9999)[gate]
+    step = -math.log(retention) / 5
+    raw[..., ::2 if gate == "G7" else 1] = math.log(step / (1 - step))
 
 
 def cases(suite="main"):

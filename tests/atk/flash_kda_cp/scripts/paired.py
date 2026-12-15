@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
-"""Paired G0 measurements with the five flashserve operators on the same tensors."""
+"""Paired Safe Gate measurements with the five flashserve operators on the same tensors."""
 import argparse
 import ctypes as ct
 import hashlib
@@ -13,7 +13,7 @@ import torch.distributed as dist
 from fla_npu.ops import ascendc as ops
 
 from _kda_cp_plan import build_plan
-from matrix import SUITES, cases, g0_npu_inputs
+from matrix import SUITES, SYNTHETIC_GATES, cases, g0_npu_inputs, set_gate
 from scan_links import LOCAL_LEVELS, cut_order, fixed_cuts, scan_links, tree_links
 from scan_policy import ScanPolicy
 
@@ -132,7 +132,7 @@ class Bridge:
         h, n = case["heads"], case["tokens"]
         q = inputs[0]
         shape = (1, h, n, 128)
-        if (case["gate"] not in ("G0", "G3", "G4", "G5", "G6", "G7", "G8") or not 1 <= h <= 128 or not 0 < n <= 16384 or
+        if (case["gate"] not in SYNTHETIC_GATES or not 1 <= h <= 128 or not 0 < n <= 16384 or
                 rank != self.rank or case["cp"] != self.world or len(inputs) != 6 or
                 q.device.type != "npu" or any(
                     t.device != q.device or not t.is_contiguous() or t.shape != s or t.dtype != d
@@ -170,7 +170,7 @@ def main():
     parser.add_argument("--send-first", action="store_true", help="C1/C3 independent outgoing segment first")
     parser.add_argument("--hosts-by-pe", type=int, nargs="+",
                         help="Physical host index of each SHMEM PE in launcher order")
-    parser.add_argument("--gate", choices=("G0", "G6"), default="G0")
+    parser.add_argument("--gate", choices=SYNTHETIC_GATES, default="G0")
     parser.add_argument("--suite", choices=SUITES, default="main")
     args = parser.parse_args()
     rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
@@ -195,12 +195,8 @@ def main():
         if world != case["cp"]:
             raise ValueError("the selected case belongs to another CP group")
         inputs = g0_npu_inputs(case, rank)
-        if args.gate == "G6":
-            import math
-            # FP32 reference retention, rounded to the effective BF16 input.
-            prob = -math.log(0.9999) / 5
-            inputs[3].fill_(math.log(prob / (1-prob)))
-            case = dict(case, gate=args.gate)
+        set_gate(inputs[3], args.gate)
+        case = dict(case, gate=args.gate)
         print("case", index, case, flush=True)
         fingerprint = digest(inputs)
         first = {}
