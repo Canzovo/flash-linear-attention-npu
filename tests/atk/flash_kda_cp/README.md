@@ -205,6 +205,13 @@ python "$scripts/scan_cache_check.py" --world 4 --reverse --all-gates --cut 3 --
 
 每个 PE 用 23 种长度和两种分段方式运行七种门控，然后逆序再次访问。每次重新创建输入并检查输入未被修改、输出有限、重复调用稳定。计入计划缓存的是边界、设备、头数、映射和切点等元数据。不同的门控数值继续使用相同的 Safe Gate 模式，不影响计划。检查器拒绝混用 C1 与 C3 记录，或对比两个不同切点。
 
+C3 的长段复访可单独选用 `--bank-boundaries` 检查备用区回绕，或选用 `--receiver-boundaries` 检查链尾。两者均与 `--cut` 互斥。链尾组用 HV64 的 12287、16383、16384 和 HV96 的 16384。dense 检查首批 10240 个 token 后的完整批次和余数。packed 在链首尾保留独立短序列，检查同卡多段的原有路径。两次发射和对比时使用相同的选项。
+
+```bash
+python -u "$scripts/scan_cache_check.py" --receiver-boundaries --reverse --all-gates >"rank$RANK"
+python "$scripts/scan_cache_check.py" --world 4 --receiver-boundaries --reverse --all-gates --compare "$control" "$candidate"
+```
+
 ## Zigzag 设备检查
 
 为每个 PE 设置 `RANK`、`LOCAL_RANK`、`WORLD_SIZE` 和同一个 `BOOTSTRAP`。由测试启动器在每个进程传入 `KDA_BRIDGE` 并在独立结果目录发射。以下示例使用 CP4 的 C1，构建桥接库时指定 `TEST_SCAN=3`。C0 使用 `TEST_SCAN=0` 并省略 `--cut`。C2、C3 设备入口仅支持连续切分。

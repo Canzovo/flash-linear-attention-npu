@@ -17,6 +17,10 @@ CASES = ((32, 63), (32, 64), (32, 65), (64, 127), (64, 128), (64, 129),
 # One more evicted bank at 12289 and 14337, two banks per future head at 14464.
 BANK_CASES = tuple((64, n) for n in (12288, 12289, 14336, 14337, 14463, 14464, 14465))
 
+# A 160-tile first pass leaves up to three complete 32-tile batches at the
+# receiver. Include two head counts with more than one future head per worker.
+RECEIVER_CASES = ((64, 12287), (64, 16383), (64, 16384), (96, 16384))
+
 
 def cases(world, shapes=CASES):
     if world < 2 or world > 128:
@@ -124,23 +128,31 @@ def audit(directory, world, reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES
     return rows
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--compare", type=Path, nargs=2, metavar=("CONTROL", "CANDIDATE"))
     parser.add_argument("--world", type=int)
     parser.add_argument("--all-gates", action="store_true", help="Also check G3, G4, G5, G7 and G8")
-    parser.add_argument("--cut", type=int, choices=range(5), help="Use a C1 prefix in quarters and send first")
-    parser.add_argument("--bank-boundaries", action="store_true",
-                        help="Check long C2/C3 cache edges using the C3 bridge")
-    args = parser.parse_args()
-    if args.bank_boundaries and args.cut is not None:
-        parser.error("the evicted bank path requires a scan")
-    matrix = BANK_CASES if args.bank_boundaries else CASES
-    gates = ALL_GATES if args.all_gates else DEFAULT_GATES
+    suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--cut", type=int, choices=range(5), help="Use a C1 prefix in quarters and send first")
+    suite.add_argument("--bank-boundaries", dest="matrix", action="store_const", const=BANK_CASES,
+                       help="Check long C2/C3 cache edges using the C3 bridge")
+    suite.add_argument("--receiver-boundaries", dest="matrix", action="store_const", const=RECEIVER_CASES,
+                       help="Check trailing full batches at the end of a long C3 chain")
+    parser.set_defaults(matrix=CASES)
+    args = parser.parse_args(argv)
     if args.compare:
         if not args.world or args.compare[0].resolve() == args.compare[1].resolve():
             parser.error("supply a world and distinct measurements")
+    return args
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    matrix = args.matrix
+    gates = ALL_GATES if args.all_gates else DEFAULT_GATES
+    if args.compare:
         a, b = (audit(d, args.world, args.reverse, gates, args.cut, matrix) for d in args.compare)
         if a != b:
             mismatch = next(i for i, (x, y) in enumerate(zip(a, b)) if x != y)

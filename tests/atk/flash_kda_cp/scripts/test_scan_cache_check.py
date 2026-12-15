@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from scan_cache_check import BANK_CASES, audit, cases, run
+from scan_cache_check import BANK_CASES, CASES, RECEIVER_CASES, audit, cases, parse_args, run
 
 
 def test_bank_boundaries():
@@ -16,6 +16,40 @@ def test_bank_boundaries():
         assert [((n - 8192 - 1) // 2048, n // 7232) for n in lengths] == [
             (1, 1), (2, 1), (2, 1), (3, 1), (3, 1), (3, 2), (3, 2)]
         assert all(c["heads"] == 64 for c in matrix)
+
+
+def test_receiver_boundaries():
+    shapes = list(cases(4, RECEIVER_CASES))
+    for layout in ("dense", "packed"):
+        sizes = [(c["heads"], c["tokens"]) for c in shapes if c["layout"] == layout]
+        assert sizes == [(64, 12287), (64, 16383), (64, 16384), (96, 16384)]
+        assert [(n - 10240) // 2048 for _, n in sizes] == [0, 2, 3, 3]
+    assert parse_args([]).matrix == CASES
+    assert parse_args(["--cut", "0"]).matrix == CASES
+    assert parse_args(["--bank-boundaries"]).matrix == BANK_CASES
+    assert parse_args(["--receiver-boundaries", "--reverse", "--all-gates"]).matrix == RECEIVER_CASES
+
+
+@pytest.mark.parametrize("options", [
+    ["--bank-boundaries", "--cut", "0"],
+    ["--receiver-boundaries", "--cut", "3"],
+    ["--bank-boundaries", "--receiver-boundaries"],
+])
+def test_exclusive_cache_suites(options):
+    with pytest.raises(SystemExit) as error:
+        parse_args(options)
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize("options", [
+    ["--compare", "control", "candidate"],
+    ["--world", "4", "--compare", "control", "./control"],
+])
+def test_compare_requires_world_and_distinct_inputs(options, capsys):
+    with pytest.raises(SystemExit) as error:
+        parse_args(options)
+    assert error.value.code == 2
+    assert "supply a world and distinct measurements" in capsys.readouterr().err
 
 
 def test_cache_matrix():
