@@ -11,6 +11,7 @@ def test_packed_terminal_ranks_and_tree():
     shape = list(cases("extended"))[35]
     plan = build_plan(shape["cu_seqlens"], reversed(range(32)))
     roles = list(partition_roles(plan, "C3"))
+    assert list(partition_roles(plan, "C3-send-first-inout")) == roles
     assert [r for r, role in enumerate(roles) if not role[-1]] == [1, 5, 25, 31]
     assert all(role[-1] == 128 for role in partition_roles(plan, "C2"))
     assert sum(role[-1] for role in partition_roles(plan, "C1-3/4-send-first")) == 24 * 96

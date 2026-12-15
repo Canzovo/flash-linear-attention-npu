@@ -18,6 +18,8 @@ def partition_roles(plan, strategy):
     """Return the actual number of local summary chunks, entries and exits per logical rank."""
     if plan.layout != "contiguous":
         raise ValueError("expected contiguous scan measurements")
+    if strategy == "C3-send-first-inout":
+        strategy = "C3"
     cut = re.fullmatch(r"C1-([0-4])/4(?:-send-first)?", strategy)
     if cut is None and strategy not in ("C0", "C2", "C3"):
         raise ValueError("unknown benchmark strategy")

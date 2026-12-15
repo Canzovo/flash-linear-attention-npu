@@ -59,8 +59,8 @@ class Bridge:
         self.rank_to_pe = tuple(range(world)) if rank_to_pe is None else tuple(rank_to_pe)
         if sorted(self.rank_to_pe) != list(range(world)):
             raise ValueError("invalid SHMEM PE mapping")
-        if send_first and scan != 3:
-            raise ValueError("send-first requires C1")
+        if send_first and scan not in (1, 3):
+            raise ValueError("send-first requires C1 or C3")
         self.send_first = send_first
         self.cut = cut
         self.hosts_by_pe = tuple(hosts_by_pe) if hosts_by_pe is not None else None
@@ -106,7 +106,7 @@ class Bridge:
             # outgoing segments first. Store the effective mode with its device plan.
             cut = 0 if self.policy and scan == 3 else self.cut
             send_first = (scan == 3) if self.policy else self.send_first
-            order = cut_order(plan, self.rank, send_first)
+            order = cut_order(plan, self.rank, send_first, require_incoming=scan == 1)
             for i in order:
                 seg = part.segments[i]
                 chain = plan.chains[seg.seq]
@@ -122,7 +122,7 @@ class Bridge:
             elif scan == 2:
                 data.extend(tree_links(plan, self.rank, levels=self.tree_depth))
             elif scan:
-                data.extend(scan_links(plan, self.rank))
+                data.extend(scan_links(plan, self.rank, order=order))
             meta = torch.tensor(data, dtype=torch.int32, device=device)
             cached = self.cache[key] = (scan, meta, cut, send_first)
         self.last_scan, meta, self.last_cut, self.last_send_first = cached
@@ -167,7 +167,7 @@ def main():
     strategy.add_argument("--tree", action="store_const", dest="scan", const=2)
     strategy.add_argument("--cut", type=int, choices=range(5), help="Fixed prefix in quarters")
     strategy.add_argument("--policy", type=Path, help="Offline C2/C3 calibration for this benchmark build")
-    parser.add_argument("--send-first", action="store_true", help="C1 independent outgoing segment first")
+    parser.add_argument("--send-first", action="store_true", help="C1/C3 independent outgoing segment first")
     parser.add_argument("--hosts-by-pe", type=int, nargs="+",
                         help="Physical host index of each SHMEM PE in launcher order")
     parser.add_argument("--gate", choices=("G0", "G6"), default="G0")

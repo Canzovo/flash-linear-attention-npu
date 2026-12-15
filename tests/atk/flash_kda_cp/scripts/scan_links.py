@@ -4,11 +4,15 @@
 LEVELS = 7
 
 
-def scan_links(plan, rank):
+def scan_links(plan, rank, *, order=None):
     if plan.layout != "contiguous":
         raise ValueError("doubling requires one logical slot per rank")
     peers = []
-    for segment in plan.partitions[rank].segments:
+    # Each descriptor owns a left/right table. Only reorder descriptors,
+    # retaining each chain's logical slot and exclusive Shift endpoints.
+    segments = plan.partitions[rank].segments
+    for i in (range(len(segments)) if order is None else order):
+        segment = segments[i]
         chain = plan.chains[segment.seq]
         position = segment.slot - chain[0].slot
         # The final segment only needs its entry. It does not send a summary.
@@ -105,13 +109,18 @@ def fixed_cuts(plan, rank, quarter):
     return cuts
 
 
-def cut_order(plan, rank, send_first=False):
+def cut_order(plan, rank, send_first=False, *, require_incoming=False):
     """Return local indices only. Preserve logical peers, positions and channels."""
     part = plan.partitions[rank]
     order = list(range(len(part.segments)))
     if send_first:
         if plan.layout != "contiguous":
             raise ValueError("send-first requires contiguous partitions")
+        # C3 waits for Shift acknowledgements. Without an incoming entry
+        # to wait for, keep independent work ahead of that potential stall.
+        first = part.segments[0]
+        if require_incoming and first == plan.chains[first.seq][0]:
+            return order
         # Only the final local sequence can continue on the next rank.
         # When distinct from the first, it starts here with zero H.
         # Issue that independent segment before waiting for an entry.

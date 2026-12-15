@@ -6,6 +6,36 @@ from scan_links import LEVELS, cut_order, scan_links
 
 
 class DoublingTest(unittest.TestCase):
+    def test_outgoing_first_reorders_complete_peer_tables(self):
+        for world in (2, 4, 8, 16, 32, 64, 128):
+            n = world * 2048
+            for mapping in (tuple(range(world)), tuple(reversed(range(world)))):
+                for edges in ((0, n), (0, n // 16, 3 * n // 16, 13 * n // 16, n),
+                              (0, 65, 512, 1024, n - 1, n)):
+                    plan = build_plan(edges, mapping)
+                    for rank, part in enumerate(plan.partitions):
+                        original = scan_links(plan, rank)
+                        order = cut_order(plan, rank, True, require_incoming=True)
+                        changed = scan_links(plan, rank, order=order)
+                        incoming = part.segments[0] != plan.chains[part.segments[0].seq][0]
+                        self.assertEqual(order, cut_order(plan, rank, incoming))
+                        width = 2 * LEVELS
+                        self.assertEqual(len(changed), width * len(part.segments))
+                        for pos, i in enumerate(order):
+                            self.assertEqual(changed[pos * width:(pos + 1) * width],
+                                             original[i * width:(i + 1) * width])
+                        if order[0]:
+                            outgoing = part.segments[order[0]]
+                            self.assertEqual(outgoing, plan.chains[outgoing.seq][0])
+                            self.assertGreater(len(plan.chains[outgoing.seq]), 1)
+
+    def test_outgoing_only_and_intersection(self):
+        plan = build_plan((0, 512, 1536, 6656, 8192), reversed(range(8)))
+        self.assertEqual(cut_order(plan, 0, True), [1, 0])
+        self.assertEqual(cut_order(plan, 0, True, require_incoming=True), [0, 1])
+        for rank in (1, 6):
+            self.assertEqual(cut_order(plan, rank, True, require_incoming=True), [1, 0])
+
     def test_exclusive_order(self):
         for world in range(2, 129):
             n = 100 * world

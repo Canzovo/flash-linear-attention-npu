@@ -6,7 +6,7 @@ import json
 import pytest
 
 from matrix import cases
-from suite_report import audit_batch, collect, write_csv
+from suite_report import audit_batch, collect, strategy, write_csv
 
 
 def fixture(directory, defect=None):
@@ -51,6 +51,14 @@ def fixture(directory, defect=None):
 
 def batches(root):
     return list(audit_batch(root, "main", list(cases("main")), csv.writer(io.StringIO())))
+
+
+def test_doubling_segment_order():
+    assert strategy({"scan": 1}) == "C3"
+    assert strategy({"scan": 1, "send_first": True}) == "C3-send-first-inout"
+    for invalid in ({"scan": 0}, {"scan": 2}, {"scan": 1, "cut": 0}):
+        with pytest.raises(ValueError):
+            strategy(dict(invalid, send_first=True))
 
 
 def test_max_rank_then_median(tmp_path):
