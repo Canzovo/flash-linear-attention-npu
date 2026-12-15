@@ -3,6 +3,9 @@
 #include <cstdint>
 namespace KdaPrepare::Arch22 {
 constexpr uint32_t Rows=64, Dim=128;
+#ifdef FLA_CP_OVERLAP
+constexpr uint32_t ScoreEarlyBase=12; // Both lanes, one flag per GM slot.
+#endif
 constexpr uint32_t RhsReadyBase=8; // Two generation flags, shared AIC/AIV.
 constexpr uint32_t LowerChoiceReadyBase=10; // Early classification, before FP32 leaf solve.
 // Two independent value-head lanes in each generation; two GM generations.

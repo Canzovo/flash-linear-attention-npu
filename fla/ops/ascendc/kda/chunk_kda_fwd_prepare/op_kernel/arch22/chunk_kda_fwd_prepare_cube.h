@@ -41,16 +41,19 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
         p.dilationFilterW=1;p.dilationFilterH=1;p.enTranspose=true;
         LoadData(dst,src,p);
     }
-    __aicore__ inline void Scores(uint32_t lane) {
+    __aicore__ inline void ScoreInputs(uint32_t lane,uint32_t padded) {
         WaitFlag<HardEvent::MTE1_MTE2>(laneFree_[lane]);
-        uint64_t base=GmLane(core_,slot_,lane);auto payload=Gm<bfloat16_t>(a_.workspace+base);
-        PublishCache(payload);uint32_t bands=(w_.rows+15)/16,padded=bands*16;
+        auto payload=Gm<bfloat16_t>(a_.workspace+GmLane(core_,slot_,lane));
+        PublishCache(payload);
         CopyNz(L1(lane),payload,padded,128);
         CopyNz(L1(lane,0x4000),payload[8192],padded,128);
-        for(uint32_t s=0;s<bands;++s)
+    }
+    __aicore__ inline void Scores(uint32_t lane,uint32_t begin,uint32_t end) {
+        uint64_t base=GmLane(core_,slot_,lane);auto payload=Gm<bfloat16_t>(a_.workspace+base);
+        for(uint32_t s=begin;s<end;++s)
             CopyNz(L1(lane,MinusOffset(s)),payload[MinusOffset(s)/2],16*(s+1),128,16*(s+1));
         CopiesReady();auto A=la_.Get<bfloat16_t>(),B=lb_.Get<bfloat16_t>();auto C=lc_.Get<float>();
-        for(uint32_t s=0;s<bands;++s) {
+        for(uint32_t s=begin;s<end;++s) {
             WaitFlag<HardEvent::M_MTE1>(abFree_[0]);
             LoadData2DParams q{};q.repeatTimes=8;q.srcStride=4;
             LoadData(A,L1(lane)[s*256],q);LoadData(A[2048],L1(lane,0x4000)[s*256],q);
@@ -413,9 +416,26 @@ public:
             uint64_t workJob=job;
             if constexpr(Norm!=0 && Gate!=0)workJob=RotateWork(a_.tiling,job,core_,generation);
             slot_=generation&1;w_=Describe(a_,workJob);
+            const uint32_t bands=(w_.rows+15)/16;
+            bool early=false;
+#ifdef FLA_CP_OVERLAP
+            // Each lane acquires L1 once. The two K- ranges and Raw
+            // destinations are disjoint. Q+ and K+ stay live for both.
+            early=w_.rows==64 && w_.active[1];
+            if(early) {
+                CrossCoreWaitFlag<0x2,PIPE_MTE2>(ScoreEarlyBase+slot_);
+                for(uint32_t lane=0;lane<2;++lane) {
+                    ScoreInputs(lane,64);
+                    Scores(lane,0,2);
+                }
+            }
+#endif
             CrossCoreWaitFlag<0x2,PIPE_MTE2>(slot_);
             if(w_.rows) {
-                for(uint32_t lane=0;lane<2;++lane)if(w_.active[lane])Scores(lane);
+                for(uint32_t lane=0;lane<2;++lane)if(w_.active[lane]) {
+                    if(!early)ScoreInputs(lane,bands*16);
+                    Scores(lane,early?2:0,bands);
+                }
                 // Both lane score leases end before RHS reuses their L1 bytes.
                 SetFlag<HardEvent::MTE1_MTE2>(scoreReleased_);
             }
