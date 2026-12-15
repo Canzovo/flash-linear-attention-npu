@@ -341,6 +341,7 @@ def test_family_segment_roles():
     for seg, prefix in ((first, 0), (middle, 192), (last, 0)):
         cut = family_wave(plan, seg, family("C1", 3), 64, 0)
         assert cut.summary_tiles == prefix
+        assert cut.helper_suffix == (3968, 0, 4096)[seg.rank]
         assert cut.prepare_tiles == 16 * (seg.chunks + prefix)
     with pytest.raises(ValueError):
         family_wave(plan, first, family(), 64, 1)

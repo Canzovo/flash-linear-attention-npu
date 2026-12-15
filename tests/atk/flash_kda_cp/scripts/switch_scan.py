@@ -71,7 +71,7 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("main", "extended"), required=True)
+    parser.add_argument("--suite", choices=("main", "16k", "extended", "extended-16k"), required=True)
     parser.add_argument("--hosts-by-pe", nargs="+", type=int, required=True)
     parser.add_argument("--family", action="store_true", help="Include C1 cuts with TEST_CP_FAMILY=1")
     run(parser.parse_args())

@@ -129,6 +129,12 @@ python "$scripts/family_calibrate.py" --library "$KDA_BRIDGE" --suite main --hos
 
 `--family` 的切换检查覆盖 main 和 extended。生成器要求该 CP 的形状完整、两组输入均有全体 Rank 的切换记录。表内仅允许连续分区，C1 仅自动选择零切点且独立发送段优先。策略、复用和拒绝条件见设计文档。切换指纹检查只用于回归。
 
+### 零切点窗口的验证
+
+- 共享构建以 `--cut 0 --send-first` 调用 C1。主表用 `--suite main`，每卡 16K 用 `--suite 16k`。在同一会话检查不同策略的缓存复用时，`switch_scan.py --family` 也接受 `16k` 和 `extended-16k`，主机映射仍需与 Rank 顺序相符。
+- 用 `scan_cache_check.py --reverse --all-gates --cut 0` 检查 128 块主区、160 块物理容量附近以及长段非对齐尾块。用同一配置的原版检查复访指纹。要验证 C3，去掉两端的切点参数。不同数学路径间的指纹差异另记，不能用同策略复访代替双标杆。
+- `direct_wave.project` 的输入是连续切分计划、HV、标定的微秒代价和有向 PE 对的交接时间。以每批 16 头推进，返回逐 Rank 的结束时间、等待总时间、回执等待和首批等待。用 `cache_tiles=128, window_helpers=False` 表示原版。默认按共享构建的物理容量切分。它不读取张量，也不发射算子。
+
 ### 多卡配对采集
 
 每个 Rank 单独设置 `RANK`、`LOCAL_RANK`、`WORLD_SIZE`、`MASTER_ADDR`、`MASTER_PORT` 和 SHMEM 的 `BOOTSTRAP`，各 Rank 在同一结果目录下写入不同文件。以下示例要求已经启动完整的 128 个进程，且每个进程绑定不同的物理卡。扩展表 CP128 的下标为 54 至 71，可按头数分成每批 6 例。主表 CP2、CP4、CP8 分别取 0～17、18～35、36～53，改用 `--suite main`。

@@ -199,6 +199,17 @@ def prepare_suffix(tokens, segments, cache_tiles=128):
     return tokens // (4 * 128) * 128
 
 
+def direct_windows(tokens, cache_tiles=160, *, window_helpers=True):
+    """Yield (tokens, helper tokens) for zero-cut C1, including the old control."""
+    if tokens <= 0 or cache_tiles not in (128, 160) or (not window_helpers and cache_tiles != 128):
+        raise ValueError("unsupported direct window")
+    width = cache_tiles * 64
+    for start in range(0, tokens, width):
+        span = min(width, tokens - start)
+        assist = (window_helpers or tokens <= width) and span % 128 == 0
+        yield span, span // 512 * 128 if assist else 0
+
+
 def prepare_front(tokens, segments, cache_tiles=128):
     """Next head's prefix can use the retired portion of its predecessor's cache."""
     if not prepare_suffix(tokens, segments, cache_tiles):
@@ -238,7 +249,9 @@ def family_wave(plan, segment, variant, heads, start):
     if cut:
         interior = segment not in (chain[0], chain[-1])
         summary = count * variant.quarter // 4 if interior else 0
-        suffix = prepare_suffix(size, 1)
+        # A nonzero prefix must survive until replay. A zero cut owns
+        # the entire bank and counts assistance across all windows.
+        suffix = prepare_suffix(size, 1) if summary else sum(n for _, n in direct_windows(size))
         if count > 128:
             blocks = summary * active
     else:

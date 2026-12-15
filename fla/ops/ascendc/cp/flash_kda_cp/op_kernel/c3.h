@@ -1331,15 +1331,23 @@ __aicore__ inline void CutTransfer(__gm__ ScanGroup& group, GM_ADDR zero, Segmen
     }
 }
 
+// A zero cut never replays the prefix. Its batches can therefore use
+// the full physical cache, including the normally reserved prefix bank.
+#ifdef FLA_CP_FAMILY
+constexpr int DIRECT_TOKENS = TileCache<CACHE_TILES>::Capacity * BT;
+#else
+constexpr int DIRECT_TOKENS = CACHE_TILES * BT;
+#endif
+
 // The host chooses one immutable cut per segment. Only a nonempty
 // prefix is summarized. Preserve its original entry for the final pass.
 template<uint32_t Gate>
 __aicore__ inline void RunCut(__gm__ ScanGroup& group, __gm__ Summary& seed, const Inputs& inputs, Segment seg,
                               int h, int n, int heads, GM_ADDR output, int ticket, int tiles, const PrepareJoin* join,
-                              const PrepareJoin* next = nullptr)
+                              const PrepareJoin* next = nullptr, bool continued = false, bool more = false)
 {
     const int len = seg.stop - seg.start;
-    const int capacity = CACHE_TILES * BT;
+    const int capacity = tiles ? CACHE_TILES * BT : DIRECT_TOKENS;
     const bool resident = len <= capacity;
     constexpr bool allowWhole = TEST_CUT_PARTS == 2 && EARLY_WEIGHTS;
     const bool whole = allowWhole && tiles > 0 && tiles == (len + BT - 1) / BT;
@@ -1380,7 +1388,7 @@ __aicore__ inline void RunCut(__gm__ ScanGroup& group, __gm__ Summary& seed, con
         if (!resident) {
             PrepareBatch<Gate>(group, inputs, h, index + start, span);
         }
-        if (start == prefix) {
+        if (start == prefix && !continued) {
             if ASCEND_IS_AIV {
                 CutTransfer(group, Bytes(seed.b), seg, ticket, true);
             }
@@ -1393,14 +1401,14 @@ __aicore__ inline void RunCut(__gm__ ScanGroup& group, __gm__ Summary& seed, con
             }
         }
         Finish(group, dst + start * heads * K * 2, heads * K, span, (span + BT - 1) / BT,
-               start + span < len || seg.to >= 0, resident ? tiles : 0, prefix ? nullptr : next,
+               start + span < len || more || seg.to >= 0, resident ? tiles : 0, prefix ? nullptr : next,
                TEST_CUT_PARTS ? join : nullptr);
     }
     if ASCEND_IS_AIV {
         const int lane = GetSubBlockIdx();
         int offset = lane * STATE_BYTES / 2;
         auto state = Bytes(group.left.b) + offset;
-        if (!whole) {
+        if (!whole && !more) {
             CutTransfer(group, Bytes(seed.b), seg, ticket, false);
         }
         // The outgoing state is acknowledged before its local slot is reused.
@@ -1487,45 +1495,49 @@ __aicore__ inline void PrepareSuffix(__gm__ ScanGroup* workers, __gm__ PrepHelpe
 // One local ready/done handshake per eligible segment. A peer cannot
 // advance twice without the other peer observing the intermediate sign.
 // The independent remote H channel always uses the positive head ticket.
-__aicore__ inline int LocalTail(int len)
+__aicore__ inline int LocalTail(int len, bool direct)
 {
-    return len <= CACHE_TILES * BT && len % (2 * BT) == 0 ? len / (8 * BT) * (2 * BT) : 0;
+    return len <= (direct ? DIRECT_TOKENS : CACHE_TILES * BT) && len % (2 * BT) == 0 ? len / (8 * BT) * (2 * BT) : 0;
 }
 
 template<uint32_t Gate>
 __aicore__ inline void AssistParts(__gm__ ScanGroup* workers, __gm__ PrepHelper& helper,
                                     const Inputs& inputs, int base, int groups, int epoch,
-                                    const __gm__ View& view)
+                                    const __gm__ View& view, const __gm__ int32_t* cuts)
 {
     const int n = view.tokens, heads = view.heads;
     for (int wave = base; wave < heads; wave += groups) {
         int sign = 1;
         for (int i = 0; i < view.segments; ++i) {
             const auto& part = view.parts[i];
-            const int len = part.stop - part.start;
-            const int suffix = LocalTail(len);
-            if (!suffix) {
-                continue;
+            const bool direct = DIRECT_TOKENS > CACHE_TILES * BT && cuts[i] == 0;
+            const int width = direct ? DIRECT_TOKENS : part.stop - part.start;
+            for (int pos = part.start; pos < part.stop; pos += width) {
+                const int len = part.stop - pos < width ? part.stop - pos : width;
+                const int suffix = LocalTail(len, direct);
+                if (!suffix) {
+                    continue;
+                }
+                const int prefix = len - suffix;
+                for (int s = 0; s < FANOUT && wave + s < heads; ++s) {
+                    const int h = wave + s;
+                    const int ticket = sign * ((epoch - 1) * 128 + h + 1);
+                    auto& group = workers[base + s];
+                    if ASCEND_IS_AIV {
+                        LocalWait(helper.ready[s][GetSubBlockIdx()], ticket, group);
+                        CrossCoreSetFlag<2, PIPE_MTE3>(0);
+                    }
+                    if ASCEND_IS_AIC {
+                        CrossCoreWaitFlag<2, PIPE_MTE2>(0);
+                    }
+                    PrepareBatch<Gate>(group, inputs, h, h * n + pos + prefix, suffix, prefix / BT, Bytes(helper.prepare));
+                    if ASCEND_IS_AIV {
+                        // Prepare drains W/U Fixpipe and both lanes' stores.
+                        LocalSignal(helper.done[s][GetSubBlockIdx()], ticket);
+                    }
+                }
+                sign = -sign;
             }
-            const int prefix = len - suffix;
-            for (int s = 0; s < FANOUT && wave + s < heads; ++s) {
-                const int h = wave + s;
-                const int ticket = sign * ((epoch - 1) * 128 + h + 1);
-                auto& group = workers[base + s];
-                if ASCEND_IS_AIV {
-                    LocalWait(helper.ready[s][GetSubBlockIdx()], ticket, group);
-                    CrossCoreSetFlag<2, PIPE_MTE3>(0);
-                }
-                if ASCEND_IS_AIC {
-                    CrossCoreWaitFlag<2, PIPE_MTE2>(0);
-                }
-                PrepareBatch<Gate>(group, inputs, h, h * n + part.start + prefix, suffix, prefix / BT, Bytes(helper.prepare));
-                if ASCEND_IS_AIV {
-                    // Prepare drains W/U Fixpipe and both lanes' stores.
-                    LocalSignal(helper.done[s][GetSubBlockIdx()], ticket);
-                }
-            }
-            sign = -sign;
         }
     }
 }
@@ -1587,7 +1599,8 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
     auto& seed = seeds[0];
     auto* helpers = reinterpret_cast<__gm__ PrepHelper*>(seeds + 1);
     int suffix = 0, front = 0, extent = n;
-    const bool splitParts = TEST_CUT_PARTS && Cut && Helpers > 0 && groups == TEST_GROUPS && view.segments > 1;
+    const bool splitParts = TEST_CUT_PARTS && Cut && Helpers > 0 && groups == TEST_GROUPS &&
+                            (view.segments > 1 || (DIRECT_TOKENS > CACHE_TILES * BT && n > CACHE_TILES * BT));
     if constexpr (Helpers > 0) {
         static_assert(Helpers * FANOUT == TEST_GROUPS);
         if (groups == TEST_GROUPS && view.segments == 1 && view.parts[0].start == 0 &&
@@ -1626,7 +1639,8 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
         if (worker >= groups) {
             if (splitParts) {
                 const int index = worker - groups;
-                AssistParts<Gate>(workers, helpers[index], inputs, index * FANOUT, groups, epoch, view);
+                AssistParts<Gate>(workers, helpers[index], inputs, index * FANOUT, groups, epoch, view,
+                                  reinterpret_cast<__gm__ int32_t*>(meta + sizeof(View)));
             } else if (suffix) {
                 const int index = worker - groups;
                 PrepareSuffix<Gate>(workers, helpers[index], inputs, index * FANOUT, groups,
@@ -1646,21 +1660,27 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             if constexpr (Cut) {
                 const auto cuts = reinterpret_cast<__gm__ int32_t*>(meta + sizeof(View));
 #if TEST_CUT_PARTS
-                const int tail = splitParts ? LocalTail(len) : suffix;
-                const int stamp = sign * ticket;
-                PrepareJoin join{tail ? helpers + worker / FANOUT : nullptr,
-                                 worker % FANOUT, stamp, (len - tail) / BT};
-                if (tail) {
-                    // PreparePrefix indexes heads using the segment length.
-                    // Adjust to the physical head stride and local origin.
-                    PreparePrefix<Gate>(group, helpers[worker / FANOUT], inputs,
-                                        worker % FANOUT, stamp, h, len, tail, h >= groups ? front : 0,
-                                        h * (n - len) + seg.start);
-                    sign = -sign;
+                const bool direct = DIRECT_TOKENS > CACHE_TILES * BT && splitParts && cuts[i] == 0;
+                const int width = direct ? DIRECT_TOKENS : len;
+                for (int pos = seg.start; pos < seg.stop; pos += width) {
+                    const int span = seg.stop - pos < width ? seg.stop - pos : width;
+                    const int tail = splitParts ? LocalTail(span, direct) : suffix;
+                    const int stamp = sign * ticket;
+                    PrepareJoin join{tail ? helpers + worker / FANOUT : nullptr,
+                                     worker % FANOUT, stamp, (span - tail) / BT};
+                    if (tail) {
+                        PreparePrefix<Gate>(group, helpers[worker / FANOUT], inputs, worker % FANOUT, stamp,
+                                            h, span, tail, h >= groups ? front : 0, h * (n - span) + pos);
+                        sign = -sign;
+                    }
+                    PrepareJoin next{join.helper, join.slot, ticket + groups, front / BT};
+                    // Only real segment boundaries exchange H. Intermediate
+                    // windows retain the preceding FP32 state in left.b.
+                    Segment window{pos, pos + span, seg.from, seg.to, seg.part};
+                    RunCut<Gate>(group, seed, inputs, window, h, n, heads, output, ticket, cuts[i],
+                                 tail ? &join : nullptr, front && h + groups < heads ? &next : nullptr,
+                                 pos != seg.start, pos + span < seg.stop);
                 }
-                PrepareJoin next{join.helper, join.slot, ticket + groups, front / BT};
-                RunCut<Gate>(group, seed, inputs, seg, h, n, heads, output, ticket, cuts[i],
-                             tail ? &join : nullptr, front && h + groups < heads ? &next : nullptr);
 #else
                 PrepareJoin join{suffix ? helpers + worker / FANOUT : nullptr,
                                  worker % FANOUT, ticket, (n - suffix) / BT};
