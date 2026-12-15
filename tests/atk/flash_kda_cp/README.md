@@ -171,7 +171,7 @@ python "$scripts/fused_pipes.py" "$OUT" "$WORLD_SIZE" "$OUT/fused_pipes.csv.gz"
 
 ## 长段缓存验证
 
-已有的 C2/C3 双缓冲构建在段长超过 128 块时保留首批 Prepare 结果。全局分段和有效行数决定是否需要备用区。C1 仍按实际切点回放。用 `scan_cache_check.py --reverse --all-gates` 检查缓存边界和重复访问，覆盖 8192 附近、备用区第一次写满的 10240 附近及后续回绕。对比两次运行时使用同一版本的检查脚本。
+C2/C3 双缓冲构建在段长超过 128 块时保留首批和备用区中的末批 Prepare 结果。16 个主组全部参与、本卡单段且长度达到 10240 时，协作组分担首批的最后 48 块。`test_prefix_cache.py` 在 CPU 上回放主区和备用区的槽位，覆盖多次回绕和部分尾块。C1 仍按实际切点回放。用 `scan_cache_check.py --reverse --all-gates` 检查缓存边界和重复访问，覆盖 8192 附近、备用区第一次写满的 10240 附近及后续回绕。对比两次运行时使用同一版本的检查脚本。
 
 16K 每个 CP 各六例。使用配对脚本的 `--suite extended-16k` 配合 `--select`，CP16 的索引为 0～5，CP32 为 6～11，CP64 为 12～17，CP128 为 18～23。启动时使用完整的对应卡组。用 `suite_report.py` 指定同名 suite 和实际运行的 `--worlds`，即可独立汇总。CP128 不足 128 卡时不可代测。
 
@@ -197,7 +197,7 @@ python -u "$scripts/scan_cache_check.py" --reverse --all-gates --cut 3 >"rank$RA
 python "$scripts/scan_cache_check.py" --world 4 --reverse --all-gates --cut 3 --compare "$control" "$candidate"
 ```
 
-每个 PE 用 17 种长度和两种分段方式运行七种门控，然后逆序再次访问。每次重新创建输入并检查输入未被修改、输出有限、重复调用稳定。计入计划缓存的是边界、设备、头数、映射和切点等元数据。不同的门控数值继续使用相同的 Safe Gate 模式，不影响计划。检查器拒绝混用 C1 与 C3 记录，或对比两个不同切点。
+每个 PE 用 23 种长度和两种分段方式运行七种门控，然后逆序再次访问。每次重新创建输入并检查输入未被修改、输出有限、重复调用稳定。计入计划缓存的是边界、设备、头数、映射和切点等元数据。不同的门控数值继续使用相同的 Safe Gate 模式，不影响计划。检查器拒绝混用 C1 与 C3 记录，或对比两个不同切点。
 
 ## Zigzag 设备检查
 

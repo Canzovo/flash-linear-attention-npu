@@ -41,7 +41,7 @@ constexpr bool OVERLAP_SCAN = true;
 constexpr bool OVERLAP_SCAN = false;
 #endif
 
-// The side buffer holds only the prefix of an odd wave. A summary consumes
+// The side buffer holds an odd wave prefix or a long segment tail. A summary consumes
 // logical tiles in order even when the physical slot wraps back to the main bank.
 __aicore__ inline int CacheIndex(int tile, int alternate, int offset = 0)
 {
@@ -1321,9 +1321,10 @@ __aicore__ inline void RunCut(__gm__ ScanGroup& group, __gm__ Summary& seed, con
 template<uint32_t Gate>
 __aicore__ inline void PrepareSuffix(__gm__ ScanGroup* workers, __gm__ PrepHelper& helper,
                                      const Inputs& inputs, int base, int groups, int epoch,
-                                     int n, int heads, int suffix, int front)
+                                     int n, int heads, int suffix, int front, int extent)
 {
-    const int prefix = n - suffix;
+    // n is the physical head stride. Only the first extent tokens are shared.
+    const int prefix = extent - suffix;
     for (int wave = base; wave < heads; wave += groups) {
         if (wave >= groups && front) {
 #ifdef FLA_CP_OVERLAP_SCAN
@@ -1485,7 +1486,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
     auto* seeds = reinterpret_cast<__gm__ Summary*>(workers + TEST_GROUPS);
     auto& seed = seeds[0];
     auto* helpers = reinterpret_cast<__gm__ PrepHelper*>(seeds + 1);
-    int suffix = 0, front = 0;
+    int suffix = 0, front = 0, extent = n;
     const bool splitParts = TEST_CUT_PARTS && Cut && Helpers > 0 && groups == TEST_GROUPS && view.segments > 1;
     if constexpr (Helpers > 0) {
         static_assert(Helpers * FANOUT == TEST_GROUPS);
@@ -1510,13 +1511,26 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                 }
             }
         }
+#ifdef FLA_CP_OVERLAP_SCAN
+        if constexpr (!Cut) {
+            // Both banks are free on entry to a long segment. The helper
+            // prepares the end of this first contiguous span during the scan.
+            constexpr int full = TileCache<CACHE_TILES>::Capacity * BT;
+            if (groups == TEST_GROUPS && view.segments == 1 && view.parts[0].start == 0 &&
+                view.parts[0].stop == n && n >= full) {
+                extent = full;
+                suffix = 48 * BT;
+            }
+        }
+#endif
         if (worker >= groups) {
             if (splitParts) {
                 const int index = worker - groups;
                 AssistParts<Gate>(workers, helpers[index], inputs, index * FANOUT, groups, epoch, view);
             } else if (suffix) {
                 const int index = worker - groups;
-                PrepareSuffix<Gate>(workers, helpers[index], inputs, index * FANOUT, groups, epoch, n, heads, suffix, front);
+                PrepareSuffix<Gate>(workers, helpers[index], inputs, index * FANOUT, groups,
+                                    epoch, n, heads, suffix, front, extent);
             }
             return;
         }
@@ -1573,18 +1587,38 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             for (int pass = summarize ? 0 : 1; pass <= 1; ++pass) {
                 for (int start = 0, span = 0; start < len; start += (spare ? span : capacity)) {
                     const bool stream = spare != 0 && pass == 0 && start != 0;
-                    const int limit = stream ? spare : capacity;
+#ifdef FLA_CP_OVERLAP_SCAN
+                    // Signal the helper once. A segment filling both banks
+                    // exactly also replays the first batch at its full extent.
+                    const bool assisted = start == 0 && suffix && (pass == 0 || !summarize);
+                    const int limit = (assisted || (start == 0 && suffix && len == extent)) ? extent :
+                                      (stream ? spare : capacity);
+#else
+                    const int assisted = suffix;
+                    const int limit = capacity;
+#endif
                     span = len - start < limit ? len - start : limit;
                     const int count = (span + BT - 1) / BT;
                     // Prepare never reads H. A terminal rank without a summary
                     // still prepares its own first batch before receiving H.
-                    if (pass == 0 || !summarize || (len > capacity && (spare == 0 || start != 0))) {
-                        if (suffix) {
+                    int fresh = span;
+                    int offset = stream ? CACHE_TILES : 0;
+                    if constexpr (spare > 0) {
+                        // The final summary batch is still in the spare bank. Put
+                        // its missing prefix directly before it for one Finish.
+                        if (pass && summarize && start && start + span == len) {
+                            fresh = (span - 1) / spare * spare;
+                            offset = (capacity - fresh) / BT;
+                        }
+                    }
+                    if (pass == 0 || !summarize || (len > capacity && (spare == 0 || (start && fresh)))) {
+                        if (assisted) {
                             PreparePrefix<Gate>(group, helpers[worker / FANOUT], inputs,
-                                                worker % FANOUT, ticket, h, n, suffix, h >= groups ? front : 0);
+                                                worker % FANOUT, ticket, h, extent, suffix, h >= groups ? front : 0,
+                                                h * (n - extent));
                         } else {
-                            PrepareBatch<Gate>(group, inputs, h, h * n + seg.start + start, span,
-                                               stream ? CACHE_TILES : 0, spare ? Bytes(group.cache.prepare) : nullptr);
+                            PrepareBatch<Gate>(group, inputs, h, h * n + seg.start + start, fresh,
+                                               offset, spare ? Bytes(group.cache.prepare) : nullptr);
                         }
                     }
                     if (pass == 1 && start == 0) {
@@ -1597,19 +1631,20 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                             Prefix(group, Bytes(seed.b), links[i], seg, ticket);
                         }
                     }
-                    PrepareJoin join{suffix ? helpers + worker / FANOUT : nullptr, worker % FANOUT, ticket, (n - suffix) / BT};
+                    PrepareJoin join{suffix ? helpers + worker / FANOUT : nullptr,
+                                     worker % FANOUT, ticket, (extent - suffix) / BT};
                     const int alternate = OVERLAP_SCAN && (h / groups) % 2 ? front / BT : 0;
                     if (pass == 0) {
-                        AdvanceSummary(group, seed, start, count, span, suffix ? &join : nullptr,
+                        AdvanceSummary(group, seed, start, count, span, assisted ? &join : nullptr,
                                        stream ? count : alternate);
                         continue;
                     }
-                    if (!summarize && suffix) {
+                    if (!summarize && assisted) {
                         join.Wait(group);
                     }
                     auto dst = output + ((seg.start + start) * heads + h) * K * 2;
 #ifdef FLA_CP_OVERLAP_SCAN
-                    Finish(group, dst, heads * K, span, count, start + span < len, 0,
+                    Finish(group, dst, heads * K, span, count, start + span < len, offset,
                            nullptr, nullptr, alternate);
 #else
                     PrepareJoin next{join.helper, join.slot, h + groups < heads ? ticket + groups : 0, front / BT};
