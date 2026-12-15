@@ -39,6 +39,12 @@ def strategy(row):
     stream = row.get("stream_heads", False)
     if type(stream) is not bool or (stream and (scan != 3 or cut != 0 or not send_first or local_first or pair_heads)):
         raise ValueError("invalid dedicated producer strategy")
+    columns = row.get("column_heads", False)
+    if type(columns) is not bool or (columns and (scan != 3 or cut != 0 or not send_first or local_first or
+                                                pair_heads or stream)):
+        raise ValueError("invalid split-column strategy")
+    if columns:
+        return "C1-0/4-send-first-columns"
     if stream:
         return "C1-0/4-send-first-stream"
     if local_first or pair_heads:

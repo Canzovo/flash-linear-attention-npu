@@ -58,8 +58,10 @@ def join(rows, calls, rank):
     return matched
 
 
-def scan_sequence(rows, windows, stream_cases=()):
+def scan_sequence(rows, windows, stream_cases=(), column_cases=()):
     """Match ordered scan launches without assigning times to baseline kernels."""
+    if set(column_cases).intersection(stream_cases):
+        raise ValueError("conflicting kernel selection")
     scans = [r for r in rows if "KdaC" in r["Op Name"]]
     calls = [w for w in windows if w["variant"] == "fused"]
     if not calls or len(scans) != len(calls):
@@ -69,7 +71,8 @@ def scan_sequence(rows, windows, stream_cases=()):
     last = None
     for task, w in zip(scans, calls):
         start = positive(task["Task Start Time(us)"])
-        expected = "KdaCpStream" if stream_cases and w["index"] in stream_cases else "KdaCpScan"
+        expected = ("KdaCpColumns" if column_cases and w["index"] in column_cases else
+                    "KdaCpStream" if stream_cases and w["index"] in stream_cases else "KdaCpScan")
         if last == start or task["Task Type"] != "MIX_AIC" or expected not in task["Op Name"]:
             raise ValueError("ambiguous or invalid scan task")
         last = start
@@ -93,7 +96,8 @@ def collect_scan(root, world):
         reference = order
         with exactly_one(folder.glob("op_summary_*.csv")).open(encoding="utf-8-sig", newline="") as stream:
             stream_cases = {row["index"] for row in calls if row.get("stream_heads", False)}
-            result.extend(scan_sequence(csv.DictReader(stream), windows, stream_cases))
+            column_cases = {row["index"] for row in calls if row.get("column_heads", False)}
+            result.extend(scan_sequence(csv.DictReader(stream), windows, stream_cases, column_cases))
     return result
 
 

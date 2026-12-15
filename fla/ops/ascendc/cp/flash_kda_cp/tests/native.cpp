@@ -14,7 +14,7 @@ at::Tensor forward(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v
 {
     const auto device = q.device();
     TORCH_CHECK(device.type() == c10::DeviceType::PrivateUse1 && (h == 32 || h == 64 || h == 96)
-                && n > 0 && n <= 16384 && scan >= 1 && scan <= 5, "invalid CP launch");
+                && n > 0 && n <= 16384 && scan >= 1 && scan <= 6, "invalid CP launch");
     auto checked = [&](const at::Tensor& t, at::ScalarType dtype, at::IntArrayRef shape) {
         TORCH_CHECK(t.device() == device && t.is_contiguous() && t.sizes().equals(shape) &&
                     t.scalar_type() == dtype, "invalid CP tensor");

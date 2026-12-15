@@ -213,3 +213,12 @@ def test_stream_requires_direct_table():
         parse_args(flags)
     args = parse_args(flags + ["--direct-table", "direct.csv"])
     assert args.stream_table.name == "stream.csv"
+
+
+def test_column_table_requires_stream_model():
+    flags = ["--column-table", "columns.csv", "--cut", "0", "--hosts-by-pe", "0", "0",
+             "--direct-table", "direct.csv"]
+    with pytest.raises(SystemExit):
+        parse_args(flags)
+    args = parse_args(flags + ["--stream-table", "stream.csv"])
+    assert args.column_table.name == "columns.csv"

@@ -14,12 +14,13 @@ class DirectChoice:
     local_first: bool
     end_us: float
     stream: bool = False
+    columns: bool = False
 
 
 class DirectPolicy:
     """Fit files summarize dense trials only. No lookups by benchmark shape."""
 
-    def __init__(self, table, stream_table=None):
+    def __init__(self, table, stream_table=None, column_table=None):
         with open(table, newline="") as f:
             rows = list(csv.DictReader(f))
         folds = [(int(r["k"]), int(r["excluded_hv"])) for r in rows]
@@ -53,6 +54,29 @@ class DirectPolicy:
             folds = [StreamCost(**{k: float(r[k]) for k in StreamCost.__annotations__}) for r in rows]
             self.stream = StreamCost(**{k: median(getattr(r, k) for r in folds) for k in vars(folds[0])})
 
+        self.columns = None
+        if column_table is not None:
+            if self.stream is None:
+                raise ValueError("column calibration requires both previous models")
+            with open(column_table, newline="") as f:
+                rows = list(csv.DictReader(f))
+            if sorted(int(r["excluded_hv"]) for r in rows) != [32, 64, 96]:
+                raise ValueError("incomplete column calibration")
+            setup, delay = self.costs[1][0].setup, self.costs[2][1]
+            if any(int(r["capacity"]) != 160 or float(r["setup"]) != setup or
+                   float(r["delay"]) != delay for r in rows):
+                raise ValueError("incompatible column calibration")
+            margins = {float(r["overrun_p90"]) for r in rows}
+            if len(margins) != 1 or any(not isfinite(m) or m < 1 for m in margins):
+                raise ValueError("invalid relative overrun calibration")
+            self.column_margin = margins.pop()
+            folds = [WaveCost(setup, float(r["window"]), float(r["prepare"]), float(r["finish"]), 0)
+                     for r in rows]
+            if any(min(c.prepare, c.finish) <= 0 for c in folds):
+                raise ValueError("expected positive per-block costs")
+            self.columns = WaveCost(setup, median(c.segment for c in folds), median(c.prepare for c in folds),
+                                    median(c.finish for c in folds), 0)
+
     def options(self, plan, heads):
         if any(len(chain) != 1 for chain in plan.groups) or plan.layout != "contiguous":
             raise ValueError("expected a single-host contiguous plan")
@@ -74,7 +98,15 @@ class DirectPolicy:
             links = dict.fromkeys(zip(ranks, ranks[1:]), delay)
             elapsed = max(project(plan, heads, costs, links, stream=self.stream).end_us)
             if elapsed <= 0.95 * selected.end_us:
-                return DirectChoice(False, False, elapsed, stream=True)
+                selected = DirectChoice(False, False, elapsed, stream=True)
+            # One worker prepares one head and consumes two half-width
+            # states. Each head owns a cache. Guard all ranks together.
+            if self.columns and all((s.stop - s.start) % 128 == 0 for p in plan.partitions for s in p.segments):
+                elapsed = max(project(plan, heads, self.columns, links, cache_tiles=160).end_us)
+                # Discount the predicted advantage by the held-out P90
+                # error of the column-to-control ratio, shared across plans.
+                if elapsed * self.column_margin <= 0.95 * selected.end_us:
+                    return DirectChoice(False, False, elapsed, columns=True)
         return selected
 
     def _resident(self, plan, heads):

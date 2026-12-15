@@ -60,6 +60,13 @@ extern "C" int kda_stream_tiles()
 }
 #endif
 
+#ifdef FLA_CP_COLUMNS
+extern "C" int kda_column_tiles()
+{
+    return DIRECT_TOKENS / FlashKdaCp::BT;
+}
+#endif
+
 extern "C" int kda_init(int rank, int world, const char* endpoint)
 {
     aclshmemx_init_attr_t attr{};
@@ -119,9 +126,20 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
 {
     if (!arena || !stream || !q || !k || !v || !g || !beta || !aLog || !out || !meta ||
         heads <= 0 || heads > 128 || nextEpoch > 0xffffff || gate > 2 ||
-        scan > 5) {
+        scan > 6) {
         return -1;
     }
+#ifdef FLA_CP_COLUMNS
+    if (scan == 6 && gate == TEST_GATE && (heads == 32 || heads == 64 || heads == 96)) {
+        const auto key = GET_TPL_TILING_KEY(gate, scan, HELPERS);
+        if (key != GET_TPL_TILING_KEY(TEST_GATE, 6, HELPERS)) {
+            return -1;
+        }
+        KdaCpColumns<TEST_GATE><<<TEST_GROUPS + HELPERS, nullptr, stream>>>(
+            ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch++);
+        return 0;
+    }
+#endif
 #ifdef FLA_CP_STREAM
     if (scan == 5 && gate == TEST_GATE && (heads == 32 || heads == 64 || heads == 96)) {
         const auto key = GET_TPL_TILING_KEY(gate, scan, HELPERS);

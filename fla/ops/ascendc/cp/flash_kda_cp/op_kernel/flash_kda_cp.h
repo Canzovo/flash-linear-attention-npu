@@ -18,10 +18,15 @@ struct View {
     Segment parts[MAX_SEGMENTS];
 };
 
+__aicore__ inline void CopyState(GM_ADDR dst, GM_ADDR src, int bytes)
+{
+    aclshmem_putmem_nbi(dst, src, bytes, aclshmem_my_pe());
+    aclshmem_quiet();
+}
+
 __aicore__ inline void CopyHalf(GM_ADDR dst, GM_ADDR src)
 {
-    aclshmem_putmem_nbi(dst, src, STATE_BYTES / 2, aclshmem_my_pe());
-    aclshmem_quiet();
+    CopyState(dst, src, STATE_BYTES / 2);
 }
 
 __aicore__ inline void Transfer(GM_ADDR arena, GM_ADDR state, Segment seg, int ticket, bool receive)

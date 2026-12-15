@@ -383,7 +383,14 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
             MatrixReady();auto p=FixpipeParamsV220(128,w_.rows,m,128,false);p.quantPre=QuantMode_t::F322BF16;
             uint64_t off=Out(a_.tiling,w_,w_.head[lane],a_.tiling.valueHeadNum,128);
             Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.w,off),C,p);
+#ifdef FLA_CP_COLUMNS
+            // Output rows are private until this column's final write.
+            auto up=FixpipeParamsV220(128,w_.rows,m,128*a_.uHeads,false);
+            up.quantPre=QuantMode_t::F322BF16;
+            Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.u,off*a_.uHeads),C[8192],up);
+#else
             Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.u,off),C[8192],p);
+#endif
             SetFlag<HardEvent::FIX_M>(cFree_);
         }
     }

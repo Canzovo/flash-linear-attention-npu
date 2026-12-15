@@ -144,3 +144,16 @@ def test_stream_kernel_name_must_match_the_plan():
     for indices in (set(), {1}, {1, 2}):
         with pytest.raises(ValueError):
             scan_sequence([first, second], windows, indices)
+
+
+def test_column_tasks_must_match_dispatch():
+    task, _ = event(7)
+    task["Op Name"] = "KdaCpColumns"
+    windows = [dict(variant="fused", rank=0, index=3, round=1, duration_us=70)]
+    assert len(scan_sequence([task], windows, column_cases={3})) == 1
+    with pytest.raises(ValueError):
+        scan_sequence([task], windows, stream_cases={3})
+    with pytest.raises(ValueError):
+        scan_sequence([task], windows)
+    with pytest.raises(ValueError):
+        scan_sequence([task], windows, stream_cases={3}, column_cases={3})

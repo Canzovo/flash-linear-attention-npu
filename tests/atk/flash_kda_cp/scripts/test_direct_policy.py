@@ -161,3 +161,55 @@ def test_stream_strategy_is_exclusive():
                    dict(stream_heads=1), dict(send_first=False)):
         with pytest.raises(ValueError):
             strategy({**row, **change})
+
+
+@pytest.mark.parametrize("heads", [32, 64, 96])
+@pytest.mark.parametrize("cp", [2, 4, 8])
+def test_column_choice_is_global_and_preserves_unaligned_segments(cp, heads):
+    parent = Path(__file__).with_name("calibration")
+    previous = DirectPolicy(parent / "a3_direct.csv", parent / "a3_stream.csv")
+    current = DirectPolicy(parent / "a3_direct.csv", parent / "a3_stream.csv", parent / "a3_columns.csv")
+    for tokens in (2048, 3072, 4096, 5120, 5248, 8192, 10240, 10368, 16384):
+        for edges in ((0, tokens * cp), (0, 37, cp * tokens - 43, cp * tokens)):
+            decisions = []
+            for ranks in (range(cp), reversed(range(cp))):
+                plan = build_plan(edges, tuple(ranks), hosts_by_pe=(0,) * cp)
+                old = previous.choose(plan, heads)
+                new = current.choose(plan, heads)
+                decisions.append(new)
+                if new.columns:
+                    assert len(edges) == 2
+                    assert not (new.paired or new.stream or new.local_first)
+                    assert new.end_us * current.column_margin <= 0.95 * old.end_us
+                else:
+                    assert new == old
+            assert decisions[0] == decisions[1]
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("setup", 0), ("delay", -1), ("excluded_hv", 64), ("capacity", 0),
+    ("overrun_p90", 0.99), ("overrun_p90", float("nan")), ("window", -1), ("window", float("nan")), ("prepare", 0), ("finish", float("inf")),
+])
+def test_invalid_column_calibration(tmp_path, field, bad):
+    parent = Path(__file__).with_name("calibration")
+    with (parent / "a3_columns.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    table = tmp_path / "columns.csv"
+    rows[0][field] = bad
+    with table.open("w", newline="") as f:
+        writer = csv.DictWriter(f, list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    with pytest.raises(ValueError):
+        DirectPolicy(parent / "a3_direct.csv", parent / "a3_stream.csv", table)
+    with pytest.raises(ValueError):
+        DirectPolicy(parent / "a3_direct.csv", None, parent / "a3_columns.csv")
+
+
+def test_column_strategy_is_exclusive():
+    row = dict(scan=3, cut=0, send_first=True, column_heads=True)
+    assert strategy(row) == "C1-0/4-send-first-columns"
+    for change in (dict(pair_heads=True), dict(stream_heads=True), dict(local_first=True), dict(cut=1),
+                   dict(scan=2), dict(column_heads=1), dict(send_first=False)):
+        with pytest.raises(ValueError):
+            strategy({**row, **change})

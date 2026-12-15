@@ -57,7 +57,7 @@ class Bridge:
 
     def __init__(self, rank, world, scan, hosts_by_pe=None, cut=None, rank_to_pe=None, policy=None,
                  send_first=False, native=False, local_first=False, direct_table=None, pair_heads=False,
-                 stream_table=None):
+                 stream_table=None, column_table=None):
         self.rank_to_pe = tuple(range(world)) if rank_to_pe is None else tuple(rank_to_pe)
         if sorted(self.rank_to_pe) != list(range(world)):
             raise ValueError("invalid SHMEM PE mapping")
@@ -78,6 +78,8 @@ class Bridge:
         self.scan = scan
         self.rank, self.world = rank, world
         self.lib = ct.CDLL(os.environ["KDA_BRIDGE"])
+        if column_table and (not stream_table or getattr(self.lib, "kda_column_tiles", lambda: 0)() != 160):
+            raise ValueError("column table requires 160-tile columns and stream calibration")
         if stream_table and (not direct_table or getattr(self.lib, "kda_stream_tiles", lambda: 0)() != 64):
             raise ValueError("stream table requires the 64-tile stream and direct calibration")
         self.direct = None
@@ -91,7 +93,7 @@ class Bridge:
                 from direct_policy import DirectPolicy
                 if not self.hosts_by_pe or len(self.hosts_by_pe) != world or len(set(self.hosts_by_pe)) != 1:
                     raise ValueError("requires an explicit single-host mapping")
-                self.direct = DirectPolicy(direct_table, stream_table)
+                self.direct = DirectPolicy(direct_table, stream_table, column_table)
         if self.policy and self.policy.family and not hasattr(self.lib, "kda_family_bytes"):
             raise ValueError("calibrated C1 requires the shared family build")
         if self.cut == 4 and (scan != 3 or not getattr(self.lib, "kda_whole_cut", lambda: 0)()):
@@ -136,10 +138,11 @@ class Bridge:
             # outgoing segments first. Store the effective mode with its device plan.
             cut = 0 if self.policy and scan == 3 else self.cut
             send_first = (scan == 3) if self.policy else self.send_first
-            local, pair, stream = self.local_first, False, False
+            local, pair, stream, columns = self.local_first, False, False, False
             if self.direct:
                 choice = self.direct.choose(plan, heads)
                 local, pair, stream = choice.local_first, choice.paired, choice.stream
+                columns = choice.columns
             elif self.pair_heads:
                 from direct_wave import pair_eligible
                 pair = pair_eligible(plan)
@@ -162,13 +165,13 @@ class Bridge:
             elif scan:
                 data.extend(scan_links(plan, self.rank, order=order))
             meta = torch.tensor(data, dtype=torch.int32, device=device)
-            cached = self.cache[key] = (scan, meta, cut, send_first, local, pair, stream)
-        self.last_scan, meta, self.last_cut, self.last_send_first, self.last_local, self.last_pair, self.last_stream = cached
+            cached = self.cache[key] = (scan, meta, cut, send_first, local, pair, stream, columns)
+        self.last_scan, meta, self.last_cut, self.last_send_first, self.last_local, self.last_pair, self.last_stream, self.last_columns = cached
         return meta
 
     @property
     def launch_scan(self):
-        return 5 if self.last_stream else 4 if self.last_pair else self.last_scan
+        return 6 if self.last_columns else 5 if self.last_stream else 4 if self.last_pair else self.last_scan
 
     def __call__(self, inputs, case, rank):
         h, n = case["heads"], case["tokens"]
@@ -217,6 +220,7 @@ def main():
     strategy.add_argument("--cut", type=int, choices=range(5), help="Fixed prefix in quarters")
     strategy.add_argument("--policy", type=Path, help="Offline C2/C3 calibration for this benchmark build")
     parser.add_argument("--native", action="store_true", help="Use the optional ATen adapter for the same bridge")
+    parser.add_argument("--column-table", type=Path, help="Optional resident V-slice model")
     parser.add_argument("--stream-table", type=Path, help="Optional cost model for dedicated producers")
     parser.add_argument("--direct-table", type=Path, help="One-host direct wave calibration")
     parser.add_argument("--pair-heads", action="store_true", help="Interleave eligible complete segments")
@@ -231,6 +235,8 @@ def main():
     rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     if args.cut is not None:
         args.scan = 3
+    if args.column_table and not args.stream_table:
+        parser.error("column-table requires stream-table")
     if args.stream_table and not args.direct_table:
         parser.error("stream-table requires direct-table")
     if (args.direct_table or args.pair_heads) and (args.cut != 0 or not args.send_first):
@@ -252,7 +258,8 @@ def main():
     torch.npu.synchronize()
     fused = Bridge(rank, world, args.scan, topology, args.cut, policy=args.policy,
                    send_first=args.send_first, native=args.native, local_first=args.local_first,
-                   direct_table=args.direct_table, pair_heads=args.pair_heads, stream_table=args.stream_table)
+                   direct_table=args.direct_table, pair_heads=args.pair_heads, stream_table=args.stream_table,
+                   column_table=args.column_table)
     sync = ct.CDLL("libascendcl.so").aclrtSynchronizeDeviceWithTimeout
     sync.argtypes = [ct.c_int32]
     matrix = list(cases(args.suite))
@@ -290,7 +297,7 @@ def main():
             delta = b - a
             row = dict(index=index, suite=args.suite, gate=args.gate, scan=fused.last_scan, cut=fused.last_cut,
                        send_first=fused.last_send_first, local_first=fused.last_local, pair_heads=fused.last_pair,
-                       stream_heads=fused.last_stream,
+                       stream_heads=fused.last_stream, column_heads=fused.last_columns,
                        heads=case["heads"], tokens=case["tokens"], layout=case["layout"],
                        rank=rank, iteration=iteration, order=[v for v, _ in pair],
                        inputs=fingerprint, outputs=current, stable=current == first,

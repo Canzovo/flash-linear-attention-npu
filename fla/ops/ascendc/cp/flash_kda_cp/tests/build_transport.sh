@@ -83,6 +83,12 @@ if [[ $name == bridge ]]; then
     link+=(-shared)
     target=libkda_cp.so
 fi
+case "${TEST_CP_COLUMNS:-0}" in
+    0) ;;
+    1) [[ ${TEST_CP_STREAM:-0} == 1 ]] || exit 2
+       compile+=(-DFLA_CP_COLUMNS) ;;
+    *) exit 2 ;;
+esac
 bisheng "${compile[@]}" -DTEST_GATE="$gate" -DTEST_GROUPS="$groups" -I"$prepare" \
     -Wno-macro-redefined -Wno-ignored-attributes -O2 -std=c++17 -xasc \
     --npu-arch=dav-2201 --cce-auto-infer-kernel-type=false \
