@@ -2,7 +2,7 @@
 import pytest
 
 from _kda_cp_plan import build_plan
-from scan_traffic import MATRIX_BYTES, check_probe, packets, traffic
+from scan_traffic import MATRIX_BYTES, check_probe, packets, peer_edges, traffic
 
 
 @pytest.mark.parametrize("width", (1, 2, 4, 8, 16))
@@ -90,3 +90,40 @@ def test_probe_counters(defect):
         samples[0][defect] += 1
     with pytest.raises(ValueError):
         check_probe(plan, 19, 2, samples)
+
+
+@pytest.mark.parametrize("world", (8, 32, 64, 128))
+def test_doubling_and_shift_use_actual_pe_hosts(world):
+    hosts = [i // 16 for i in range(world)]
+    edges = peer_edges(build_plan((0, world * 4096), range(world)), hosts)
+    shifts = [e for e in edges if not e.distance]
+    assert len(shifts) == world - 1
+    assert sum(e.cross_host for e in shifts) == (world - 1) // 16
+    for d in (1, 2, 4, 8, 16, 32, 64):
+        sends = [e for e in edges if e.distance == d]
+        assert len(sends) == max(0, world - 1 - d)
+        assert all(e.target == e.source + d and e.target < world - 1 for e in sends)
+        if world >= 32 and d < 16:
+            assert sum(e.cross_host for e in sends) == (world // 16 - 1) * d
+
+
+def test_packed_edges_use_physical_permutation_and_stop_at_boundaries():
+    # Two chains spanning [0,1,2] and [2,3,4]. Logical rank 2 both receives
+    # the final Shift of the first chain and starts the next one.
+    plan = build_plan((0, 250, 500), (2, 0, 4, 1, 3))
+    routes = peer_edges(plan, (0, 1, 0, 0, 1))
+    assert [(r.source, r.target, r.distance, r.cross_host) for r in routes] == [
+        (2, 0, 1, False), (2, 0, 0, False), (0, 4, 0, True),
+        (4, 1, 1, False), (4, 1, 0, False), (1, 3, 0, True),
+    ]
+
+
+@pytest.mark.parametrize("topology", ((0,), (0, -1), (0, True)))
+def test_peer_edges_reject_invalid_topology(topology):
+    with pytest.raises(ValueError):
+        peer_edges(build_plan((0, 4096), range(2)), topology)
+
+
+def test_peer_edges_reject_zigzag():
+    with pytest.raises(ValueError):
+        peer_edges(build_plan((0, 4096), range(4), layout="zigzag"), (0, 0, 1, 1))

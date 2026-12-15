@@ -54,6 +54,38 @@ class Traffic:
     shift_bytes: int
 
 
+@dataclass(frozen=True)
+class ScanEdge:
+    source: int
+    target: int
+    distance: int  # Zero denotes the final exclusive Shift.
+    cross_host: bool
+
+
+def peer_edges(plan, hosts_by_pe):
+    """Enumerate C3 sends for one head, using physical PEs for both endpoints."""
+    if plan.layout != "contiguous":
+        raise ValueError("C3 requires contiguous segments")
+    hosts = tuple(hosts_by_pe)
+    if len(hosts) != len(plan.rank_to_pe) or any(type(h) is not int or h < 0 for h in hosts):
+        raise ValueError("expected a nonnegative host index for each PE")
+    edges = []
+    for rank, partition in enumerate(plan.partitions):
+        source = plan.rank_to_pe[rank]
+        links = scan_links(plan, rank)
+        for i, segment in enumerate(partition.segments):
+            start = (2 * i + 1) * LEVELS
+            for level, target in enumerate(links[start:start + LEVELS]):
+                if target >= 0:
+                    edges.append(ScanEdge(source, target, 1 << level, hosts[source] != hosts[target]))
+            chain = plan.chains[segment.seq]
+            following = segment.slot - chain[0].slot + 1
+            if following < len(chain):
+                target = plan.rank_to_pe[chain[following].rank]
+                edges.append(ScanEdge(source, target, 0, hosts[source] != hosts[target]))
+    return tuple(edges)
+
+
 def traffic(plan, heads, width, dedicated=0, *, last_wave=False):
     """Count actual FP32 payloads. Shift has a distinct pair of half-state slots."""
     if plan.layout != "contiguous":
