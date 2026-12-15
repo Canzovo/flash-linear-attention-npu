@@ -391,6 +391,73 @@ def _wave(chain, runs, pes, variant, active, stages, links, available, assisted,
     return [at + cost("scan_finish", sizes[i], i) for i, at in enumerate(clock)]
 
 
+@dataclass(frozen=True)
+class ScanCost:
+    """Effective elapsed microseconds for the 16+4 shared scan build.
+
+    Prepare, summary and finish are per main-group tile. A saved bank
+    includes its spill and restore. Supply costs fitted for the same
+    layout, topology, concurrency and binary as the link measurements.
+    """
+    setup: float
+    segment: float
+    prepare: float
+    summary: float
+    bank: float
+    finish: float
+    compose: float
+    apply: float
+
+    def __post_init__(self):
+        if any(not isfinite(t) or t < 0 for t in vars(self).values()):
+            raise ValueError("expected nonnegative finite microseconds")
+
+
+def project_scan(plan, heads, kind, costs, links):
+    """Return per-rank finish times for all sequences in physical processing order.
+
+    This is an offline estimate, independent of strategy admission. Links
+    have the same keys as select(). C2 uses blocking times, C3 uses
+    LinkTiming including the acknowledgement. Each sequence finishes its
+    local transfers before the next segment reuses the same channel.
+    """
+    if kind not in ("C2", "C3") or heads not in (32, 64, 96) or plan.layout != "contiguous":
+        raise ValueError("expected a contiguous shared C2 or C3 plan")
+    variant = Candidate(kind, workers=16, helpers=4, family=True)
+    pes = plan.rank_to_pe
+    protocol = "family_" + kind
+    end = [costs.setup] * len(pes)
+    for start in range(0, heads, variant.workers):
+        for seq, chain in enumerate(plan.chains):
+            waves = [family_wave(plan, seg, variant, heads, start) for seg in chain]
+            stages = {("compose", 0, 16, protocol): costs.compose,
+                      ("apply", 0, 16, protocol): costs.apply}
+            modes = []
+            for seg, wave in zip(chain, waves):
+                mode = "pipelined_" if wave.helper_front else "assisted_" if wave.helper_suffix else ""
+                modes.append(mode)
+                # Supported HVs fill every wave. A helper's front and suffix
+                # are already accounted for by the fitted main-group cost.
+                tiles = (wave.prepare_tiles // 16 -
+                         (wave.helper_suffix + wave.helper_front) // 64)
+                banks = wave.saved_banks // 16
+                stage = "scan_prepare_summary" if wave.summary_tiles else "scan_prepare"
+                key = (seg.stop - seg.start, 16, wave, protocol)
+                stages[(mode + stage, *key)] = (costs.segment + tiles * costs.prepare +
+                                                wave.summary_tiles * costs.summary + banks * costs.bank)
+                stages[("scan_finish", *key)] = costs.finish * seg.chunks
+            # Only ranks in this chain advance. Independent segments on
+            # other ranks do not inherit this sequence's maximum.
+            window = None
+            if kind == "C3":
+                window = _Window(1, [pes[s.rank] for s in chain], links, protocol)
+            done = _wave(chain, plan.groups[seq], pes, variant, 16, stages, links,
+                         [end[s.rank] for s in chain], modes, window, heads, waves)
+            for seg, at in zip(chain, done):
+                end[seg.rank] = at
+    return tuple(end)
+
+
 def select(plan, seq, heads, cores, stages, links, evidence, incumbent, budget=200 << 20, *, cache_tiles=128):
     """Return a proposed strategy and estimates. Never launch or inspect tensors."""
     if plan.layout != "contiguous" or not 0 <= seq < len(plan.chains) or min(heads, cores) <= 0:
