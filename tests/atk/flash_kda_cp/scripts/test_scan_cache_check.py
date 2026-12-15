@@ -185,3 +185,21 @@ def test_worker_does_not_leave_peers_on_value_mismatch(tmp_path, monkeypatch, de
     assert failure["finite"] == (defect != "nan")
     assert (failure["actual_scan"] != failure["expected_scan"]) == (defect == "scan")
     assert (failure["inputs_after"] != failure["first"]["inputs"]) == (defect == "input")
+
+
+@pytest.mark.parametrize("opts", [
+    ["--pair-heads"], ["--direct-table", "x", "--cut", "3"],
+    ["--direct-table", "x", "--pair-heads", "--cut", "0"],
+    ["--direct-table", "x", "--local-first", "--cut", "0"],
+])
+def test_direct_policy_rejects_incompatible_flags(opts):
+    with pytest.raises(SystemExit):
+        parse_args(opts)
+
+
+def test_direct_policy_needs_single_host():
+    opts = ["--direct-table", "x", "--cut", "0"]
+    for topology in ([], ["--hosts-by-pe", "0", "1"]):
+        with pytest.raises(SystemExit):
+            parse_args(opts + topology)
+    assert parse_args(opts + ["--hosts-by-pe", "1", "1"]).hosts_by_pe == [1, 1]

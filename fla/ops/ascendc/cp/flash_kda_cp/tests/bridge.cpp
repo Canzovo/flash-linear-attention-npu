@@ -39,6 +39,15 @@ extern "C" int kda_whole_cut()
 }
 #endif
 
+#ifdef FLA_CP_PAIR
+// Separate template for two complete heads per worker. The host verifies
+// the alignment and capacity of every partition before selecting this path.
+extern "C" int kda_pair_tiles()
+{
+    return DIRECT_TOKENS / FlashKdaCp::BT;
+}
+#endif
+
 extern "C" int kda_init(int rank, int world, const char* endpoint)
 {
     aclshmemx_init_attr_t attr{};
@@ -87,7 +96,22 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
 {
     if (!arena || !stream || !q || !k || !v || !g || !beta || !aLog || !out || !meta ||
         heads <= 0 || heads > 128 || nextEpoch > 0xffffff || gate > 2 ||
-        scan > 3 || (scan != TEST_SCAN && !(TEST_SCAN == 2 && scan == 1) && !(FAMILY && scan == 3))) {
+        scan > 4) {
+        return -1;
+    }
+#ifdef FLA_CP_PAIR
+    if (scan == 4 && gate == TEST_GATE && (heads == 32 || heads == 64 || heads == 96)) {
+        const auto key = GET_TPL_TILING_KEY(gate, scan, HELPERS);
+        if (key != GET_TPL_TILING_KEY(TEST_GATE, 4, HELPERS)) {
+            return -1;
+        }
+        KdaCpScan<TEST_GATE, 0, true, HELPERS, true>
+            <<<TEST_GROUPS + HELPERS, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta,
+                                                         nextEpoch++, TEST_GROUPS);
+        return 0;
+    }
+#endif
+    if (scan != TEST_SCAN && !(TEST_SCAN == 2 && scan == 1) && !(FAMILY && scan == 3)) {
         return -1;
     }
     const auto key = GET_TPL_TILING_KEY(gate, scan, HELPERS);

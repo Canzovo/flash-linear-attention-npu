@@ -35,8 +35,8 @@ class Projection:
 def pair_eligible(plan):
     """Both heads must fit the shared cache on every rank of a direct wave."""
     return plan.layout == "contiguous" and all(
-        2 * part.cu_seqlens[-1] <= 160 * 64 and
-        all((seg.stop - seg.start) % 128 == 0 for seg in part.segments)
+        all(2 * (seg.stop - seg.start) <= 160 * 64 and (seg.stop - seg.start) % 128 == 0
+            for seg in part.segments)
         for part in plan.partitions
     )
 

@@ -36,7 +36,8 @@ def cases(world, shapes=CASES):
 DEFAULT_GATES = ("G0", "G6")
 
 
-def run(reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES, *, native=False, local_first=False):
+def run(reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES, *, native=False, local_first=False,
+        direct_table=None, pair_heads=False, hosts_by_pe=None):
     import torch
     from matrix import g0_npu_inputs
     from paired import Bridge, digest
@@ -47,7 +48,8 @@ def run(reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES, *, native=False, l
     rank = topology.index(pe)
     scan = 1 if cut is None else 3
     session = Bridge(rank, world, scan, cut=cut, rank_to_pe=topology, send_first=cut is not None,
-                     native=native, local_first=local_first)
+                     native=native, local_first=local_first, hosts_by_pe=hosts_by_pe,
+                     direct_table=direct_table, pair_heads=pair_heads)
     shapes = list(cases(world, matrix))
     records = {}
     # A local mismatch must not strand peers in the next collective. Defer
@@ -118,6 +120,9 @@ def audit(directory, world, reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hosts-by-pe", type=int, nargs="+")
+    parser.add_argument("--direct-table", type=Path)
+    parser.add_argument("--pair-heads", action="store_true")
     parser.add_argument("--local-first", action="store_true", help="C1 terminal receive after local sequences")
     parser.add_argument("--native", action="store_true", help="Exercise the optional ATen adapter")
     parser.add_argument("--reverse", action="store_true")
@@ -132,6 +137,12 @@ def parse_args(argv=None):
                        help="Check trailing full batches at the end of a long C3 chain")
     parser.set_defaults(matrix=CASES)
     args = parser.parse_args(argv)
+    if (args.pair_heads or args.direct_table) and args.cut != 0:
+        parser.error("paired waves require --cut 0")
+    if args.direct_table and (args.local_first or args.pair_heads):
+        parser.error("direct-table decides both local order and pairing")
+    if args.direct_table and (not args.hosts_by_pe or len(set(args.hosts_by_pe)) != 1):
+        parser.error("direct-table requires an explicit single-host mapping")
     if args.local_first and args.cut != 0:
         parser.error("--local-first requires --cut 0")
     if args.compare:
@@ -151,4 +162,5 @@ if __name__ == "__main__":
             raise ValueError(f"fingerprint mismatch at record {mismatch}")
         print(len(a), "matched records")
     else:
-        run(args.reverse, gates, args.cut, matrix, native=args.native, local_first=args.local_first)
+        run(args.reverse, gates, args.cut, matrix, native=args.native, local_first=args.local_first,
+            direct_table=args.direct_table, pair_heads=args.pair_heads, hosts_by_pe=args.hosts_by_pe)

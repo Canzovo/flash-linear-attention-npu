@@ -56,7 +56,7 @@ class Bridge:
     """One device and one stream. The input tensors are owned by the caller."""
 
     def __init__(self, rank, world, scan, hosts_by_pe=None, cut=None, rank_to_pe=None, policy=None,
-                 send_first=False, native=False, local_first=False):
+                 send_first=False, native=False, local_first=False, direct_table=None, pair_heads=False):
         self.rank_to_pe = tuple(range(world)) if rank_to_pe is None else tuple(rank_to_pe)
         if sorted(self.rank_to_pe) != list(range(world)):
             raise ValueError("invalid SHMEM PE mapping")
@@ -77,6 +77,18 @@ class Bridge:
         self.scan = scan
         self.rank, self.world = rank, world
         self.lib = ct.CDLL(os.environ["KDA_BRIDGE"])
+        self.direct = None
+        self.pair_heads = pair_heads
+        if direct_table or pair_heads:
+            if scan != 3 or cut != 0 or not send_first or (direct_table and (local_first or pair_heads)):
+                raise ValueError("expected direct zero-cut experiment")
+            if not hasattr(self.lib, "kda_pair_tiles") or self.lib.kda_pair_tiles() != 160:
+                raise ValueError("expected paired head bridge")
+            if direct_table:
+                from direct_policy import DirectPolicy
+                if not self.hosts_by_pe or len(self.hosts_by_pe) != world or len(set(self.hosts_by_pe)) != 1:
+                    raise ValueError("requires an explicit single-host mapping")
+                self.direct = DirectPolicy(direct_table)
         if self.policy and self.policy.family and not hasattr(self.lib, "kda_family_bytes"):
             raise ValueError("calibrated C1 requires the shared family build")
         if self.cut == 4 and (scan != 3 or not getattr(self.lib, "kda_whole_cut", lambda: 0)()):
@@ -108,7 +120,7 @@ class Bridge:
         # Scope real device, fixed safe-gate mode, build and policy to this session.
         # Gate test distribution has no role in planning.
         key = (tuple(case["cu_seqlens"]), heads, n, case["partition_layout"], device,
-               self.rank_to_pe, self.hosts_by_pe, self.scan, self.cut, self.send_first, self.local_first)
+               self.rank_to_pe, self.hosts_by_pe, self.scan, self.cut, self.send_first, self.local_first, self.direct, self.pair_heads)
         cached = self.cache.get(key)
         if cached is None:
             plan = build_plan(key[0], self.rank_to_pe, layout=key[3], hosts_by_pe=self.hosts_by_pe)
@@ -121,8 +133,15 @@ class Bridge:
             # outgoing segments first. Store the effective mode with its device plan.
             cut = 0 if self.policy and scan == 3 else self.cut
             send_first = (scan == 3) if self.policy else self.send_first
+            local, pair = self.local_first, False
+            if self.direct:
+                choice = self.direct.choose(plan, heads)
+                local, pair = choice.local_first, choice.paired
+            elif self.pair_heads:
+                from direct_wave import pair_eligible
+                pair = pair_eligible(plan)
             order = cut_order(plan, self.rank, send_first, require_incoming=scan == 1,
-                              local_first=self.local_first)
+                              local_first=local)
             for i in order:
                 seg = part.segments[i]
                 chain = plan.chains[seg.seq]
@@ -140,8 +159,8 @@ class Bridge:
             elif scan:
                 data.extend(scan_links(plan, self.rank, order=order))
             meta = torch.tensor(data, dtype=torch.int32, device=device)
-            cached = self.cache[key] = (scan, meta, cut, send_first)
-        self.last_scan, meta, self.last_cut, self.last_send_first = cached
+            cached = self.cache[key] = (scan, meta, cut, send_first, local, pair)
+        self.last_scan, meta, self.last_cut, self.last_send_first, self.last_local, self.last_pair = cached
         return meta
 
     def __call__(self, inputs, case, rank):
@@ -156,7 +175,7 @@ class Bridge:
             # The adapter checks all tensor metadata and allocates a new output
             # on every call. Only the existing session plan is cached.
             meta = self.view(case, q.device)
-            return self.native(*inputs, meta, h, n, self.last_scan)
+            return self.native(*inputs, meta, h, n, 4 if self.last_pair else self.last_scan)
         if any(
                 t.device != q.device or not t.is_contiguous() or t.shape != s or t.dtype != d
                 for t, s, d in zip(inputs, [shape]*4 + [shape[:-1], (h,)],
@@ -165,7 +184,7 @@ class Bridge:
         meta = self.view(case, q.device)
         out = torch.empty((1, n, h, 128), dtype=q.dtype, device=q.device)
         stream = torch.npu.current_stream(q.device)
-        check(self.lib.kda_forward(stream.npu_stream, h, 2, self.last_scan, *(t.data_ptr() for t in inputs),
+        check(self.lib.kda_forward(stream.npu_stream, h, 2, 4 if self.last_pair else self.last_scan, *(t.data_ptr() for t in inputs),
                                    out.data_ptr(), meta.data_ptr()))
         return out
 
@@ -191,6 +210,8 @@ def main():
     strategy.add_argument("--cut", type=int, choices=range(5), help="Fixed prefix in quarters")
     strategy.add_argument("--policy", type=Path, help="Offline C2/C3 calibration for this benchmark build")
     parser.add_argument("--native", action="store_true", help="Use the optional ATen adapter for the same bridge")
+    parser.add_argument("--direct-table", type=Path, help="One-host direct wave calibration")
+    parser.add_argument("--pair-heads", action="store_true", help="Interleave eligible complete segments")
     parser.add_argument("--local-first", action="store_true",
                         help="In C1 zero-cut, process local sequences before a terminal receive")
     parser.add_argument("--send-first", action="store_true", help="C1/C3 independent outgoing segment first")
@@ -202,6 +223,11 @@ def main():
     rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     if args.cut is not None:
         args.scan = 3
+    if (args.direct_table or args.pair_heads) and (args.cut != 0 or not args.send_first):
+        parser.error("paired waves require --cut 0 --send-first")
+    if args.direct_table and (args.local_first or args.pair_heads or not args.hosts_by_pe or
+                              len(args.hosts_by_pe) != world or len(set(args.hosts_by_pe)) != 1):
+        parser.error("direct-table needs one host and no fixed order or pairing override")
     if args.local_first and (args.cut != 0 or not args.send_first):
         parser.error("--local-first requires --cut 0 --send-first")
     topology = tuple(args.hosts_by_pe) if args.hosts_by_pe else None
@@ -215,7 +241,8 @@ def main():
     dist.barrier()
     torch.npu.synchronize()
     fused = Bridge(rank, world, args.scan, topology, args.cut, policy=args.policy,
-                   send_first=args.send_first, native=args.native, local_first=args.local_first)
+                   send_first=args.send_first, native=args.native, local_first=args.local_first,
+                   direct_table=args.direct_table, pair_heads=args.pair_heads)
     sync = ct.CDLL("libascendcl.so").aclrtSynchronizeDeviceWithTimeout
     sync.argtypes = [ct.c_int32]
     matrix = list(cases(args.suite))
@@ -252,7 +279,7 @@ def main():
             a, b = (outputs[name].float() for name in ("base", "fused"))
             delta = b - a
             row = dict(index=index, suite=args.suite, gate=args.gate, scan=fused.last_scan, cut=fused.last_cut,
-                       send_first=fused.last_send_first, local_first=fused.local_first,
+                       send_first=fused.last_send_first, local_first=fused.last_local, pair_heads=fused.last_pair,
                        heads=case["heads"], tokens=case["tokens"], layout=case["layout"],
                        rank=rank, iteration=iteration, order=[v for v, _ in pair],
                        inputs=fingerprint, outputs=current, stable=current == first,
