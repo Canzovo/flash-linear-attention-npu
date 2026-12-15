@@ -21,7 +21,18 @@ constexpr size_t ALLOCATION = TEST_GROUPS * BYTES_PER_GROUP + HELPERS * sizeof(P
 static_assert(ALLOCATION < HEAP_BYTES && TEST_GROUPS + HELPERS <= MAX_GROUPS);
 }
 
-#if TEST_SCAN == 3 && TEST_CUT_PARTS == 2 && TEST_SCAN_PIPELINE == 2
+#ifdef FLA_CP_FAMILY
+constexpr bool FAMILY = true;
+static_assert(TEST_SCAN == 2 && TEST_CUT_PARTS == 2 && EARLY_WEIGHTS && OVERLAP_SCAN);
+extern "C" size_t kda_family_bytes()
+{
+    return ALLOCATION;
+}
+#else
+constexpr bool FAMILY = false;
+#endif
+
+#if (TEST_SCAN == 3 || defined(FLA_CP_FAMILY)) && TEST_CUT_PARTS == 2 && TEST_SCAN_PIPELINE == 2
 extern "C" int kda_whole_cut()
 {
     return 1;
@@ -76,16 +87,24 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
 {
     if (!arena || !stream || !q || !k || !v || !g || !beta || !aLog || !out || !meta ||
         heads <= 0 || heads > 128 || nextEpoch > 0xffffff || gate > 2 ||
-        scan > 3 || (scan != TEST_SCAN && !(TEST_SCAN == 2 && scan == 1))) {
+        scan > 3 || (scan != TEST_SCAN && !(TEST_SCAN == 2 && scan == 1) && !(FAMILY && scan == 3))) {
         return -1;
     }
     const auto key = GET_TPL_TILING_KEY(gate, scan, HELPERS);
     if (key != GET_TPL_TILING_KEY(TEST_GATE, TEST_SCAN, HELPERS) &&
-        !(TEST_SCAN == 2 && key == GET_TPL_TILING_KEY(TEST_GATE, 1, HELPERS))) {
+        !(TEST_SCAN == 2 && key == GET_TPL_TILING_KEY(TEST_GATE, 1, HELPERS)) &&
+        !(FAMILY && key == GET_TPL_TILING_KEY(TEST_GATE, 3, HELPERS))) {
         return -1;
     }
     const int groups = heads < TEST_GROUPS ? heads : TEST_GROUPS;
     const int epoch = nextEpoch++;
+    if constexpr (FAMILY) {
+        if (key == GET_TPL_TILING_KEY(TEST_GATE, 3, HELPERS)) {
+            KdaCpScan<TEST_GATE, 0, true, HELPERS>
+                <<<groups + HELPERS, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta, epoch, groups);
+            return 0;
+        }
+    }
     if constexpr (TEST_SCAN == 2) {
         if (key == GET_TPL_TILING_KEY(TEST_GATE, 2, HELPERS)) {
             KdaCpScan<TEST_GATE, TEST_GROUPS, false, HELPERS>

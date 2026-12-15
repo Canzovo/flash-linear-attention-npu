@@ -70,6 +70,13 @@ struct ScanGroup {
     int32_t error[2][LINE_BYTES / sizeof(int32_t)];
     // Otherwise a 128-byte skew per worker misaligns W, H and WA.
     uint8_t padding[128];
+#ifdef FLA_CP_FAMILY
+    // Neither C1 direction nor its local Zigzag turn may alias a matrix
+    // payload or an old Ready/Ack when a session changes algorithms.
+    uint8_t cutChannel[2][2][LANE_BYTES];
+    uint8_t turn[STATE_BYTES];
+    uint8_t cutPadding[4096 - 8 * LINE_BYTES];
+#endif
 };
 static_assert(sizeof(ScanGroup) * TEST_GROUPS < (188ULL << 20));
 static_assert(sizeof(ScanGroup) % 4096 == 0);
@@ -243,7 +250,7 @@ __aicore__ inline void Shift(__gm__ ScanGroup& group, GM_ADDR zero, int previous
 
 // Each distance owns a contiguous [B,A] payload followed by per-lane
 // control lines. Both halves become visible before the Cube reads them.
-// C2 uses all four control pairs, C3 uses two. C1 is a separate build.
+// C2 uses all four control pairs, C3 uses two. C1 in the shared build has independent channels.
 static_assert(4 * LANE_BYTES == sizeof(Summary) + 8 * LINE_BYTES);
 
 __aicore__ inline void MatrixPrefix(__gm__ ScanGroup& group, GM_ADDR zero, const __gm__ Links& links, Segment seg, int ticket)
@@ -1207,10 +1214,18 @@ __aicore__ inline void CutTransfer(__gm__ ScanGroup& group, GM_ADDR zero, Segmen
             CopyHalf(state, zero + offset);
         }
     } else if (peer == aclshmem_my_pe()) {
+#ifdef FLA_CP_FAMILY
+        auto local = group.turn + offset;
+#else
         auto local = group.slots[1][lane][0];
+#endif
         CopyHalf(receive ? state : local, receive ? local : state);
     } else {
+#ifdef FLA_CP_FAMILY
+        auto channel = group.cutChannel[seg.part ? 1 : 0][lane];
+#else
         auto channel = seg.part ? group.slots[0][lane][0] : group.shift[lane];
+#endif
         Exchange(channel, state, state, receive ? peer : -1, receive ? -1 : peer,
                  ticket, group.error[lane]);
     }
@@ -1482,7 +1497,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             } else {
                 front = Cut ? 0 : n / (2 * BT * 8) * (2 * BT);
             }
-            if constexpr (Cut) {
+            if constexpr (Cut && !OVERLAP_SCAN) {
                 // A nonzero cut releases the front during prefix replay only.
                 const int tiles = *reinterpret_cast<__gm__ int32_t*>(meta + sizeof(View));
                 if constexpr (TEST_CUT_PARTS == 2) {

@@ -73,6 +73,8 @@ class Bridge:
         self.scan = scan
         self.rank, self.world = rank, world
         self.lib = ct.CDLL(os.environ["KDA_BRIDGE"])
+        if self.policy and self.policy.family and not hasattr(self.lib, "kda_family_bytes"):
+            raise ValueError("calibrated C1 requires the shared family build")
         if self.cut == 4 and (scan != 3 or not getattr(self.lib, "kda_whole_cut", lambda: 0)()):
             raise ValueError("full prefix needs the isolated C1 handoff build")
         # Depth is immutable throughout a session. The original bridge has
@@ -100,7 +102,11 @@ class Bridge:
             if len(part.segments) > 64 or part.cu_seqlens[-1] != n:
                 raise ValueError("invalid local partition")
             data = [n, heads, len(part.segments)]
-            order = cut_order(plan, self.rank, self.send_first)
+            # The calibrated C1 entry always denotes zero cut with independent
+            # outgoing segments first. Store the effective mode with its device plan.
+            cut = 0 if self.policy and scan == 3 else self.cut
+            send_first = (scan == 3) if self.policy else self.send_first
+            order = cut_order(plan, self.rank, send_first)
             for i in order:
                 seg = part.segments[i]
                 chain = plan.chains[seg.seq]
@@ -111,15 +117,15 @@ class Bridge:
                              int(i >= part.front_num_seqs)])
             data.extend([0] * (323 - len(data)))
             if scan == 3:
-                cuts = fixed_cuts(plan, self.rank, self.cut)
+                cuts = fixed_cuts(plan, self.rank, cut)
                 data.extend(cuts[i] for i in order)
             elif scan == 2:
                 data.extend(tree_links(plan, self.rank, levels=self.tree_depth))
             elif scan:
                 data.extend(scan_links(plan, self.rank))
             meta = torch.tensor(data, dtype=torch.int32, device=device)
-            cached = self.cache[key] = (scan, meta)
-        self.last_scan, meta = cached
+            cached = self.cache[key] = (scan, meta, cut, send_first)
+        self.last_scan, meta, self.last_cut, self.last_send_first = cached
         return meta
 
     def __call__(self, inputs, case, rank):
@@ -220,8 +226,8 @@ def main():
                 first = current
             a, b = (outputs[name].float() for name in ("base", "fused"))
             delta = b - a
-            row = dict(index=index, suite=args.suite, gate=args.gate, scan=fused.last_scan, cut=args.cut,
-                       send_first=args.send_first,
+            row = dict(index=index, suite=args.suite, gate=args.gate, scan=fused.last_scan, cut=fused.last_cut,
+                       send_first=fused.last_send_first,
                        heads=case["heads"], tokens=case["tokens"], layout=case["layout"],
                        rank=rank, iteration=iteration, order=[v for v, _ in pair],
                        inputs=fingerprint, outputs=current, stable=current == first,

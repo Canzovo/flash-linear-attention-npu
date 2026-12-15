@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
-"""Exact-shape offline calibration for the A3 C2/C3 *benchmark* bridge.
+"""Exact-shape offline calibration for the A3 CP benchmark bridge.
 
 All ranks open the same immutable file before initialization. No timing probes,
 tensor reads, rank-local choices or calibration updates in a forward call.
@@ -17,13 +17,15 @@ from statistics import median
 from schedule import Evidence
 
 VERSION = "a3-arch22-bf16-k128-safe-gate-c2-c3-v1"
+FAMILY_VERSION = "a3-arch22-bf16-k128-safe-gate-c1-c2-c3-v1"
 HEAP = 192 << 20
 
 
-def signature(library, pes, hosts):
+def signature(library, pes, hosts, *, family=False):
     if not 2 <= len(pes) <= 128 or sorted(pes) != list(range(len(pes))) or len(pes) != len(hosts) or min(hosts) < 0:
         raise ValueError("invalid topology")
-    return dict(version=VERSION, library=hashlib.sha256(Path(library).read_bytes()).hexdigest(),
+    return dict(version=FAMILY_VERSION if family else VERSION,
+                library=hashlib.sha256(Path(library).read_bytes()).hexdigest(),
                 pes=list(pes), hosts=list(hosts))
 
 
@@ -37,12 +39,31 @@ def choose(row):
     return 2 if evidence.eligible(HEAP) else 1
 
 
+def choose_family(row):
+    """Only measured and numerically matched routes can displace C3."""
+    reference = tuple(row["C3"])
+    if not reference or any(type(t) not in (int, float) for t in reference):
+        return 1
+    best, elapsed = 1, median(reference)
+    for name, scan in (("C2", 2), ("C1_0", 3)):
+        candidate = row[name]
+        times = tuple(candidate["times"])
+        if not times or any(type(t) not in (int, float) for t in times):
+            continue
+        evidence = Evidence(candidate["identical"] is True, candidate["validated"] is True,
+                            HEAP, times, reference, max(times) <= max(reference))
+        if evidence.eligible(HEAP) and median(times) < elapsed:
+            best, elapsed = scan, median(times)
+    return best
+
+
 class ScanPolicy:
     """One fixed library, topology and gate mode per session. C3 on cache miss."""
 
     def __init__(self, path, library, pes, hosts):
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-        if data["signature"] != signature(library, pes, hosts):
+        self.family = data["signature"]["version"] == FAMILY_VERSION
+        if data["signature"] != signature(library, pes, hosts, family=self.family):
             raise ValueError("profile build, topology or version mismatch")
         self.pes = tuple(pes)
         self.routes = {}
@@ -50,13 +71,13 @@ class ScanPolicy:
             key = (tuple(row["edges"]), row["heads"], row["layout"])
             if key in self.routes or key[2] != "contiguous":
                 raise ValueError("duplicate or unsupported calibrated partition")
-            self.routes[key] = choose(row)
+            self.routes[key] = choose_family(row) if self.family else choose(row)
 
     def route(self, plan, heads):
         if plan.rank_to_pe != self.pes:
             raise ValueError("Rank-to-PE mapping changed")
         if plan.layout != "contiguous":
-            raise ValueError("C2/C3 only support contiguous partitions")
+            raise ValueError("calibrated scans only support contiguous partitions")
         scan = self.routes.get((plan.boundaries, heads, plan.layout), 1)
         if scan == 2 and any(len(runs) > 8 or any(len(run) > 16 for run in runs) for runs in plan.groups):
             return 1

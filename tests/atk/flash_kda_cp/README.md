@@ -105,6 +105,29 @@ TEST_CP_OVERLAP=1 TEST_LOCAL_X=1 TEST_SCAN_PIPELINE=0 TEST_CUT_PARTS=2 \
 
 未设置 `TEST_CP_OVERLAP` 时沿用默认构建。C3 的实验开关同时包含前缀双缓冲与 Qg 输出行复用。只做开关对比时不能将全部差值归因于输入搬运。验证表中的分项对照固定了相同缓存布局。
 
+### 同一会话复用三种扫描策略
+
+显式构建共享测试库，所有 Rank 使用同一个动态库。在每次准备采集时核对二进制散列和 PE 的物理主机分组。未启用该选项时的构建方式不变。
+
+```bash
+TEST_CP_FAMILY=1 TEST_CP_OVERLAP=1 TEST_LOCAL_X=1 TEST_SCAN_PIPELINE=2 TEST_CUT_PARTS=0 \
+    TEST_PREP_HELPERS=4 TEST_CACHE_TILES=128 TEST_GROUPS=16 TEST_SCAN=2 bash "$build" bridge
+```
+
+下面以 CP2 为例。按多卡采集说明设置进程环境，两进程均在同一台主机。切换检查和四批配对测试分别在独立的结果目录运行，每批使用新的进程。每一批中所有 Rank 的参数及离线表都要相同。
+
+1. 在切换检查目录运行 `python -u "$scripts/switch_scan.py" --suite main --family --hosts-by-pe 0 0 >"rank$RANK" 2>&1`。对每个形状的 G0 和 G6 交错运行 C3、C2、C1 的四个切点。六种策略各复访一次，检查输出有限、同策略复访一致、输入不变、每个计划只缓存一次。
+2. 分三批运行下节的 msprof 采集和 `paired_report.py`，公共参数为 `--suite main --select {0..17} --repeat 5 --hosts-by-pe 0 0`。三批分别追加 `--cut 0 --send-first`、`--scan`、`--tree`。每批都保留 Rank 输出、调用记录、设备轨迹和完整汇总。
+3. 所有进程结束后，在采集目录之外构造离线表。参数使用上述四批的结果目录。生成器校验轨迹与切换输入输出，传入的库、主机分组和这些采集的来源需由启动方核对。
+4. 在独立的第四批配对测量中，传入同样的公共参数并追加 `--policy "$policy"`。不要再指定固定扫描选项。核对实际记录的 scan、cut、send_first 和对应固定路径的输出，独立统计端到端加速比。
+
+```bash
+python "$scripts/family_calibrate.py" --library "$KDA_BRIDGE" --suite main --hosts-by-pe 0 0 \
+    --switch "$switch" --cut "$cut" --doubling "$doubling" --tree "$tree" --out "$policy"
+```
+
+`--family` 的切换检查覆盖 main 和 extended。生成器要求该 CP 的形状完整、两组输入均有全体 Rank 的切换记录。表内仅允许连续分区，C1 仅自动选择零切点且独立发送段优先。策略、复用和拒绝条件见设计文档。切换指纹检查只用于回归。
+
 ### 多卡配对采集
 
 每个 Rank 单独设置 `RANK`、`LOCAL_RANK`、`WORLD_SIZE`、`MASTER_ADDR`、`MASTER_PORT` 和 SHMEM 的 `BOOTSTRAP`，各 Rank 在同一结果目录下写入不同文件。以下示例要求已经启动完整的 128 个进程，且每个进程绑定不同的物理卡。扩展表 CP128 的下标为 54 至 71，可按头数分成每批 6 例。主表 CP2、CP4、CP8 分别取 0～17、18～35、36～53，改用 `--suite main`。
