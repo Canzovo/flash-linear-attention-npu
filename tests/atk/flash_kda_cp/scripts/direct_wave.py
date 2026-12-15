@@ -32,10 +32,22 @@ class Projection:
         return max(range(len(self.end_us)), key=self.end_us.__getitem__)
 
 
-def project(plan, heads, costs, links, *, workers=16, cache_tiles=160, window_helpers=True):
+def pair_eligible(plan):
+    """Both heads must fit the shared cache on every rank of a direct wave."""
+    return plan.layout == "contiguous" and all(
+        2 * part.cu_seqlens[-1] <= 160 * 64 and
+        all((seg.stop - seg.start) % 128 == 0 for seg in part.segments)
+        for part in plan.partitions
+    )
+
+
+def project(plan, heads, costs, links, *, workers=16, cache_tiles=160, window_helpers=True,
+            paired=False, local_first=False):
     """Model send-first with blocking FP32 handoffs on a fixed topology.
 
     links maps directed physical PE pairs to the elapsed ready/copy/ack time.
+    Paired waves still use 16 workers. Each worker interleaves two heads.
+    Supply elapsed costs and link latency for the entire pair in that case.
     For a split segment only its first window can prepare before H arrives.
     Per-rank wait values are diagnostics, never summed across ranks for latency.
     """
@@ -43,14 +55,16 @@ def project(plan, heads, costs, links, *, workers=16, cache_tiles=160, window_he
         raise ValueError("requires a calibrated contiguous family")
     if workers != 16 or cache_tiles not in (128, 160) or (cache_tiles > 128 and not window_helpers):
         raise ValueError("unsupported C1 cache layout or group count")
+    if paired and (cache_tiles != 160 or not pair_eligible(plan)):
+        raise ValueError("paired waves need two aligned heads on every rank")
     pes = plan.rank_to_pe
     n = len(pes)
     end = [costs.setup] * n
     wait = [0.0] * n
     first = [0.0] * n
     ack = [0.0] * n
-    order = [cut_order(plan, r, True) for r in range(n)]
-    for wave in range(0, heads, workers):
+    order = [cut_order(plan, r, True, local_first=local_first) for r in range(n)]
+    for wave in range(0, heads, 2 * workers if paired else workers):
         # A send blocks the source until its consumer has also arrived.
         # A rank with two independent segments can send before receiving.
         cursor = [0] * n

@@ -110,7 +110,8 @@ def rows(root, world, host_only=False):
                 raise ValueError(f"invalid output {data}")
             index, iteration = data["index"], data["iteration"]
             metadata.add((data["suite"], data["gate"]))
-            plan = data["scan"], data.get("cut"), data.get("send_first", False)
+            plan = (data["scan"], data.get("cut"), data.get("send_first", False),
+                    data.get("local_first", False))
             if plans.setdefault(index, plan) != plan:
                 raise ValueError("inconsistent strategy for the same case")
             expected = ["base", "fused"] if iteration % 2 == 0 else ["fused", "base"]

@@ -56,12 +56,15 @@ class Bridge:
     """One device and one stream. The input tensors are owned by the caller."""
 
     def __init__(self, rank, world, scan, hosts_by_pe=None, cut=None, rank_to_pe=None, policy=None,
-                 send_first=False, native=False):
+                 send_first=False, native=False, local_first=False):
         self.rank_to_pe = tuple(range(world)) if rank_to_pe is None else tuple(rank_to_pe)
         if sorted(self.rank_to_pe) != list(range(world)):
             raise ValueError("invalid SHMEM PE mapping")
         if send_first and scan not in (1, 3):
             raise ValueError("send-first requires C1 or C3")
+        if local_first and (scan != 3 or cut != 0 or not send_first):
+            raise ValueError("local-first requires zero cut and send-first")
+        self.local_first = local_first
         self.send_first = send_first
         self.cut = cut
         self.hosts_by_pe = tuple(hosts_by_pe) if hosts_by_pe is not None else None
@@ -105,7 +108,7 @@ class Bridge:
         # Scope real device, fixed safe-gate mode, build and policy to this session.
         # Gate test distribution has no role in planning.
         key = (tuple(case["cu_seqlens"]), heads, n, case["partition_layout"], device,
-               self.rank_to_pe, self.hosts_by_pe, self.scan, self.cut, self.send_first)
+               self.rank_to_pe, self.hosts_by_pe, self.scan, self.cut, self.send_first, self.local_first)
         cached = self.cache.get(key)
         if cached is None:
             plan = build_plan(key[0], self.rank_to_pe, layout=key[3], hosts_by_pe=self.hosts_by_pe)
@@ -118,7 +121,8 @@ class Bridge:
             # outgoing segments first. Store the effective mode with its device plan.
             cut = 0 if self.policy and scan == 3 else self.cut
             send_first = (scan == 3) if self.policy else self.send_first
-            order = cut_order(plan, self.rank, send_first, require_incoming=scan == 1)
+            order = cut_order(plan, self.rank, send_first, require_incoming=scan == 1,
+                              local_first=self.local_first)
             for i in order:
                 seg = part.segments[i]
                 chain = plan.chains[seg.seq]
@@ -187,6 +191,8 @@ def main():
     strategy.add_argument("--cut", type=int, choices=range(5), help="Fixed prefix in quarters")
     strategy.add_argument("--policy", type=Path, help="Offline C2/C3 calibration for this benchmark build")
     parser.add_argument("--native", action="store_true", help="Use the optional ATen adapter for the same bridge")
+    parser.add_argument("--local-first", action="store_true",
+                        help="In C1 zero-cut, process local sequences before a terminal receive")
     parser.add_argument("--send-first", action="store_true", help="C1/C3 independent outgoing segment first")
     parser.add_argument("--hosts-by-pe", type=int, nargs="+",
                         help="Physical host index of each SHMEM PE in launcher order")
@@ -196,6 +202,8 @@ def main():
     rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     if args.cut is not None:
         args.scan = 3
+    if args.local_first and (args.cut != 0 or not args.send_first):
+        parser.error("--local-first requires --cut 0 --send-first")
     topology = tuple(args.hosts_by_pe) if args.hosts_by_pe else None
     if (args.scan == 2 or args.policy) and (not topology or len(topology) != world or min(topology) < 0):
         parser.error("tree benchmark requires one nonnegative host index per PE")
@@ -207,7 +215,7 @@ def main():
     dist.barrier()
     torch.npu.synchronize()
     fused = Bridge(rank, world, args.scan, topology, args.cut, policy=args.policy,
-                   send_first=args.send_first, native=args.native)
+                   send_first=args.send_first, native=args.native, local_first=args.local_first)
     sync = ct.CDLL("libascendcl.so").aclrtSynchronizeDeviceWithTimeout
     sync.argtypes = [ct.c_int32]
     matrix = list(cases(args.suite))
@@ -244,7 +252,7 @@ def main():
             a, b = (outputs[name].float() for name in ("base", "fused"))
             delta = b - a
             row = dict(index=index, suite=args.suite, gate=args.gate, scan=fused.last_scan, cut=fused.last_cut,
-                       send_first=fused.last_send_first,
+                       send_first=fused.last_send_first, local_first=fused.local_first,
                        heads=case["heads"], tokens=case["tokens"], layout=case["layout"],
                        rank=rank, iteration=iteration, order=[v for v, _ in pair],
                        inputs=fingerprint, outputs=current, stable=current == first,

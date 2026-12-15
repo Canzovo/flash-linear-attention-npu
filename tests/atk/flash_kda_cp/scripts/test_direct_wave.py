@@ -3,7 +3,8 @@
 import pytest
 
 from _kda_cp_plan import build_plan
-from direct_wave import WaveCost, project
+from direct_wave import WaveCost, pair_eligible, project
+from scan_links import cut_order
 from schedule import direct_windows
 
 
@@ -75,3 +76,51 @@ def test_window_boundaries_do_not_issue_extra_handoffs():
     timing = project(plan, 32, WaveCost(0, 0, 0, 0, 0), {(1, 0): 4})
     assert timing.end_us == (8, 8)
     assert timing.wait_us == (0, 0)
+
+
+def test_pair_needs_alignment_and_capacity_globally():
+    assert pair_eligible(build_plan((0, 10240), [1, 0]))
+    for edges in ((0, 10496), (0, 512, 769, 1024)):
+        plan = build_plan(edges, [1, 0])
+        assert not pair_eligible(plan)
+        with pytest.raises(ValueError, match="aligned"):
+            project(plan, 32, WaveCost(0, 0, 1, 1, 0), {}, paired=True)
+
+
+def test_pair_costs_cover_both_heads_and_both_messages():
+    plan = build_plan((0, 1024), [1, 0])
+    costs = WaveCost(10, 0, 2, 1, 0)
+    result = project(plan, 32, costs, {(1, 0): 3}, paired=True)
+    assert result.end_us == (37, 45)
+    assert result.first_wait_us == (0, 8)
+    with pytest.raises(ValueError, match="aligned"):
+        project(plan, 32, costs, {(1, 0): 3}, paired=True, cache_tiles=128)
+
+
+def test_terminal_work_can_hide_wait_or_delay_the_sender():
+    costs = WaveCost(0, 0, 1, 1, 0)
+    links = {(0, 1): 0, (1, 2): 0}
+    plan = build_plan((0, 1280, 1408, 1536), [0, 1, 2])
+    assert cut_order(plan, 2, True, local_first=True) == [1, 2, 0]
+    before = project(plan, 32, costs, links, paired=True)
+    after = project(plan, 32, costs, links, paired=True, local_first=True)
+    assert before.first_wait_us[2] - after.first_wait_us[2] == 8
+    assert max(before.end_us) - max(after.end_us) == 8
+    # Both ranks have 384 independent tokens, so delaying the Ack
+    # serializes the sender's local work after the receiver's local work.
+    plan = build_plan((0, 384, 640, 1024), [0, 1])
+    before = project(plan, 32, costs, links, paired=True)
+    after = project(plan, 32, costs, links, paired=True, local_first=True)
+    assert after.ack_wait_us[0] > before.ack_wait_us[0]
+    assert max(after.end_us) > max(before.end_us)
+
+
+def test_terminal_order_does_not_move_sends_or_affect_default():
+    plan = build_plan((0, 768, 1280, 1536), [2, 1, 0])
+    assert cut_order(plan, 1, True, local_first=True) == [1, 0]
+    assert cut_order(plan, 2, True) == [0, 1]
+    assert cut_order(plan, 2, True, local_first=True) == [1, 0]
+    with pytest.raises(ValueError):
+        cut_order(plan, 2, local_first=True)
+    with pytest.raises(ValueError):
+        cut_order(plan, 2, True, require_incoming=True, local_first=True)

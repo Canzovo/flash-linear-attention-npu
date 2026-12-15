@@ -36,7 +36,7 @@ def cases(world, shapes=CASES):
 DEFAULT_GATES = ("G0", "G6")
 
 
-def run(reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES, *, native=False):
+def run(reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES, *, native=False, local_first=False):
     import torch
     from matrix import g0_npu_inputs
     from paired import Bridge, digest
@@ -47,7 +47,7 @@ def run(reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES, *, native=False):
     rank = topology.index(pe)
     scan = 1 if cut is None else 3
     session = Bridge(rank, world, scan, cut=cut, rank_to_pe=topology, send_first=cut is not None,
-                     native=native)
+                     native=native, local_first=local_first)
     shapes = list(cases(world, matrix))
     records = {}
     # A local mismatch must not strand peers in the next collective. Defer
@@ -118,6 +118,7 @@ def audit(directory, world, reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--local-first", action="store_true", help="C1 terminal receive after local sequences")
     parser.add_argument("--native", action="store_true", help="Exercise the optional ATen adapter")
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--compare", type=Path, nargs=2, metavar=("CONTROL", "CANDIDATE"))
@@ -131,6 +132,8 @@ def parse_args(argv=None):
                        help="Check trailing full batches at the end of a long C3 chain")
     parser.set_defaults(matrix=CASES)
     args = parser.parse_args(argv)
+    if args.local_first and args.cut != 0:
+        parser.error("--local-first requires --cut 0")
     if args.compare:
         if not args.world or args.compare[0].resolve() == args.compare[1].resolve():
             parser.error("supply a world and distinct measurements")
@@ -148,4 +151,4 @@ if __name__ == "__main__":
             raise ValueError(f"fingerprint mismatch at record {mismatch}")
         print(len(a), "matched records")
     else:
-        run(args.reverse, gates, args.cut, matrix, native=args.native)
+        run(args.reverse, gates, args.cut, matrix, native=args.native, local_first=args.local_first)

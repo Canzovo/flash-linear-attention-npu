@@ -133,3 +133,11 @@ def test_separate_reports_for_g7(tmp_path, monkeypatch):
         row, = csv.DictReader(source)
         assert row["gate"] == "G7" and float(row["speedup"]) == 2
     assert not (out / "main_calls.csv.gz").exists()
+
+
+def test_local_first_label_is_specific_to_direct_c1():
+    row = dict(scan=3, cut=0, send_first=True, local_first=True)
+    assert strategy(row) == "C1-0/4-send-first-local-first"
+    for bad in (dict(scan=1), dict(cut=1), dict(send_first=False), dict(local_first=1)):
+        with pytest.raises(ValueError):
+            strategy({**row, **bad})

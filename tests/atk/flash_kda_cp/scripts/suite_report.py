@@ -30,6 +30,11 @@ def strategy(row):
     send_first = row.get("send_first", False)
     if type(send_first) is not bool or (send_first and scan not in (1, 3)):
         raise ValueError("invalid outgoing segment order")
+    local_first = row.get("local_first", False)
+    if type(local_first) is not bool or (local_first and (scan != 3 or cut != 0 or not send_first)):
+        raise ValueError("invalid terminal segment order")
+    if local_first:
+        return "C1-0/4-send-first-local-first"
     if scan == 3 and cut in range(5):
         return f"C1-{cut}/4" + ("-send-first" if send_first else "")
     if cut is not None or scan not in (0, 1, 2):

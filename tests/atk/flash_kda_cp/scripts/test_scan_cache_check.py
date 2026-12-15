@@ -15,6 +15,13 @@ def test_native_adapter_keeps_case_selection():
     assert args.matrix == CASES
 
 
+def test_terminal_order_requires_zero_cut():
+    assert parse_args(["--local-first", "--cut", "0"]).local_first
+    for args in ([], ["--cut", "1"], ["--bank-boundaries"]):
+        with pytest.raises(SystemExit):
+            parse_args(["--local-first", *args])
+
+
 def test_bank_boundaries():
     matrix = list(cases(4, BANK_CASES))
     assert len(matrix) == 14

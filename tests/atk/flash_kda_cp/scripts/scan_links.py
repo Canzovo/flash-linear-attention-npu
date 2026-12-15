@@ -109,8 +109,10 @@ def fixed_cuts(plan, rank, quarter):
     return cuts
 
 
-def cut_order(plan, rank, send_first=False, *, require_incoming=False):
+def cut_order(plan, rank, send_first=False, *, require_incoming=False, local_first=False):
     """Return local indices only. Preserve logical peers, positions and channels."""
+    if local_first and (not send_first or require_incoming):
+        raise ValueError("local-first needs the direct send-first order")
     part = plan.partitions[rank]
     order = list(range(len(part.segments)))
     if send_first:
@@ -126,6 +128,10 @@ def cut_order(plan, rank, send_first=False, *, require_incoming=False):
         # Issue that independent segment before waiting for an entry.
         if len(order) > 1 and part.segments[-1] != plan.chains[part.segments[-1].seq][-1]:
             order.insert(0, order.pop())
+        elif local_first and len(order) > 1 and first != plan.chains[first.seq][0]:
+            # Only the first segment needs an incoming state. Without
+            # an outgoing edge, every other sequence is wholly local.
+            order.append(order.pop(0))
     return order
 
 
