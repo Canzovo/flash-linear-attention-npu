@@ -55,6 +55,9 @@ def run(reverse, gates=DEFAULT_GATES, cut=None):
     session = Bridge(rank, world, scan, cut=cut, rank_to_pe=topology, send_first=cut is not None)
     shapes = list(cases(world))
     records = {}
+    # A local mismatch must not strand peers in the next collective. Defer
+    # value checks until close, but let runtime and transport errors propagate.
+    failures = []
     try:
         # Recreate inputs on the reverse visit, after unrelated heads and
         # segment layouts have reused both the cache and the communication slots.
@@ -65,24 +68,27 @@ def run(reverse, gates=DEFAULT_GATES, cut=None):
                     set_gate(inputs[3], gate)
                     fingerprint = digest(inputs)
                     y = session(inputs, dict(case, gate=gate), rank)
-                    if session.last_scan != scan or not torch.isfinite(y).all().item():
-                        raise ValueError("unexpected path or non-finite result")
+                    finite = bool(torch.isfinite(y).all().item())
                     key = case["heads"], case["tokens"], case["layout"], gate
                     record = dict(pe=pe, rank=rank, world=world, heads=key[0], tokens=key[1],
                                   layout=key[2], gate=gate, inputs=fingerprint, output=digest((y,)))
                     if cut is not None:
                         record.update(scan=scan, cut=cut, send_first=True)
-                    if digest(inputs) != fingerprint:
-                        raise ValueError("input modified")
-                    if visit == 0:
-                        records[key] = record
-                    elif records[key] != record:
-                        raise ValueError(f"cache revisit changed at {key}")
+                    after = digest(inputs)
+                    first = records.setdefault(key, record)
+                    if session.last_scan != scan or not finite or after != fingerprint or first != record:
+                        failures.append(dict(visit=visit, observed=record, first=first, finite=finite,
+                                             actual_scan=session.last_scan, expected_scan=scan, inputs_after=after))
                     del inputs, y
         if len(session.cache) != len(shapes) or len(records) != len(gates) * len(shapes):
             raise ValueError("unexpected plan or record count")
     finally:
         session.close()
+    if failures:
+        with Path(f"cache-failures-{pe}.jsonl").open("x") as out:
+            for failure in failures:
+                print(json.dumps(failure), file=out)
+        raise ValueError(f"{len(failures)} failed cache checks on PE {pe}")
     with Path(f"cache-{pe}.jsonl").open("x") as out:
         for row in records.values():
             print(json.dumps(row), file=out)

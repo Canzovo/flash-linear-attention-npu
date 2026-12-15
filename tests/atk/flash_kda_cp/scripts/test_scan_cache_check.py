@@ -1,9 +1,11 @@
 # Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
 import json
+import sys
+from types import SimpleNamespace
 
 import pytest
 
-from scan_cache_check import audit, cases
+from scan_cache_check import audit, cases, run
 
 
 def test_cache_matrix():
@@ -68,3 +70,60 @@ def test_fixed_cut_is_part_of_trace(tmp_path, cut):
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     with pytest.raises(ValueError):
         audit(tmp_path, 2, True, cut=cut)
+
+
+@pytest.mark.parametrize("defect", ("output", "input", "scan", "nan", "runtime"))
+def test_worker_does_not_leave_peers_on_value_mismatch(tmp_path, monkeypatch, defect):
+    calls = []
+    closed = []
+    shapes = list(cases(4))[:2]
+
+    class Session:
+        def __init__(self, *args, **kwargs):
+            self.cache = {}
+
+        def __call__(self, inputs, case, rank):
+            self.last_scan = 1
+            self.cache[case["layout"]] = True
+            calls.append(case["layout"])
+            if len(calls) == 3:
+                if defect == "runtime":
+                    raise RuntimeError("transport failed")
+                if defect == "input":
+                    inputs[0] = "changed"
+                if defect == "scan":
+                    self.last_scan = 2
+                if defect in ("output", "nan"):
+                    return defect
+            return "ok"
+
+        def close(self):
+            closed.append(len(calls))
+
+    def isfinite(result):
+        return SimpleNamespace(all=lambda: SimpleNamespace(item=lambda: result != "nan"))
+
+    torch = SimpleNamespace(npu=SimpleNamespace(set_device=lambda i: None), isfinite=isfinite)
+    matrix = SimpleNamespace(g0_npu_inputs=lambda *args: ["x"] * 4)
+    paired = SimpleNamespace(Bridge=Session, digest=lambda values: "".join(values))
+    for name, module in (("torch", torch), ("matrix", matrix), ("paired", paired)):
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr("scan_cache_check.cases", lambda world: shapes)
+    monkeypatch.chdir(tmp_path)
+    for key, val in (("RANK", "0"), ("LOCAL_RANK", "0"), ("WORLD_SIZE", "4")):
+        monkeypatch.setenv(key, val)
+    if defect == "runtime":
+        with pytest.raises(RuntimeError, match="transport failed"):
+            run(True, ("G0",))
+        assert closed == [3]
+        return
+    with pytest.raises(ValueError, match="1 failed cache checks on PE 0"):
+        run(True, ("G0",))
+    assert closed == [4] and calls == ["dense", "packed", "packed", "dense"]
+    assert not (tmp_path / "cache-0.jsonl").exists()
+    failure = json.loads((tmp_path / "cache-failures-0.jsonl").read_text())
+    assert failure["visit"] == 1 and failure["observed"]["rank"] == 3
+    assert failure["first"]["output"] == "ok"
+    assert failure["finite"] == (defect != "nan")
+    assert (failure["actual_scan"] != failure["expected_scan"]) == (defect == "scan")
+    assert (failure["inputs_after"] != failure["first"]["inputs"]) == (defect == "input")
