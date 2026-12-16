@@ -131,7 +131,8 @@ class Bridge:
         # Scope real device, fixed safe-gate mode, build and policy to this session.
         # Gate test distribution has no role in planning.
         key = (tuple(case["cu_seqlens"]), heads, n, case["partition_layout"], device,
-               self.rank_to_pe, self.hosts_by_pe, self.scan, self.cut, self.send_first, self.local_first, self.direct, self.pair_heads)
+               self.rank_to_pe, self.hosts_by_pe, self.scan, self.cut, self.send_first, self.local_first,
+               self.direct, self.pair_heads, self.scan_comparison)
         cached = self.cache.get(key)
         if cached is None:
             plan = build_plan(key[0], self.rank_to_pe, layout=key[3], hosts_by_pe=self.hosts_by_pe)
