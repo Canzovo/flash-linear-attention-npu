@@ -57,7 +57,7 @@ class Bridge:
 
     def __init__(self, rank, world, scan, hosts_by_pe=None, cut=None, rank_to_pe=None, policy=None,
                  send_first=False, native=False, local_first=False, direct_table=None, pair_heads=False,
-                 stream_table=None, column_table=None):
+                 stream_table=None, column_table=None, scan_comparison=None):
         self.rank_to_pe = tuple(range(world)) if rank_to_pe is None else tuple(rank_to_pe)
         if sorted(self.rank_to_pe) != list(range(world)):
             raise ValueError("invalid SHMEM PE mapping")
@@ -82,6 +82,12 @@ class Bridge:
             raise ValueError("column table requires 160-tile columns and stream calibration")
         if stream_table and (not direct_table or getattr(self.lib, "kda_stream_tiles", lambda: 0)() != 64):
             raise ValueError("stream table requires the 64-tile stream and direct calibration")
+        self.scan_comparison = None
+        if scan_comparison is not None:
+            if not column_table or not hasattr(self.lib, "kda_family_bytes"):
+                raise ValueError("scan comparison requires the calibrated shared C1/C3 build")
+            from direct_policy import ScanComparison
+            self.scan_comparison = ScanComparison(scan_comparison)
         self.direct = None
         self.pair_heads = pair_heads
         if direct_table or pair_heads:
@@ -141,8 +147,11 @@ class Bridge:
             local, pair, stream, columns = self.local_first, False, False, False
             if self.direct:
                 choice = self.direct.choose(plan, heads)
-                local, pair, stream = choice.local_first, choice.paired, choice.stream
-                columns = choice.columns
+                if self.scan_comparison and self.scan_comparison.use_scan(plan, heads, choice):
+                    scan, cut, send_first = 1, None, False
+                else:
+                    local, pair, stream = choice.local_first, choice.paired, choice.stream
+                    columns = choice.columns
             elif self.pair_heads:
                 from direct_wave import pair_eligible
                 pair = pair_eligible(plan)
@@ -220,6 +229,7 @@ def main():
     strategy.add_argument("--cut", type=int, choices=range(5), help="Fixed prefix in quarters")
     strategy.add_argument("--policy", type=Path, help="Offline C2/C3 calibration for this benchmark build")
     parser.add_argument("--native", action="store_true", help="Use the optional ATen adapter for the same bridge")
+    parser.add_argument("--scan-comparison", type=Path, help="Compare the selected one-host C1 with C3")
     parser.add_argument("--column-table", type=Path, help="Optional resident V-slice model")
     parser.add_argument("--stream-table", type=Path, help="Optional cost model for dedicated producers")
     parser.add_argument("--direct-table", type=Path, help="One-host direct wave calibration")
@@ -235,6 +245,8 @@ def main():
     rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     if args.cut is not None:
         args.scan = 3
+    if args.scan_comparison and not args.column_table:
+        parser.error("scan-comparison requires column-table")
     if args.column_table and not args.stream_table:
         parser.error("column-table requires stream-table")
     if args.stream_table and not args.direct_table:
@@ -259,7 +271,7 @@ def main():
     fused = Bridge(rank, world, args.scan, topology, args.cut, policy=args.policy,
                    send_first=args.send_first, native=args.native, local_first=args.local_first,
                    direct_table=args.direct_table, pair_heads=args.pair_heads, stream_table=args.stream_table,
-                   column_table=args.column_table)
+                   column_table=args.column_table, scan_comparison=args.scan_comparison)
     sync = ct.CDLL("libascendcl.so").aclrtSynchronizeDeviceWithTimeout
     sync.argtypes = [ct.c_int32]
     matrix = list(cases(args.suite))

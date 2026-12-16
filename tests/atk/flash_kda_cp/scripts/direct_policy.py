@@ -1,10 +1,11 @@
 # Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
-"""Frozen one-host C1 calibration for the experimental benchmark bridge."""
+"""Frozen one-host C1 and C3 calibration for the experimental benchmark bridge."""
 import csv
 from dataclasses import dataclass
 from math import isfinite
 from statistics import median
 
+from schedule import LinkTiming, ScanCost, project_scan
 from direct_wave import StreamCost, WaveCost, pair_eligible, project
 
 
@@ -117,3 +118,42 @@ class DirectPolicy:
         if best > 0.95 * options[0].end_us:
             return options[0]
         return next(x for x in options if x.end_us <= min(1.02 * best, 0.95 * options[0].end_us))
+
+
+class ScanComparison:
+    """Compare an existing direct plan with a whole-chain doubling scan."""
+
+    def __init__(self, table):
+        with open(table, newline="") as f:
+            folds = list(csv.DictReader(f))
+        if sorted(int(r["excluded_hv"]) for r in folds) != [32, 64, 96]:
+            raise ValueError("expected three scan calibration folds")
+
+        def pooled(name):
+            values = [float(r[name]) for r in folds]
+            if any(not isfinite(v) or v < 0 for v in values):
+                raise ValueError("invalid scan calibration")
+            return median(values)
+
+        # Prepare is fitted with a helper covering one quarter of the tiles.
+        # project_scan already discounts the tiles assigned to helpers.
+        merge = pooled("merge")
+        self.cost = ScanCost(pooled("setup"), pooled("scan_segment"), pooled("prepare") * 4 / 3,
+                             pooled("summary"), pooled("bank"), pooled("finish"), merge, merge / 2)
+        self.latency = pooled("latency")
+        if min(self.cost.prepare, self.cost.finish, self.cost.summary, merge, self.latency) <= 0:
+            raise ValueError("expected positive stage and link costs")
+
+    def get(self, key):
+        # The shared C3 kernel sends one H or both matrices of a summary.
+        _, _, matrices, _, protocol = key
+        if protocol != "family_C3" or matrices not in (1, 2):
+            raise ValueError("unexpected scan transfer")
+        half = self.latency * matrices / 2
+        return LinkTiming(half, half, 0.0)
+
+    def use_scan(self, plan, heads, direct):
+        if any(len(runs) != 1 for runs in plan.groups):
+            raise ValueError("expected a single-host plan")
+        end = project_scan(plan, heads, "C3", self.cost, self)
+        return max(end) <= 0.95 * direct.end_us

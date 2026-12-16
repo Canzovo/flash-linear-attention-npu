@@ -6,8 +6,9 @@ from pathlib import Path
 import pytest
 
 from _kda_cp_plan import build_plan
-from direct_policy import DirectPolicy
+from direct_policy import DirectChoice, DirectPolicy, ScanComparison
 from direct_wave import StreamCost, WaveCost, pair_eligible, project
+from schedule import project_scan
 from suite_report import strategy
 
 
@@ -213,3 +214,49 @@ def test_column_strategy_is_exclusive():
                    dict(scan=2), dict(column_heads=1), dict(send_first=False)):
         with pytest.raises(ValueError):
             strategy({**row, **change})
+
+
+@pytest.mark.parametrize("cp", [2, 4, 8, 16])
+@pytest.mark.parametrize("heads", [32, 64, 96])
+def test_one_host_scan_routing(cp, heads):
+    parent = Path(__file__).with_name("calibration")
+    compare = ScanComparison(parent / "a3_scan.csv")
+    policy = DirectPolicy(parent / "a3_direct.csv", parent / "a3_stream.csv", parent / "a3_columns.csv")
+    for n in (2048, 4096, 8192, 16384):
+        total = n * cp
+        for edges in ((0, total), (0, total // 16, 3 * total // 16, 13 * total // 16, total)):
+            decisions = []
+            for mapping in (range(cp), reversed(range(cp))):
+                plan = build_plan(edges, tuple(mapping), hosts_by_pe=(0,) * cp)
+                choice = policy.choose(plan, heads)
+                decisions.append(compare.use_scan(plan, heads, choice))
+            assert decisions[0] == decisions[1]
+            if cp == 8 and heads == 32:
+                assert decisions[0] == (len(edges) == 2)
+
+
+def test_scan_margin_is_global_and_requires_one_host():
+    compare = ScanComparison(Path(__file__).with_name("calibration") / "a3_scan.csv")
+    plan = build_plan((0, 8192), (0, 1), hosts_by_pe=(0, 0))
+    slowest = max(project_scan(plan, 64, "C3", compare.cost, compare))
+    assert not compare.use_scan(plan, 64, DirectChoice(False, False, slowest / 0.96))
+    assert compare.use_scan(plan, 64, DirectChoice(False, False, slowest / 0.94))
+    remote = build_plan((0, 8192), (0, 1), hosts_by_pe=(0, 1))
+    with pytest.raises(ValueError):
+        compare.use_scan(remote, 64, DirectChoice(False, False, slowest))
+    with pytest.raises(ValueError):
+        compare.get((0, 1, 3, 16, "family_C3"))
+
+
+@pytest.mark.parametrize("field,bad", [("excluded_hv", 64), ("summary", -1), ("merge", "inf"), ("latency", "nan")])
+def test_invalid_scan_calibration(tmp_path, field, bad):
+    with (Path(__file__).with_name("calibration") / "a3_scan.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    rows[0][field] = bad
+    path = tmp_path / "scan.csv"
+    with path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    with pytest.raises(ValueError):
+        ScanComparison(path)

@@ -2,6 +2,19 @@
 
 当前覆盖独立 CPU 数学标杆、FLA 元数据和 Triton Ascend 对照、直接发射的 A3 单 Kernel 前向。尚未归档 ATK 正式验收结果。直接调用程序没有安装到 Python 包。接口范围、状态精度和已测结果见[接口](../../../fla/ops/ascendc/cp/flash_kda_cp/docs/api.md)、[设计](../../../fla/ops/ascendc/cp/flash_kda_cp/docs/design.md)和[验证记录](../../../fla/ops/ascendc/cp/flash_kda_cp/docs/validation.md)。
 
+## 单机自适应对照
+
+在共享构建的单机连续分区上，使用 `paired.py` 的 `--native --cut 0 --send-first` 和实际的 `--hosts-by-pe`。将下列四个参数传给所有 Rank，表文件相对于脚本目录。前三项建立直接递推对照，第四项启用 C3 比较。保持原调用可以复测对照。
+
+```text
+--direct-table calibration/a3_direct.csv
+--stream-table calibration/a3_stream.csv
+--column-table calibration/a3_columns.csv
+--scan-comparison calibration/a3_scan.csv
+```
+
+该选项仅影响计划选择。比较性能时逐轮分别取两条路径的最慢 Rank，按形状及输入组分开汇总。G0 的结果不能代替真实模型验证。
+
 ## CPU 与参考实现
 
 在仓库根目录设置 `FLA_SOURCE` 指向 FLA 提交 `2d065147b71a24af8f92e9fe29a20869d0b40a13` 的检出目录。CPU 用例使用 PyTorch、pytest 和 einops。未设置该变量时跳过可选的 FLA 朴素实现对照。
