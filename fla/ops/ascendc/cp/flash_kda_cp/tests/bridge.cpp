@@ -10,12 +10,12 @@ namespace {
 uint8_t* arena = nullptr;
 uint64_t ffts = 0;
 int nextEpoch = 0;
-constexpr size_t HEAP_BYTES = (TEST_SCAN ? 192ULL : 64ULL) << 20;
+constexpr size_t HEAP_BYTES = (TEST_SCAN ? (TEST_PREP_HELPERS == 8 ? 196ULL : 192ULL) : 64ULL) << 20;
 constexpr size_t BYTES_PER_GROUP = TEST_SCAN ? sizeof(ScanGroup) +
     (TEST_SCAN == 2 ? sizeof(TreeScratch) : 0) : GROUP_BYTES;
 static_assert(TEST_GROUPS > 0 && TEST_GROUPS <= MAX_GROUPS);
 constexpr int HELPERS = TEST_PREP_HELPERS;
-static_assert(HELPERS == 0 || (HELPERS == 4 && TEST_SCAN != 0 && TEST_GROUPS == HELPERS * FANOUT));
+static_assert(HELPERS == 0 || ((HELPERS == 4 || HELPERS == 8) && TEST_SCAN != 0 && TEST_GROUPS == HELPERS * FANOUT));
 #ifdef FLA_CP_STREAM
 constexpr size_t STREAM_BYTES = FlashKdaCp::BT * FlashKdaCp::BT * sizeof(uint16_t);
 #else
@@ -23,7 +23,7 @@ constexpr size_t STREAM_BYTES = 0;
 #endif
 constexpr size_t ALLOCATION = STREAM_BYTES + TEST_GROUPS * BYTES_PER_GROUP + HELPERS * sizeof(PrepHelper) +
                               (TEST_SCAN ? sizeof(Summary) : 0);
-static_assert(ALLOCATION < HEAP_BYTES && TEST_GROUPS + HELPERS <= MAX_GROUPS);
+static_assert(ALLOCATION < HEAP_BYTES && TEST_GROUPS + HELPERS <= 24);
 }
 
 #ifdef FLA_CP_FAMILY
@@ -69,6 +69,16 @@ extern "C" int kda_column_tiles()
 
 extern "C" int kda_init(int rank, int world, const char* endpoint)
 {
+    if constexpr (HELPERS == 8) {
+        int32_t device = -1;
+        int64_t cube = 0, vec = 0;
+        if (aclrtGetDevice(&device) != ACL_SUCCESS ||
+            aclrtGetDeviceInfo(device, ACL_DEV_ATTR_CUBE_CORE_NUM, &cube) != ACL_SUCCESS ||
+            aclrtGetDeviceInfo(device, ACL_DEV_ATTR_VECTOR_CORE_NUM, &vec) != ACL_SUCCESS ||
+            cube < TEST_GROUPS + HELPERS || vec < 2 * (TEST_GROUPS + HELPERS)) {
+            return -3;
+        }
+    }
     aclshmemx_init_attr_t attr{};
     if (arena || !endpoint || std::strlen(endpoint) >= sizeof(attr.ip_port) ||
         world < 2 || world > 128 || rank < 0 || rank >= world) {
@@ -146,7 +156,8 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
         if (key != GET_TPL_TILING_KEY(TEST_GATE, 5, HELPERS)) {
             return -1;
         }
-        KdaCpStream<TEST_GATE><<<TEST_GROUPS + HELPERS, nullptr, stream>>>(
+        // Four independent teams of four producers and one consumer.
+        KdaCpStream<TEST_GATE><<<4 * 5, nullptr, stream>>>(
             ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch++);
         return 0;
     }

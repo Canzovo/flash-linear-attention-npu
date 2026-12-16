@@ -15,6 +15,12 @@
 
 该选项仅影响计划选择。比较性能时逐轮分别取两条路径的最慢 Rank，按形状及输入组分开汇总。G0 的结果不能代替真实模型验证。
 
+### A3 单机按工作量分配准备任务
+
+测试共享桥时同时设置 `TEST_CP_FAMILY=1`、`TEST_CP_PAIR=1`、`TEST_CP_STREAM=1`、`TEST_CP_COLUMNS=1`。保留 16 个主组、128 块主缓存、流水级 2 和原有重叠选项。选择 `TEST_PREP_HELPERS=8` 启用按任务量计算的分工。设备至少需要 24 个 Cube 核和 48 个 Vector 核，桥接库在初始化前检查。所有 Rank 使用相同构建，重新启动进程。原四组对照保持 `TEST_PREP_HELPERS=4`。
+
+主测试按每卡 2K、4K、8K，G0 和 G3 分表。16K 单列回归。每次先记录首轮，热轮逐次在各自路径上取最慢 Rank，按形状取中位数。Kernel 加速比等于同批三段式含 CP 任务总耗时除以融合任务耗时。同步区间和设备任务分开统计。分工实现和约束见[设计](../../../fla/ops/ascendc/cp/flash_kda_cp/docs/design.md)。
+
 ## CPU 与参考实现
 
 在仓库根目录设置 `FLA_SOURCE` 指向 FLA 提交 `2d065147b71a24af8f92e9fe29a20869d0b40a13` 的检出目录。CPU 用例使用 PyTorch、pytest 和 einops。未设置该变量时跳过可选的 FLA 朴素实现对照。

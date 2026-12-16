@@ -199,15 +199,52 @@ def prepare_suffix(tokens, segments, cache_tiles=128):
     return tokens // (4 * 128) * 128
 
 
-def direct_windows(tokens, cache_tiles=160, *, window_helpers=True):
+def prepare_split(tokens, heads, workers, helpers, mode, *, bank=False):
+    """Predict (suffix, early prefix) in tokens for the A3 work-sharing build."""
+    if not (0 < tokens <= 10240 and heads in (32, 64, 96) and workers == 16 and helpers in (4, 8)):
+        raise ValueError("unsupported Prepare geometry")
+    if mode not in ("direct", "pair", "columns", "summary", "entry"):
+        raise ValueError("unknown Prepare use")
+    if bank and (tokens > 8192 or mode not in ("summary", "entry")):
+        raise ValueError("no disjoint early bank")
+    if tokens % 128 or tokens < 256:
+        return 0, 0
+    jobs = tokens // 128
+    width = workers * (2 if mode == "pair" else 1)
+    waves = (heads + width - 1) // width
+    active = min(heads, workers)
+    fan = (active + helpers - 1) // helpers
+    prep = {"pair": 707, "columns": 631}.get(mode, 651)
+    consume = {"pair": 169, "columns": 235, "summary": 519, "entry": 0, "direct": 309}[mode]
+    lag = (fan - 1) * 775 + (consume // 2 if mode == "summary" else 0)
+    rate = prep + consume
+    budget = jobs * rate - lag
+    if budget <= 0:
+        return 0, 0
+    suffix = budget // (rate + fan * prep)
+    front = 0
+    if bank and waves > 1 and suffix:
+        available = jobs * 309 + suffix * consume - fan * 775
+        if available > 0:
+            front = min(16, available // (fan * prep), jobs - suffix - 1)
+            suffix = (budget - prep * front * (waves - 1) // waves) // (rate + fan * prep)
+            if suffix <= 0:
+                return 0, 0
+    return suffix * 128, front * 128
+
+
+def direct_windows(tokens, cache_tiles=160, *, window_helpers=True, helpers=4, heads=None, mode="direct"):
     """Yield (tokens, helper tokens) for zero-cut C1, including the old control."""
     if tokens <= 0 or cache_tiles not in (128, 160) or (not window_helpers and cache_tiles != 128):
         raise ValueError("unsupported direct window")
+    if helpers not in (4, 8) or (helpers == 8 and cache_tiles != 160):
+        raise ValueError("expected a supported direct Prepare configuration")
     width = cache_tiles * 64
     for start in range(0, tokens, width):
         span = min(width, tokens - start)
         assist = (window_helpers or tokens <= width) and span % 128 == 0
-        yield span, span // 512 * 128 if assist else 0
+        suffix = prepare_split(span, heads, 16, helpers, mode)[0] if helpers == 8 else span // 512 * 128
+        yield span, suffix if assist else 0
 
 
 def prepare_front(tokens, segments, cache_tiles=128):

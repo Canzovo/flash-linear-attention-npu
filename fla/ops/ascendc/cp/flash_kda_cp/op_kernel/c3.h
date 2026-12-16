@@ -847,9 +847,9 @@ __aicore__ inline void PublishWeights(__gm__ ScanGroup& group, LocalTensor<float
     CrossCoreSetFlag<2, PIPE_MTE3>(2);
 }
 
-// Each helper prepares one suffix for each of four workers in head order.
+// Each helper prepares one suffix for each of FANOUT workers in head order.
 // Ready and done have a single writer per AIV and per cache generation.
-constexpr int FANOUT = 4;
+constexpr int FANOUT = TEST_PREP_HELPERS == 8 ? 2 : 4;
 struct PrepHelper {
     uint8_t prepare[KdaPrepare::Arch22::GroupBytes];
     int32_t ready[FANOUT][2][LINE_BYTES / sizeof(int32_t)];
@@ -1454,9 +1454,66 @@ __aicore__ inline void RunCut(__gm__ ScanGroup& group, __gm__ Summary& seed, con
 
 // Only resident, complete pairs are eligible. Their two H tensors are
 // independent and never alias an active summary or partial-tile output.
-__aicore__ inline int LocalTail(int len, bool direct)
+// Whole pairs of 64-token blocks are the scheduling unit. Stage costs
+// are rounded A3 dense calibration medians in 0.01 us per block. The
+// helper serializes one suffix per active producer. The worker can use
+// the preceding tiles before the first dependent read, never an assumed H.
+struct PrepSplit {
+    int tail;
+    int front;
+};
+
+enum class PrepUse { Direct, Pair, Columns, Summary, Entry };
+
+__aicore__ inline PrepSplit PlanPrepare(int len, int heads, int workers, int helpers, PrepUse use,
+                                        bool bank = false)
 {
-    return len <= (direct ? DIRECT_TOKENS : CACHE_TILES * BT) && len % (2 * BT) == 0 ? len / (8 * BT) * (2 * BT) : 0;
+    constexpr int unit = 2 * BT;
+    if (len % unit || len < 2 * unit || !helpers || !workers) return {0, 0};
+    const int jobs = len / unit;
+    const int perWave = use == PrepUse::Pair ? 2 * workers : workers;
+    const int waves = (heads + perWave - 1) / perWave;
+    const int active = heads < workers ? heads : workers;
+    const int fan = (active + helpers - 1) / helpers;
+    const int prep = use == PrepUse::Pair ? 707 : (use == PrepUse::Columns ? 631 : 651);
+    const int consume = use == PrepUse::Summary ? 519 : (use == PrepUse::Entry ? 0 :
+                        (use == PrepUse::Pair ? 169 : (use == PrepUse::Columns ? 235 : 309)));
+    // A startup per extra worker. The summary prefetch reads one tile
+    // before the normal join. Common startup on both paths cancels.
+    const int setup = (fan - 1) * 775;
+    const int lag = setup + (use == PrepUse::Summary ? consume / 2 : 0);
+    const int rate = prep + consume;
+    const int denom = rate + fan * prep;
+    const int budget = jobs * rate - lag;
+    if (budget <= 0) return {0, 0};
+    int suffix = budget / denom;
+    int front = 0;
+    if (bank && waves > 1 && suffix > 0) {
+        // Only a later head can use the idle interval after the current
+        // suffix. Count the remaining summary and output, excluding all
+        // communication delays. A prior wave owns the opposite bank.
+        constexpr int spare = (TileCache<CACHE_TILES>::Capacity - CACHE_TILES) / 2;
+        const int available = jobs * 309 + suffix * consume - fan * 775;
+        if (available > 0) {
+            const int capacity = available / (fan * prep);
+            front = capacity < spare ? capacity : spare;
+            if (front > jobs - suffix - 1) front = jobs - suffix - 1;
+            // First wave has no early work. Charge only the waves that
+            // actually use the prefix. Both partners derive the same split.
+            suffix = (budget - prep * front * (waves - 1) / waves) / denom;
+            if (suffix <= 0) return {0, 0};
+        }
+    }
+    return {suffix * unit, front * unit};
+}
+
+__aicore__ inline int LocalTail(int len, bool direct, int heads, PrepUse mode = PrepUse::Direct)
+{
+    if (len > (direct ? DIRECT_TOKENS : CACHE_TILES * BT) || len % (2 * BT)) return 0;
+    if constexpr (TEST_PREP_HELPERS == 8) {
+        return PlanPrepare(len, heads, TEST_GROUPS, TEST_PREP_HELPERS, mode).tail;
+    }
+    return len / (8 * BT) * (2 * BT);
 }
 
 template<int Slot, int Width = K>
@@ -1589,19 +1646,19 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
     const auto& view = *reinterpret_cast<__gm__ View*>(meta);
     auto groups = reinterpret_cast<__gm__ ScanGroup*>(arena);
     auto seed = reinterpret_cast<__gm__ Summary*>(groups + TEST_GROUPS);
-    auto eye = Bytes(seed + 1) + 4 * sizeof(PrepHelper) + TEST_GROUPS * sizeof(TreeScratch);
+    auto eye = Bytes(seed + 1) + TEST_PREP_HELPERS * sizeof(PrepHelper) + TEST_GROUPS * sizeof(TreeScratch);
     const Inputs src{q, k, v, gate, beta, aLog, output, view.tokens, view.heads};
     constexpr int width = K / 2, window = DIRECT_TOKENS / BT;
     constexpr int bytes = K / 2 * width * sizeof(float);
-    static_assert(window == 160 && FANOUT == 4);
+    static_assert(window == 160 && (FANOUT == 4 || FANOUT == 2));
     static_assert(TEST_GROUPS == 16 && LOCAL_X && OVERLAP_SCAN);
     int worker = GetBlockIdx();
     if ASCEND_IS_AIV {
         worker /= GetSubBlockNum();
     }
     const bool assist = worker >= 16;
-    const int first = assist ? (worker - 16) * 4 : worker;
-    auto& helper = reinterpret_cast<__gm__ PrepHelper*>(seed + 1)[first / 4];
+    const int first = assist ? (worker - 16) * FANOUT : worker;
+    auto& helper = reinterpret_cast<__gm__ PrepHelper*>(seed + 1)[first / FANOUT];
     auto& owner = groups[first];
     const int n = view.tokens, heads = view.heads;
     int seq = 0;
@@ -1612,11 +1669,11 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
             Segment part{vpart.start, vpart.stop, vpart.from, vpart.to, vpart.part};
             for (int pos = part.start; pos < part.stop; pos += window * BT, ++seq) {
                 const int live = part.stop - pos < window * BT ? part.stop - pos : window * BT;
-                const int tail = LocalTail(live, true);
+                const int tail = LocalTail(live, true, heads, PrepUse::Columns);
                 const int front = live - tail;
                 if (assist) {
                     if (!tail) continue;
-                    for (int j = 0; j < 4; ++j) {
+                    for (int j = 0; j < FANOUT; ++j) {
                         const int team = (first+j)/2;
                         const int side = j % 2;
                         const int head = wave + team + 8 * side;
@@ -1652,7 +1709,7 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
                         if (seq) {
                             for (int l = 4; l < 8; ++l) LocalWait(words+l*step,-stamp,owner);
                         }
-                        if (tail) LocalSignal(helper.ready[first%4][GetSubBlockIdx()],sign*(tag+8*side));
+                        if (tail) LocalSignal(helper.ready[first%FANOUT][GetSubBlockIdx()],sign*(tag+8*side));
                         CrossCoreSetFlag<2, PIPE_MTE3>(0);
                     }
                     if ASCEND_IS_AIC {
@@ -1675,7 +1732,7 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
                     }
                     auto dst = output + (pos * heads + wave + team) * K * 2;
                     const bool last = pos + live == part.stop;
-                    ColumnJoin join{&helper, (team % 2) * 2, sign * tag, front / BT};
+                    ColumnJoin join{&helper, (team * 2) % FANOUT, sign * tag, front / BT};
                     FinishPair<true, width>(bank, owner, dst, heads, live / BT, !last || part.to >= 0,
                                             0, &join, eye, side * width, &query);
                     if ASCEND_IS_AIC {
@@ -1709,7 +1766,7 @@ __global__ __mix__(1, 2) void KdaCpStream(uint64_t ffts, GM_ADDR arena, GM_ADDR 
     const auto& view = *reinterpret_cast<__gm__ View*>(meta);
     auto groups = reinterpret_cast<__gm__ ScanGroup*>(arena);
     auto seed = reinterpret_cast<__gm__ Summary*>(groups + TEST_GROUPS);
-    auto eye = Bytes(seed + 1) + 4 * sizeof(PrepHelper) + TEST_GROUPS * sizeof(TreeScratch);
+    auto eye = Bytes(seed + 1) + TEST_PREP_HELPERS * sizeof(PrepHelper) + TEST_GROUPS * sizeof(TreeScratch);
     const Inputs src{q, k, v, gate, beta, aLog, output, view.tokens, view.heads};
     constexpr int batch = 64, depth = 4;
     static_assert(TEST_GROUPS == 16 && LOCAL_X && OVERLAP_SCAN && 2 * batch * BT <= DIRECT_TOKENS);
@@ -1888,7 +1945,7 @@ __aicore__ inline void AssistParts(__gm__ ScanGroup* workers, __gm__ PrepHelper&
             const int width = direct ? DIRECT_TOKENS : part.stop - part.start;
             for (int pos = part.start; pos < part.stop; pos += width) {
                 const int len = part.stop - pos < width ? part.stop - pos : width;
-                const int suffix = LocalTail(len, direct);
+                const int suffix = LocalTail(len, direct, heads);
                 if (!suffix) {
                     continue;
                 }
@@ -1993,7 +2050,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                     const auto& v = view.parts[i];
                     Segment segment{v.start, v.stop, v.from, v.to, v.part};
                     const int pos = v.start, span = v.stop - v.start;
-                    const int tail = LocalTail(span, true), front = span - tail;
+                    const int tail = LocalTail(span, true, heads, PrepUse::Pair), front = span - tail;
                     if (assist) {
                         if (!tail) continue;
                         for (int side = 0; side < 2; ++side) {
@@ -2055,11 +2112,18 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
         static_assert(Helpers * FANOUT == TEST_GROUPS);
         if (groups == TEST_GROUPS && view.segments == 1 && view.parts[0].start == 0 &&
             view.parts[0].stop == n && n <= CACHE_TILES * BT && n % (2 * BT) == 0) {
-            suffix = n / (2 * BT * 4) * (2 * BT);
+            suffix = Cut ? LocalTail(n, true, heads) : n / (2 * BT * 4) * (2 * BT);
             if constexpr (OVERLAP_SCAN) {
                 front = Cut ? 0 : n * 3 / (2 * BT * 16) * (2 * BT);
             } else {
                 front = Cut ? 0 : n / (2 * BT * 8) * (2 * BT);
+            }
+            if constexpr (!Cut && Helpers == 8 && OVERLAP_SCAN) {
+                const bool summary = TreeGroups || view.parts[0].to >= 0;
+                const auto split = PlanPrepare(n, heads, groups, Helpers,
+                                               summary ? PrepUse::Summary : PrepUse::Entry, true);
+                suffix = split.tail;
+                front = split.front;
             }
             if constexpr (Cut && !OVERLAP_SCAN) {
                 // A nonzero cut releases the front during prefix replay only.
@@ -2082,7 +2146,13 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             if (groups == TEST_GROUPS && view.segments == 1 && view.parts[0].start == 0 &&
                 view.parts[0].stop == n && n >= full) {
                 extent = full;
-                suffix = 48 * BT;
+                if constexpr (Helpers == 8) {
+                    const bool summary = TreeGroups || view.parts[0].to >= 0;
+                    suffix = PlanPrepare(extent, heads, groups, Helpers,
+                                         summary ? PrepUse::Summary : PrepUse::Entry).tail;
+                } else {
+                    suffix = 48 * BT;
+                }
             }
         }
 #endif
@@ -2114,7 +2184,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                 const int width = direct ? DIRECT_TOKENS : len;
                 for (int pos = seg.start; pos < seg.stop; pos += width) {
                     const int span = seg.stop - pos < width ? seg.stop - pos : width;
-                    const int tail = splitParts ? LocalTail(span, direct) : suffix;
+                    const int tail = splitParts ? LocalTail(span, direct, heads) : suffix;
                     const int stamp = sign * ticket;
                     PrepareJoin join{tail ? helpers + worker / FANOUT : nullptr,
                                      worker % FANOUT, stamp, (span - tail) / BT};

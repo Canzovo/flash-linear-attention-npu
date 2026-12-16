@@ -23,7 +23,7 @@ tiles=${TEST_CACHE_TILES:-64}
 [[ "$tiles" == 64 || "$tiles" == 128 ]] || exit 2
 helpers=${TEST_PREP_HELPERS:-0}
 if [[ "$helpers" != 0 ]]; then
-    [[ "$helpers" == 4 && "$groups" == 16 && "$scan" != 0 && "$name" == bridge ]] || exit 2
+    [[ ( "$helpers" == 4 || ( "$helpers" == 8 && "${TEST_CP_COLUMNS:-0}" == 1 ) ) && "$groups" == 16 && "$scan" != 0 && "$name" == bridge ]] || exit 2
 fi
 family=${TEST_CP_FAMILY:-0}
 if [[ "$family" != 0 ]]; then
@@ -53,7 +53,7 @@ compile=(-DTEST_LOCAL_X="$local_x" -DTEST_SCAN_PIPELINE="$pipeline" -DTEST_CUT_P
 case "${TEST_CP_OVERLAP:-0}" in
     0) ;;
     1)
-        [[ $name == bridge && $gate == 2 && $helpers == 4 && $tiles == 128 && $local_x == 1 ]] || exit 2
+        [[ $name == bridge && $gate == 2 && ( $helpers == 4 || $helpers == 8 ) && $tiles == 128 && $local_x == 1 ]] || exit 2
         compile+=(-DFLA_CP_OVERLAP)
         case "$scan/$pipeline/$parts" in
             2/2/0) compile+=(-DFLA_CP_OVERLAP_SCAN) ;;

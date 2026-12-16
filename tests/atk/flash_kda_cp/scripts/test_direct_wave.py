@@ -5,7 +5,7 @@ import pytest
 from _kda_cp_plan import build_plan
 from direct_wave import WaveCost, pair_eligible, project
 from scan_links import cut_order
-from schedule import direct_windows
+from schedule import direct_windows, prepare_split
 
 
 def test_dense_overlaps_prepare_and_only_pays_for_the_chain_once():
@@ -124,3 +124,62 @@ def test_terminal_order_does_not_move_sends_or_affect_default():
         cut_order(plan, 2, local_first=True)
     with pytest.raises(ValueError):
         cut_order(plan, 2, True, require_incoming=True, local_first=True)
+
+
+@pytest.mark.parametrize("tokens", [127, 128, 384, 2048, 4096, 8192, 10240, 10241, 16384])
+def test_eight_helper_windows(tokens):
+    windows = list(direct_windows(tokens, helpers=8, heads=64))
+    assert sum(span for span, _ in windows) == tokens
+    for span, suffix in windows:
+        assert 0 <= suffix < span <= 160 * 64 and suffix % 128 == 0
+        if span % 128:
+            assert suffix == 0
+        else:
+            assert suffix == prepare_split(span, 64, 16, 8, "direct")[0]
+            assert (span - suffix) % 128 == 0
+
+
+def test_eight_helper_column_pairs():
+    # Each column pair waits for both slots of its own helper.
+    for helpers in (4, 8):
+        fanout = 16 // helpers
+        for team in range(8):
+            worker = 2 * team
+            helper, slot = divmod(worker, fanout)
+            assert helper < helpers and slot + 1 < fanout
+            for side in range(2):
+                assert helper * fanout + slot + side == worker + side
+    with pytest.raises(ValueError):
+        list(direct_windows(4096, helpers=8, cache_tiles=128))
+    with pytest.raises(ValueError):
+        list(direct_windows(4096, helpers=6))
+
+
+@pytest.mark.parametrize("heads", [32, 64, 96])
+@pytest.mark.parametrize("mode", ["direct", "pair", "columns", "summary", "entry"])
+def test_prepare_split_lifetime(heads, mode):
+    for pairs in range(1, 81):
+        tokens = pairs * 128
+        bank = pairs <= 64 and mode in ("summary", "entry")
+        tail, front = prepare_split(tokens, heads, 16, 8, mode, bank=bank)
+        assert tail % 128 == front % 128 == 0
+        assert tail + front < tokens and 0 <= front <= 2048 and tail >= 0
+        assert not front or (tail and bank)
+        prev = set()
+        for wave in range(heads // 16):
+            early = front // 64 if wave else 0
+            slots = [128 + i if wave % 2 and i < early else i for i in range(2 * pairs)]
+            assert not prev.intersection(slots[:early])
+            assert len(set(slots)) == 2 * pairs and max(slots) < 160
+            assert slots[2 * pairs - tail // 64:] == list(range(2 * pairs - tail // 64, 2 * pairs))
+            prev = set(slots)
+
+
+def test_prepare_split_changes_with_work():
+    def split(h, helpers):
+        return prepare_split(4096, h, 16, helpers, "summary", bank=True)
+    assert split(32, 8) != split(96, 8)
+    assert split(64, 4)[0] < split(64, 8)[0]
+    assert prepare_split(4095, 64, 16, 8, "direct") == (0, 0)
+    with pytest.raises(ValueError):
+        prepare_split(10240, 64, 16, 8, "summary", bank=True)
