@@ -17,7 +17,6 @@ struct Plan {
     int32_t words;
     int32_t meta[MaxWords];
     int32_t primary;
-    bool pipeline;
 };
 
 bool ValidTopology(const FlashKdaCpTopology &topology, bool &singleHost);

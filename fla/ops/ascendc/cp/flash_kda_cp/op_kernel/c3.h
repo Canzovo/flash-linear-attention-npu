@@ -303,24 +303,6 @@ __aicore__ inline void Shift(__gm__ ScanGroup& group, GM_ADDR zero, int previous
 // C2 uses all four control pairs, C3 uses two. C1 in the shared build has independent channels.
 static_assert(4 * LANE_BYTES == sizeof(Summary) + 8 * LINE_BYTES);
 
-__aicore__ inline void DrainScan(__gm__ ScanGroup& group, const __gm__ Links& links, int ticket)
-{
-    // No other distance or shift uses this slot. Require every consumer
-    // to finish before the next head can issue a put to the same distance.
-    if ASCEND_IS_AIV {
-        const int lane = GetSubBlockIdx();
-        for (int d = 0; d < LEVELS; ++d) {
-            if (links.right[d] >= 0) {
-                StateChannel channel(Bytes(Channels(group).slots[d]), sizeof(Summary) + lane * 2 * LINE_BYTES);
-                if (!channel.Wait(channel.ack, ticket)) {
-                    aclshmemx_signal_op(group.error[lane], 4, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
-                }
-            }
-        }
-    }
-}
-
-template<bool Pipeline>
 __aicore__ inline void MatrixPrefix(__gm__ ScanGroup& group, GM_ADDR zero, const __gm__ Links& links, Segment seg, int ticket)
 {
     for (int d = 0; d < LEVELS; ++d) {
@@ -362,14 +344,25 @@ __aicore__ inline void MatrixPrefix(__gm__ ScanGroup& group, GM_ADDR zero, const
         }
     }
     Shift(group, zero, seg.from, seg.to, ticket);
-    if constexpr (!Pipeline) DrainScan(group, links, ticket);
+    // No other distance or shift uses this slot. Require every consumer
+    // to finish before the next head can issue a put to the same distance.
+    if ASCEND_IS_AIV {
+        const int lane = GetSubBlockIdx();
+        for (int d = 0; d < LEVELS; ++d) {
+            if (links.right[d] >= 0) {
+                StateChannel channel(Bytes(Channels(group).slots[d]), sizeof(Summary) + lane * 2 * LINE_BYTES);
+                if (!channel.Wait(channel.ack, ticket)) {
+                    aclshmemx_signal_op(group.error[lane], 4, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
+                }
+            }
+        }
+    }
 }
 
-template<bool Pipeline>
 __aicore__ inline void Prefix(__gm__ ScanGroup& group, GM_ADDR zero, const __gm__ Links& links, Segment seg, int ticket)
 {
     if constexpr (PREFETCH_SCAN) {
-        MatrixPrefix<Pipeline>(group, zero, links, seg, ticket);
+        MatrixPrefix(group, zero, links, seg, ticket);
         return;
     }
     for (int d = 0; d < LEVELS; ++d) {
@@ -1712,10 +1705,10 @@ __aicore__ inline void RunCut(__gm__ ScanGroup& group, __gm__ Summary& seed, con
 // helper serializes one suffix per active producer. The worker can use
 // the preceding tiles before the first dependent read, never an assumed H.
 __host__ __aicore__ inline PrepSplit PlanPrepare(int len, int heads, int workers, int helpers, PrepUse use,
-                                                 bool bank = false, bool pipeline = false)
+                                                 bool bank = false)
 {
     return SplitPrepare(len, heads, workers, helpers, use, bank, BT,
-                        TileCache<CACHE_TILES>::Capacity - CACHE_TILES, pipeline);
+                        TileCache<CACHE_TILES>::Capacity - CACHE_TILES);
 }
 
 template<int Primary = TEST_GROUPS, int Aux = TEST_PREP_HELPERS>
@@ -2232,8 +2225,7 @@ __aicore__ inline void PreparePrefix(__gm__ ScanGroup& group, __gm__ PrepHelper&
     }
 }
 
-template<uint32_t Gate, int TreeGroups = 0, bool Cut = false, int Helpers = 0, bool Pair = false,
-         int Primary = TEST_GROUPS, bool Pipeline = false>
+template<uint32_t Gate, int TreeGroups = 0, bool Cut = false, int Helpers = 0, bool Pair = false, int Primary = TEST_GROUPS>
 __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k,
                                    GM_ADDR v, GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output,
                                    GM_ADDR meta, int epoch, int groups)
@@ -2355,7 +2347,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             if constexpr (!Cut && (Helpers == 8 || Primary == 20) && OVERLAP_SCAN) {
                 const bool summary = TreeGroups || view.parts[0].to >= 0;
                 const auto split = PlanPrepare(n, heads, groups, Helpers,
-                                               summary ? PrepUse::Summary : PrepUse::Entry, true, Pipeline);
+                                               summary ? PrepUse::Summary : PrepUse::Entry, true);
                 suffix = split.tail;
                 front = split.front;
             }
@@ -2533,7 +2525,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                             auto* nodes = reinterpret_cast<__gm__ TreeLinks*>(meta + sizeof(View));
                             TreePrefix(group, Bytes(seed.b), extra[worker], nodes[i], ticket);
                         } else {
-                            Prefix<Pipeline>(group, Bytes(seed.b), links[i], seg, ticket);
+                            Prefix(group, Bytes(seed.b), links[i], seg, ticket);
                         }
                     }
                     PrepareJoin join{suffix ? helpers + worker / Fan : nullptr,
@@ -2556,12 +2548,6 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                     Finish(group, dst, heads * K, span, count, start + span < len, 0,
                            front && h + groups < heads ? &next : nullptr);
 #endif
-                }
-                // Prefix has already consumed incoming slots. Outbound
-                // slots need acknowledgement only before the next segment.
-                if constexpr (Pipeline) {
-                    static_assert(PREFETCH_SCAN && !Cut && !TreeGroups && !Pair);
-                    if (pass == 1) DrainScan(group, links[i], ticket);
                 }
             }
         }

@@ -37,7 +37,6 @@ extern "C" int compute(int size, int rank, int *pe, int *nodes, int heads, int t
     out[2] = plan.longest;
     out[3] = plan.words;
     std::copy_n(plan.meta, plan.words, out + 4);
-    out[4 + plan.words] = plan.pipeline;
     return plan.primary;
 }
 """, encoding="utf-8")
@@ -49,20 +48,15 @@ extern "C" int compute(int size, int rank, int *pe, int *nodes, int heads, int t
     ptr = ct.POINTER(i32)
     compute.argtypes = [i32, i32, ptr, ptr, i32, i32, i32, ct.POINTER(ct.c_int64), ptr]
 
-    def invoke(pe, nodes, heads, tokens, edges, rank=0, *, full=False):
+    def invoke(pe, nodes, heads, tokens, edges, rank=0):
         world = len(pe)
-        out = (i32 * (5 + 323 + 64 * 14))()
+        out = (i32 * (4 + 323 + 64 * 14))()
         primary = compute(world, rank, (i32 * world)(*pe), (i32 * world)(*nodes), heads, tokens,
                           len(edges), (ct.c_int64 * len(edges))(*edges), out)
         if not primary:
             return None
-        pipeline = bool(out[4 + out[3]])
-        if full:
-            return out[0], bool(out[1]), primary, pipeline, out[2], out[4:4 + out[3]]
-        if out[0] != 1 or len(set(nodes)) == 1:
-            assert primary == expected_primary(world, heads, tokens, out[0])
-            assert not pipeline
-        return out[0], bool(out[1]), out[2], out[4:4 + out[3]]
+        assert primary == expected_primary(world, heads, tokens, out[0])
+        return out[0], bool(out[1]), primary, out[2], out[4:4 + out[3]]
 
     return invoke
 
@@ -77,10 +71,10 @@ def reference():
         ranks = plan.rank_to_pe
         scores = {}
 
-        def offer(mode, local, elapsed, delta=0.0):
+        def offer(mode, local, elapsed):
             for main, ratio in relative_costs(len(ranks), heads, tokens, mode).items():
-                key = mode, local, main, delta < 0
-                scores[key] = elapsed * (1 + ratio) + math.ceil(heads / main) * min(delta, 0)
+                key = mode, local, main
+                scores[key] = elapsed * (1 + ratio)
 
         if len(set(nodes)) == 1:
             for route in policy.options(plan, heads, dynamic=True):
@@ -92,16 +86,7 @@ def reference():
             if all((seg.stop - seg.start) % 128 == 0 for p in plan.partitions for seg in p.segments):
                 offer(6, False, max(project(plan, heads, policy.columns, links, cache_tiles=160).end_us))
 
-        hidden = 0
-        for chain in plan.chains:
-            if len(chain) < 3:
-                continue
-            leaf = chain[-2]
-            host = nodes[ranks[leaf.rank]]
-            levels = (len(chain) - 2).bit_length()
-            remote = sum(nodes[ranks[chain[-2 - 2**j].rank]] != host for j in range(levels))
-            hidden = max(hidden, min(leaf.chunks * scan.cost.finish, remote * 8.37025))
-        offer(1, False, max(project_scan(plan, heads, "C3", scan.cost, scan)), 1.16 - hidden)
+        offer(1, False, max(project_scan(plan, heads, "C3", scan.cost, scan)))
         return min(scores, key=scores.get)
 
     return select
@@ -131,11 +116,11 @@ def test_matrix(planner, reference, case):
     nodes = [i // 16 for i in pe]
     edges = case["cu_seqlens"]
     plan = build_plan(edges, pe, hosts_by_pe=nodes)
-    mode, local, main, pipeline = reference(plan, heads, nodes, tokens)
+    mode, local, main = reference(plan, heads, nodes, tokens)
     for rank, part in enumerate(plan.partitions):
         longest = max(s.stop - s.start for s in part.segments)
-        assert planner(pe, nodes, heads, tokens, edges, rank, full=True) == (
-            mode, local, main, pipeline, longest, descriptor(plan, rank, heads, tokens, mode, local))
+        assert planner(pe, nodes, heads, tokens, edges, rank) == (
+            mode, local, main, longest, descriptor(plan, rank, heads, tokens, mode, local))
 
 
 @pytest.mark.parametrize("nodes", [[0, 0, 0], [0, 1, 0]])
@@ -145,7 +130,7 @@ def test_permuted_pe_partial_chunks(planner, nodes):
     plan = build_plan(edges, pe, hosts_by_pe=nodes)
     chosen = set()
     for rank in range(3):
-        mode, local, _, data = planner(pe, nodes, 32, 1025, edges, rank)
+        mode, local, _, _, data = planner(pe, nodes, 32, 1025, edges, rank)
         assert mode in ((1,) if len(set(nodes)) > 1 else (1, 3, 5))
         assert data == descriptor(plan, rank, 32, 1025, mode, local)
         chosen.add((mode, local))
@@ -198,7 +183,7 @@ def test_mix_waves(planner, heads):
         pe = list(reversed(range(cp)))
         hosts = [r // 16 for r in range(cp)]
         for n in (127, 2048, 3072, 4096, 5120, 16384):
-            mode, _, main, _, _, _ = planner(pe, hosts, heads, n, [0, n * cp], full=True)
+            mode, _, main, _, _ = planner(pe, hosts, heads, n, [0, n * cp])
             assert main in relative_costs(cp, heads, n, mode)
             if mode == 4:
                 assert main == 24 or heads % (2 * main) == 0
@@ -230,22 +215,19 @@ def test_mix_waves(planner, heads):
     (64, 96, 8192, 1, 24),  # multi-host scan
 ])
 def test_resident_cost_regression(planner, cp, hv, n, mode, main):
-    selected, _, groups, *_ = planner(list(range(cp)), [i // 16 for i in range(cp)], hv, n, [0, cp * n], full=True)
+    selected, _, groups, *_ = planner(list(range(cp)), [i // 16 for i in range(cp)], hv, n, [0, cp * n])
     assert selected == mode
     assert groups == main
 
 
-def test_remote_rounds_depend_on_sequences_and_pe_mapping(planner):
-    pe = list(range(8))
+@pytest.mark.parametrize("pe", [list(range(8)), [0, 4, 1, 5, 2, 6, 3, 7]])
+@pytest.mark.parametrize("ends", [[0, 4, 8], [0, 8]])
+def test_multi_host_scan_links(planner, pe, ends):
     hosts = [0] * 4 + [1] * 4
     n = 2048
-
-    def schedule(mapping, edges):
-        plans = {planner(mapping, hosts, 32, n, edges, r, full=True)[:4] for r in pe}
-        assert len(plans) == 1
-        return plans.pop()
-
-    edges = [0, 4 * n, 8 * n]
-    assert schedule(pe, edges)[3] is False
-    assert schedule(pe, [0, 8 * n])[3] is True
-    assert schedule([0, 4, 1, 5, 2, 6, 3, 7], edges)[3] is True
+    edges = [i * n for i in ends]
+    plan = build_plan(edges, pe, hosts_by_pe=hosts)
+    for rank in range(len(pe)):
+        mode, local, _, _, data = planner(pe, hosts, 32, n, edges, rank)
+        assert (mode, local) == (1, False)
+        assert data == descriptor(plan, rank, 32, n, mode, local)

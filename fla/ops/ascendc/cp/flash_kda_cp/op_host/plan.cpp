@@ -304,53 +304,25 @@ double RelativeTime(int cp, int heads, int tokens, int route, int workers)
     return time > 0 ? time : std::numeric_limits<double>::infinity();
 }
 
-// The final summarizer receives the inclusive prefix, then sends B to
-// the terminal rank. Count remote incoming rounds on this dependency
-// chain, not all links or the size of the communicator. Independent
-// sequences can overlap. Use the longest exposed chain as a proxy.
-double PipelineDelta(const Partition &p, const FlashKdaCpTopology &t)
-{
-    // A3 G0 median regression of (pipeline - doubling) us per wave.
-    constexpr double extraWork = 1.16;
-    constexpr double remoteAck = 8.37025;
-    double hidden = 0;
-    auto host = [&](int rank) { return t.hostByPe[t.rankToPe[rank]]; };
-    for (const auto &chain : p.chains) {
-        const int sender = chain.last - 1;
-        if (sender <= chain.first) continue;
-        int remote = 0;
-        for (int distance = 1; distance <= sender - chain.first; distance *= 2) {
-            if (host(sender - distance) != host(sender)) ++remote;
-        }
-        // Cannot hide more acknowledgement time than the available Finish.
-        const int blocks = Tiles(p.parts[sender].front().Length());
-        hidden = std::max(hidden, std::min(blocks * A3::finish, remote * remoteAck));
-    }
-    return extraWork - hidden;
-}
-
-void Select(const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTopology &t,
-            bool singleHost, Plan &out)
+void Select(const Partition &p, const FlashKdaCpShape &shape, bool singleHost, Plan &out)
 {
     const int cp = static_cast<int>(p.parts.size());
     const int heads = shape.heads;
     const int tokens = shape.tokens;
     double best = std::numeric_limits<double>::infinity();
-    auto offer = [&](int route, int primary, bool local, bool pipeline, double time) {
-        if (time >= best) return;
-        best = time;
-        out.route = route;
-        out.primary = primary;
-        out.localFirst = local;
-        out.pipeline = pipeline;
+    auto offer = [&](int route, bool local, double reference) {
+        for (int main : {16, 20, 24}) {
+            const double time = reference * RelativeTime(cp, heads, tokens, route, main);
+            if (time >= best) continue;
+            best = time;
+            out.route = route;
+            out.primary = main;
+            out.localFirst = local;
+        }
     };
     auto direct = [&](int route, bool local) {
         const double scale = route == FLASH_KDA_CP_STREAM ? A3::streamScale : 1;
-        const double time = scale * Direct(p, heads, route, local);
-        for (int main : {16, 20, 24}) {
-            if (!SupportsPrimary(route, heads, main)) continue;
-            offer(route, main, local, false, time * RelativeTime(cp, heads, tokens, route, main));
-        }
+        offer(route, local, scale * Direct(p, heads, route, local));
     };
     if (singleHost) {
         direct(FLASH_KDA_CP_DIRECT, false);
@@ -362,14 +334,7 @@ void Select(const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTo
         direct(FLASH_KDA_CP_STREAM, false);
         if (p.columns) direct(FLASH_KDA_CP_COLUMNS, false);
     }
-    const double reference = Scan(p, heads, tokens);
-    const double perWave = PipelineDelta(p, t);
-    for (int main : {16, 20, 24}) {
-        const double time = reference * RelativeTime(cp, heads, tokens, FLASH_KDA_CP_SCAN, main);
-        offer(FLASH_KDA_CP_SCAN, main, false, false, time);
-        const int waves = 1 + (heads - 1) / main;
-        offer(FLASH_KDA_CP_SCAN, main, false, true, time + waves * perWave);
-    }
+    offer(FLASH_KDA_CP_SCAN, false, Scan(p, heads, tokens));
 }
 } // namespace
 
@@ -394,7 +359,7 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
     Partition p;
     if (!ValidTopology(t, singleHost) || !PartitionSequences(t.world, shape, p)) return false;
     out = {};
-    Select(p, shape, t, singleHost, out);
+    Select(p, shape, singleHost, out);
     const int rank = t.rank;
     const auto &parts = p.parts[rank];
     auto *meta = out.meta;

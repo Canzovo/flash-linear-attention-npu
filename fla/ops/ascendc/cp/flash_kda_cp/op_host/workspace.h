@@ -18,7 +18,6 @@ struct SessionPlan {
 SessionPlan session{};
 uint8_t* local = nullptr;
 size_t localBytes = 0;
-bool currentPipeline = false;
 int currentPrimary = TEST_GROUPS;
 int currentScan = 0, currentHeads = 0, currentTokens = 0;
 
@@ -88,8 +87,8 @@ size_t BindRegions(uint8_t* base, int primary, int main, int capacity, int helpe
 // Called with the stream drained, after the CPU plan is known. A window
 // may contain two heads, two halves of a streamed head pair, or a main
 // segment and one concurrently live prefetch prefix.
-extern "C" int kda_reserve_plan(int primary, int scan, int heads, int tokens, int longest, int single,
-                                 int summary, bool pipeline, uint64_t* result)
+extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int longest, int single,
+                                int summary, uint64_t* result)
 {
 #ifdef FLA_CP_MIX
     if ((primary != 16 && primary != 20 && primary != 24) || heads < primary ||
@@ -101,7 +100,6 @@ extern "C" int kda_reserve_plan(int primary, int scan, int heads, int tokens, in
     if (primary != TEST_GROUPS || (heads != 32 && heads != 64 && heads != 96)) return -1;
     const int configured = HELPERS;
 #endif
-    if (pipeline && scan != 1) return -1;
     if (!arena || scan < 1 || scan > 6 || !(session.mask & Route(scan)) || !result ||
         tokens < 1 || tokens > 16384 ||
         longest < 1 || longest > tokens || (single != (tokens == longest))) return -1;
@@ -122,7 +120,7 @@ extern "C" int kda_reserve_plan(int primary, int scan, int heads, int tokens, in
         if (!single || tokens < DIRECT_TOKENS) helpers = 0;
     } else if (single) {
         auto use = (scan == 2 || summary) ? PrepUse::Summary : PrepUse::Entry;
-        auto split = PlanPrepare(tokens, heads, primary, configured, use, true, pipeline);
+        auto split = PlanPrepare(tokens, heads, primary, configured, use, true);
         capacity += split.front / FlashKdaCp::BT;
         if (!split.tail) helpers = 0;
     } else {
@@ -163,18 +161,11 @@ extern "C" int kda_reserve_plan(int primary, int scan, int heads, int tokens, in
     result[5] = helpers;
     result[6] = session.levels;
     result[7] = session.stride;
-    currentPipeline = pipeline;
     currentPrimary = primary;
     currentHeads = heads;
     currentTokens = tokens;
     currentScan = scan;
     return 0;
-}
-
-extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int longest, int single,
-                                int summary, uint64_t* result)
-{
-    return kda_reserve_plan(primary, scan, heads, tokens, longest, single, summary, false, result);
 }
 
 extern "C" int kda_reserve(int scan, int heads, int tokens, int longest, int single, int summary,

@@ -179,15 +179,7 @@ static int LaunchMix(aclrtStream stream, uint32_t gate, uint32_t scan,
                      uint8_t* aLog, uint8_t* out, uint8_t* meta)
 {
     constexpr int aux = ArenaGroups - Primary;
-    // Internal tiling variant. The public route remains FLASH_KDA_CP_SCAN.
-    constexpr uint32_t PipelineScan = 7;
-    const uint32_t variant = currentPipeline ? PipelineScan : scan;
-    const auto key = GET_TPL_TILING_KEY(gate, variant, aux);
-    if (key == GET_TPL_TILING_KEY(TEST_GATE, PipelineScan, aux)) {
-        KdaCpScan<TEST_GATE, 0, false, aux, false, Primary, true>
-            <<<ArenaGroups, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch++, Primary);
-        return 0;
-    }
+    const auto key = GET_TPL_TILING_KEY(gate, scan, aux);
     if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_SCAN, aux)) {
         KdaCpScan<TEST_GATE, 0, false, aux, false, Primary>
             <<<ArenaGroups, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch++, Primary);
