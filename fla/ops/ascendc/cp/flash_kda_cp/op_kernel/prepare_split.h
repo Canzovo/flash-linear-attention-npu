@@ -14,7 +14,7 @@ struct PrepSplit {
 enum class PrepUse { Direct, Pair, Columns, Summary, Entry };
 
 FLA_CP_HOST_DEVICE inline PrepSplit SplitPrepare(int len, int heads, int workers, int helpers, PrepUse use,
-                                                bool bank, int chunk, int spareTiles)
+                                                bool bank, int chunk, int spareTiles, bool pipeline = false)
 {
     const int unit = 2 * chunk;
     if (len % unit || len < 2 * unit || !helpers || !workers) return {0, 0};
@@ -41,7 +41,10 @@ FLA_CP_HOST_DEVICE inline PrepSplit SplitPrepare(int len, int heads, int workers
         // suffix. Count the remaining summary and output, excluding all
         // communication delays. A prior wave owns the opposite bank.
         const int spare = spareTiles / 2;
-        const int available = jobs * 309 + suffix * consume - fan * 775;
+        // During the scan the helper can start the following prefix.
+        // Budget an extra quarter of summary work and hide the team startup.
+        const int extra = pipeline && use == PrepUse::Summary ? fan * 775 + jobs * consume / 4 : 0;
+        const int available = jobs * 309 + suffix * consume - fan * 775 + extra;
         if (available > 0) {
             const int capacity = available / (fan * prep);
             front = capacity < spare ? capacity : spare;

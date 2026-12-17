@@ -17,9 +17,9 @@ struct Plan {
     int32_t words;
     int32_t meta[MaxWords];
     int32_t primary;
+    bool pipeline;
 };
 
-int ChoosePrimary(int cp, int heads, int tokens, int route = FLASH_KDA_CP_DIRECT);
 bool ValidTopology(const FlashKdaCpTopology &topology, bool &singleHost);
 bool BuildPlan(const FlashKdaCpTopology &topology, const FlashKdaCpShape &shape, Plan &plan);
 } // namespace FlashKdaCp::Host

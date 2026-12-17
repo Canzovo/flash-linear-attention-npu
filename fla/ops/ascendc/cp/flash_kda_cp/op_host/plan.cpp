@@ -36,6 +36,9 @@ struct A3 {
     static constexpr double summary = 4.329141687406488;
     static constexpr double compose = 30.3741180697668;
     static constexpr double bank = 73.70136018189883;
+    // Median ratio of observed to modeled Stream/Direct runtimes at the
+    // reference split. This accounts for queue and producer handoffs.
+    static constexpr double streamScale = 1.04807606;
     // Uncovered part of a state shift. Summary sends two matrices.
     static constexpr double shift = 3.7342356565134294e-6;
 };
@@ -279,67 +282,96 @@ bool SupportsPrimary(int route, int heads, int primary)
     return true;
 }
 
-void Select(const Partition &p, const FlashKdaCpShape &shape, Plan &out)
+// All scores use the calibrated 16+8 clock for their own route. Score
+// only assignments the kernel can actually execute, including tail waves.
+double RelativeTime(int cp, int heads, int tokens, int route, int workers)
 {
+    if (!SupportsPrimary(route, heads, workers)) return std::numeric_limits<double>::infinity();
+    if (workers == Workers) return 1;
+    const bool pair = route == FLASH_KDA_CP_PAIRED;
+    auto waves = [=](int m) { return 1 + (heads - 1) / ((pair ? 2 : 1) * m); };
+    const double change = static_cast<double>(waves(workers)) / waves(Workers) - 1;
+    const double depth = std::log2(static_cast<double>(cp));
+    const double inverse = static_cast<double>(Chunk) / tokens;
+    if (workers == 20) {
+        return 1 + 0.150231260399 + 0.813722223370 * change - 0.006975316017 * depth
+               + 0.083725709136 * inverse;
+    }
+    double time = 1 + 0.287935410862 + 0.906756196747 * change - 0.002978632104 * depth
+                  - 2.54372585515 * inverse;
+    if (pair || route == FLASH_KDA_CP_COLUMNS) time += UnassistedCost(heads, tokens, route, depth);
+    // Do not extrapolate a nonphysical speedup for sub-tile sequences.
+    return time > 0 ? time : std::numeric_limits<double>::infinity();
+}
+
+// The final summarizer receives the inclusive prefix, then sends B to
+// the terminal rank. Count remote incoming rounds on this dependency
+// chain, not all links or the size of the communicator. Independent
+// sequences can overlap. Use the longest exposed chain as a proxy.
+double PipelineDelta(const Partition &p, const FlashKdaCpTopology &t)
+{
+    // A3 G0 median regression of (pipeline - doubling) us per wave.
+    constexpr double extraWork = 1.16;
+    constexpr double remoteAck = 8.37025;
+    double hidden = 0;
+    auto host = [&](int rank) { return t.hostByPe[t.rankToPe[rank]]; };
+    for (const auto &chain : p.chains) {
+        const int sender = chain.last - 1;
+        if (sender <= chain.first) continue;
+        int remote = 0;
+        for (int distance = 1; distance <= sender - chain.first; distance *= 2) {
+            if (host(sender - distance) != host(sender)) ++remote;
+        }
+        // Cannot hide more acknowledgement time than the available Finish.
+        const int blocks = Tiles(p.parts[sender].front().Length());
+        hidden = std::max(hidden, std::min(blocks * A3::finish, remote * remoteAck));
+    }
+    return extraWork - hidden;
+}
+
+void Select(const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTopology &t,
+            bool singleHost, Plan &out)
+{
+    const int cp = static_cast<int>(p.parts.size());
+    const int heads = shape.heads;
+    const int tokens = shape.tokens;
     double best = std::numeric_limits<double>::infinity();
-    auto offer = [&](int route, bool localFirst = false) {
-        const double time = Direct(p, shape.heads, route, localFirst);
-        if (time < best) {
-            best = time;
-            out.route = route;
-            out.localFirst = localFirst;
+    auto offer = [&](int route, int primary, bool local, bool pipeline, double time) {
+        if (time >= best) return;
+        best = time;
+        out.route = route;
+        out.primary = primary;
+        out.localFirst = local;
+        out.pipeline = pipeline;
+    };
+    auto direct = [&](int route, bool local) {
+        const double scale = route == FLASH_KDA_CP_STREAM ? A3::streamScale : 1;
+        const double time = scale * Direct(p, heads, route, local);
+        for (int main : {16, 20, 24}) {
+            if (!SupportsPrimary(route, heads, main)) continue;
+            offer(route, main, local, false, time * RelativeTime(cp, heads, tokens, route, main));
         }
     };
-    offer(FLASH_KDA_CP_DIRECT);
-    offer(FLASH_KDA_CP_DIRECT, true);
-    // Assisted pairs need a full two-head wave for every helper.
-    // With no helpers, both endpoints can shorten the last wave.
-    if (p.paired && SupportsPrimary(FLASH_KDA_CP_PAIRED, shape.heads, out.primary)) {
-        offer(FLASH_KDA_CP_PAIRED);
-        offer(FLASH_KDA_CP_PAIRED, true);
+    if (singleHost) {
+        direct(FLASH_KDA_CP_DIRECT, false);
+        direct(FLASH_KDA_CP_DIRECT, true);
+        if (p.paired) {
+            direct(FLASH_KDA_CP_PAIRED, false);
+            direct(FLASH_KDA_CP_PAIRED, true);
+        }
+        direct(FLASH_KDA_CP_STREAM, false);
+        if (p.columns) direct(FLASH_KDA_CP_COLUMNS, false);
     }
-    // Stream uses its own four 4+1 teams. Column pairs cannot share
-    // one helper when its five slots straddle a pair boundary.
-    if (SupportsPrimary(FLASH_KDA_CP_STREAM, shape.heads, out.primary)) offer(FLASH_KDA_CP_STREAM);
-    if (p.columns && SupportsPrimary(FLASH_KDA_CP_COLUMNS, shape.heads, out.primary)) {
-        offer(FLASH_KDA_CP_COLUMNS);
-    }
-    if (Scan(p, shape.heads, shape.tokens) < best) {
-        out.route = FLASH_KDA_CP_SCAN;
-        out.localFirst = false;
+    const double reference = Scan(p, heads, tokens);
+    const double perWave = PipelineDelta(p, t);
+    for (int main : {16, 20, 24}) {
+        const double time = reference * RelativeTime(cp, heads, tokens, FLASH_KDA_CP_SCAN, main);
+        offer(FLASH_KDA_CP_SCAN, main, false, false, time);
+        const int waves = 1 + (heads - 1) / main;
+        offer(FLASH_KDA_CP_SCAN, main, false, true, time + waves * perWave);
     }
 }
 } // namespace
-
-// A3 G0 fit of T(primary) / T(16) - 1. The coefficients are shared
-// across all shapes and layouts. Use the actual wave geometry of the route.
-// The 16+8 reference costs already count the head waves; this relative
-// model accounts for the change in waves without charging them twice.
-int ChoosePrimary(int cp, int heads, int tokens, int route)
-{
-    if (cp <= 0 || heads <= 0 || tokens <= 0) return 0;
-    const bool paired = route == FLASH_KDA_CP_PAIRED;
-    const bool resident = paired || route == FLASH_KDA_CP_COLUMNS;
-    const int perWorker = paired ? 2 : 1;
-    auto waves = [=](int workers) { return 1 + (heads - 1) / (perWorker * workers); };
-    const double depth = std::log2(static_cast<double>(cp));
-    const double inverse = static_cast<double>(Chunk) / tokens;
-    int primary = Workers;
-    double best = SupportsPrimary(route, heads, Workers) ? 0 : std::numeric_limits<double>::infinity();
-    auto compare = [&](int workers, double offset, double wave, double link, double block) {
-        if (!SupportsPrimary(route, heads, workers)) return;
-        const double ratio = static_cast<double>(waves(workers)) / waves(Workers);
-        double delta = offset + wave * (ratio - 1.0) + link * depth + block * inverse;
-        if (resident && workers == Workers + Helpers) delta += UnassistedCost(heads, tokens, route, depth);
-        if (delta < best) {
-            best = delta;
-            primary = workers;
-        }
-    };
-    compare(20, 0.150231260399, 0.813722223370, -0.006975316017, 0.083725709136);
-    compare(24, 0.287935410862, 0.906756196747, -0.002978632104, -2.543725855150);
-    return primary;
-}
 
 bool ValidTopology(const FlashKdaCpTopology &t, bool &singleHost)
 {
@@ -362,15 +394,7 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
     Partition p;
     if (!ValidTopology(t, singleHost) || !PartitionSequences(t.world, shape, p)) return false;
     out = {};
-    out.primary = ChoosePrimary(t.world, shape.heads, shape.tokens);
-    // The direct transport calibration covers intra-host exchanges only.
-    out.route = FLASH_KDA_CP_SCAN;
-    if (singleHost) Select(p, shape, out);
-    // Only refine a resident route after comparing algorithms in their
-    // common reference units. Keep scan, ordinary C1 and Stream unchanged.
-    if (out.route == FLASH_KDA_CP_PAIRED || out.route == FLASH_KDA_CP_COLUMNS) {
-        out.primary = ChoosePrimary(t.world, shape.heads, shape.tokens, out.route);
-    }
+    Select(p, shape, t, singleHost, out);
     const int rank = t.rank;
     const auto &parts = p.parts[rank];
     auto *meta = out.meta;

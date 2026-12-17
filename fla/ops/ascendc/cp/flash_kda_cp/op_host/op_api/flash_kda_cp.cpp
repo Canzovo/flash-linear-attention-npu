@@ -7,8 +7,8 @@
 
 extern "C" {
 int kda_open(int rank, int world, const char *endpoint, int routes);
-int kda_reserve_mix(int primary, int scan, int heads, int tokens, int longest, int single,
-                    int summary, uint64_t *result);
+int kda_reserve_plan(int primary, int scan, int heads, int tokens, int longest, int single,
+                    int summary, bool pipeline, uint64_t *result);
 int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_t scan,
                 uint8_t *q, uint8_t *k, uint8_t *v, uint8_t *g, uint8_t *beta, uint8_t *aLog,
                 uint8_t *out, uint8_t *meta);
@@ -77,8 +77,8 @@ int FlashKdaCpPrepare(const FlashKdaCpShape *shape, FlashKdaCpInfo *info)
     int rc = aclrtSynchronizeStream(session.stream);
     if (rc) return rc;
     uint64_t sizes[8]{};
-    rc = kda_reserve_mix(plan.primary, plan.route, shape->heads, shape->tokens, plan.longest,
-                         plan.meta[2] == 1, plan.meta[6] >= 0, sizes);
+    rc = kda_reserve_plan(plan.primary, plan.route, shape->heads, shape->tokens, plan.longest,
+                         plan.meta[2] == 1, plan.meta[6] >= 0, plan.pipeline, sizes);
     if (rc) return rc;
     rc = aclrtMemcpy(session.meta, MetaBytes, plan.meta, plan.words * sizeof(int32_t),
                      ACL_MEMCPY_HOST_TO_DEVICE);
