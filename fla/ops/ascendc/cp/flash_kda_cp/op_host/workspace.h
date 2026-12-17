@@ -5,7 +5,7 @@
 // derived from every plan in the session, never from rank-local tensor data.
 namespace {
 constexpr size_t PrepBytes = KdaPrepare::Arch22::GroupBytes;
-constexpr size_t SeedOffset = TEST_GROUPS * sizeof(ScanGroup);
+constexpr size_t SeedOffset = ArenaGroups * sizeof(ScanGroup);
 constexpr size_t HelperOffset = SeedOffset + sizeof(Summary);
 constexpr size_t EyeOffset = HelperOffset + HELPERS * sizeof(PrepHelper);
 constexpr size_t TreeOffset = EyeOffset + STREAM_BYTES;
@@ -18,6 +18,7 @@ struct SessionPlan {
 SessionPlan session{};
 uint8_t* local = nullptr;
 size_t localBytes = 0;
+int currentPrimary = TEST_GROUPS;
 int currentScan = 0, currentHeads = 0, currentTokens = 0;
 
 SessionPlan Symmetric(int world, int mask)
@@ -33,7 +34,7 @@ SessionPlan Symmetric(int world, int mask)
     size_t direct = (mask & 4) ? 4ULL * LANE_BYTES : 0;
     size_t stride = RoundUp(slots + shift + direct, 512);
     size_t channels = RoundUp(TreeOffset + ((mask & 2) ? TEST_GROUPS * sizeof(TreeScratch) : 0), 4096);
-    size_t bytes = channels + TEST_GROUPS * stride;
+    size_t bytes = channels + ArenaGroups * stride;
     return {mask, levels, slots, shift, direct, stride, channels, bytes, RoundUp(bytes, ACLSHMEM_PAGE_SIZE)};
 }
 
@@ -55,10 +56,10 @@ struct Region {
     }
 };
 
-size_t BindRegions(uint8_t* base, int main, int capacity, int helpers, ScanCache* desc, uint8_t** aux)
+size_t BindRegions(uint8_t* base, int primary, int main, int capacity, int helpers, ScanCache* desc, uint8_t** aux)
 {
     Region mem{base};
-    for (int i = 0; i < TEST_GROUPS; ++i) {
+    for (int i = 0; i < primary; ++i) {
         auto& v = desc[i];
         auto* c = arena + session.channels + i * session.stride;
         v.mainTiles = main;
@@ -86,16 +87,26 @@ size_t BindRegions(uint8_t* base, int main, int capacity, int helpers, ScanCache
 // Called with the stream drained, after the CPU plan is known. A window
 // may contain two heads, two halves of a streamed head pair, or a main
 // segment and one concurrently live prefetch prefix.
-extern "C" int kda_reserve(int scan, int heads, int tokens, int longest, int single, int summary,
-                            uint64_t* result)
+extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int longest, int single,
+                                int summary, uint64_t* result)
 {
+#ifdef FLA_CP_MIX
+    if ((primary != 16 && primary != 20 && primary != 24) || heads < primary ||
+        heads > 128 || heads % 8 || (scan == 5 && primary != 16) ||
+        (scan == 6 && (primary == 20 || (primary == 16 && heads % 16))) ||
+        (scan == 4 && primary != 24 && heads % (2 * primary))) return -1;
+    const int configured = ArenaGroups - primary;
+#else
+    if (primary != TEST_GROUPS || (heads != 32 && heads != 64 && heads != 96)) return -1;
+    const int configured = HELPERS;
+#endif
     if (!arena || scan < 1 || scan > 6 || !(session.mask & Route(scan)) || !result ||
-        (heads != 32 && heads != 64 && heads != 96) || tokens < 1 || tokens > 16384 ||
+        tokens < 1 || tokens > 16384 ||
         longest < 1 || longest > tokens || (single != (tokens == longest))) return -1;
     int tiles = (longest + FlashKdaCp::BT - 1) / FlashKdaCp::BT;
     int main = tiles < CACHE_TILES ? tiles : CACHE_TILES;
     int capacity = tiles;
-    int helpers = HELPERS;
+    int helpers = configured;
     if (scan == 4) {
         if (longest % (2 * FlashKdaCp::BT) || 2 * tiles > DIRECT_TOKENS / FlashKdaCp::BT) return -1;
         capacity = 2 * tiles;
@@ -109,16 +120,16 @@ extern "C" int kda_reserve(int scan, int heads, int tokens, int longest, int sin
         if (!single || tokens < DIRECT_TOKENS) helpers = 0;
     } else if (single) {
         auto use = (scan == 2 || summary) ? PrepUse::Summary : PrepUse::Entry;
-        auto split = PlanPrepare(tokens, heads, TEST_GROUPS, HELPERS, use, true);
+        auto split = PlanPrepare(tokens, heads, primary, configured, use, true);
         capacity += split.front / FlashKdaCp::BT;
         if (!split.tail) helpers = 0;
     } else {
         helpers = 0;
     }
     if (capacity <= 0 || capacity > DIRECT_TOKENS / FlashKdaCp::BT) return -1;
-    ScanCache views[TEST_GROUPS]{};
-    uint8_t* aux[HELPERS]{};
-    const auto bytes = BindRegions(nullptr, main, capacity, helpers, views, aux);
+    ScanCache views[ArenaGroups]{};
+    uint8_t* aux[HELPERS ? HELPERS : 1]{};
+    const auto bytes = BindRegions(nullptr, primary, main, capacity, helpers, views, aux);
     if (!bytes) return -2;
     currentScan = 0;
     if (localBytes != bytes) {
@@ -131,8 +142,8 @@ extern "C" int kda_reserve(int scan, int heads, int tokens, int longest, int sin
         local = static_cast<uint8_t*>(next);
         localBytes = bytes;
     }
-    if (BindRegions(local, main, capacity, helpers, views, aux) != bytes) return -4;
-    for (int i = 0; i < TEST_GROUPS; ++i) {
+    if (BindRegions(local, primary, main, capacity, helpers, views, aux) != bytes) return -4;
+    for (int i = 0; i < primary; ++i) {
         int rc = aclrtMemcpy(arena + i * sizeof(ScanGroup), sizeof(ScanCache), views + i,
                              sizeof(ScanCache), ACL_MEMCPY_HOST_TO_DEVICE);
         if (rc) return rc;
@@ -150,8 +161,15 @@ extern "C" int kda_reserve(int scan, int heads, int tokens, int longest, int sin
     result[5] = helpers;
     result[6] = session.levels;
     result[7] = session.stride;
+    currentPrimary = primary;
     currentHeads = heads;
     currentTokens = tokens;
     currentScan = scan;
     return 0;
+}
+
+extern "C" int kda_reserve(int scan, int heads, int tokens, int longest, int single, int summary,
+                            uint64_t* result)
+{
+    return kda_reserve_mix(TEST_GROUPS, scan, heads, tokens, longest, single, summary, result);
 }

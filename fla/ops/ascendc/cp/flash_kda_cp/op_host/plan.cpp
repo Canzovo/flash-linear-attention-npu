@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <vector>
 
@@ -67,7 +68,7 @@ bool PartitionSequences(int world, const FlashKdaCpShape &shape, Partition &p)
     const auto *edges = shape.cuSeqlens;
     const int count = shape.boundaryCount;
     if (!edges || n < 1 || n > 16384 || count < 2 || count > world * MaxSegments + 1 ||
-        (shape.heads != 32 && shape.heads != 64 && shape.heads != 96) ||
+        (shape.heads < 24 || shape.heads > 128 || shape.heads % 8 != 0) ||
         edges[0] != 0 || edges[count - 1] != world * n) {
         return false;
     }
@@ -267,18 +268,49 @@ void Select(const Partition &p, const FlashKdaCpShape &shape, Plan &out)
     };
     offer(FLASH_KDA_CP_DIRECT);
     offer(FLASH_KDA_CP_DIRECT, true);
-    if (p.paired) {
+    // Assisted pairs need a full two-head wave for every helper.
+    // With no helpers, both endpoints can shorten the last wave.
+    if (p.paired && (out.primary == 24 || shape.heads % (2 * out.primary) == 0)) {
         offer(FLASH_KDA_CP_PAIRED);
         offer(FLASH_KDA_CP_PAIRED, true);
     }
-    offer(FLASH_KDA_CP_STREAM);
-    if (p.columns) offer(FLASH_KDA_CP_COLUMNS);
+    // Stream uses its own four 4+1 teams. Column pairs cannot share
+    // one helper when its five slots straddle a pair boundary.
+    if (out.primary == Workers) offer(FLASH_KDA_CP_STREAM);
+    if (p.columns && (out.primary == 24 || (out.primary == Workers && shape.heads % Workers == 0))) {
+        offer(FLASH_KDA_CP_COLUMNS);
+    }
     if (Scan(p, shape.heads, shape.tokens) < best) {
         out.route = FLASH_KDA_CP_SCAN;
         out.localFirst = false;
     }
 }
 } // namespace
+
+// A3 G0 fit of T(primary) / T(16) - 1. The coefficients are shared
+// across all shapes and layouts. Evaluate once per global partition.
+// The 16+8 reference costs already count the head waves; this relative
+// model accounts for the change in waves without charging them twice.
+int ChoosePrimary(int cp, int heads, int tokens)
+{
+    if (cp <= 0 || heads <= 0 || tokens <= 0) return 0;
+    auto waves = [heads](int workers) { return 1 + (heads - 1) / workers; };
+    const double depth = std::log2(static_cast<double>(cp));
+    const double inverse = static_cast<double>(Chunk) / tokens;
+    int primary = Workers;
+    double best = 0;
+    auto compare = [&](int workers, double offset, double wave, double link, double block) {
+        const double ratio = static_cast<double>(waves(workers)) / waves(Workers);
+        const double delta = offset + wave * (ratio - 1.0) + link * depth + block * inverse;
+        if (delta < best) {
+            best = delta;
+            primary = workers;
+        }
+    };
+    compare(20, 0.150231260399, 0.813722223370, -0.006975316017, 0.083725709136);
+    compare(24, 0.287935410862, 0.906756196747, -0.002978632104, -2.543725855150);
+    return primary;
+}
 
 bool ValidTopology(const FlashKdaCpTopology &t, bool &singleHost)
 {
@@ -301,6 +333,7 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
     Partition p;
     if (!ValidTopology(t, singleHost) || !PartitionSequences(t.world, shape, p)) return false;
     out = {};
+    out.primary = ChoosePrimary(t.world, shape.heads, shape.tokens);
     // The direct transport calibration covers intra-host exchanges only.
     out.route = FLASH_KDA_CP_SCAN;
     if (singleHost) Select(p, shape, out);

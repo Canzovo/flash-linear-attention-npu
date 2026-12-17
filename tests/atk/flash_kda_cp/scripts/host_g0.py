@@ -65,5 +65,14 @@ class Operator:
         paired.check(self.lib.FlashKdaCpClose())
 
 
+def helper_cases(suite):
+    """Exercise the 20+4 fit, including a partial five-worker team."""
+    reference = list(paired.cases(suite))
+    for heads in (40, 56, 80):
+        for case in reference[:2]:
+            yield dict(case, heads=heads)
+
+
 if __name__ == "__main__":
-    paired.main(Operator)
+    factory = helper_cases if os.environ.get("KDA_TEST_MIX20") == "1" else paired.cases
+    paired.main(Operator, factory)

@@ -266,7 +266,7 @@ def digest(tensors):
     return hasher.hexdigest()
 
 
-def main(bridge_type=Bridge):
+def main(bridge_type=Bridge, case_factory=cases):
     parser = argparse.ArgumentParser()
     parser.add_argument("--select", nargs="+", type=int, required=True)
     parser.add_argument("--repeat", type=int, default=3)
@@ -321,7 +321,7 @@ def main(bridge_type=Bridge):
                    column_table=args.column_table, scan_comparison=args.scan_comparison)
     sync = ct.CDLL("libascendcl.so").aclrtSynchronizeDeviceWithTimeout
     sync.argtypes = [ct.c_int32]
-    matrix = list(cases(args.suite))
+    matrix = list(case_factory(args.suite))
     for index in args.select:
         case = matrix[index]
         if world != case["cp"]:

@@ -133,7 +133,7 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
         for (int i = 0; i < K; ++i) {
             eye[i * (K + 1)] = 1.0f;
         }
-        auto* seed = reinterpret_cast<Summary*>(arena + TEST_GROUPS * sizeof(ScanGroup));
+        auto* seed = reinterpret_cast<Summary*>(arena + ArenaGroups * sizeof(ScanGroup));
         rc = aclrtMemcpy(seed->a, sizeof(eye), eye, sizeof(eye), ACL_MEMCPY_HOST_TO_DEVICE);
 #ifdef FLA_CP_STREAM
         if (!rc) {
@@ -170,6 +170,49 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
 }
 #endif
 
+#ifdef FLA_CP_MIX
+// All three templates share the same arena. Each owns a different
+// set of head residues. The SHMEM ticket sequence never restarts.
+template<int Primary>
+static int LaunchMix(aclrtStream stream, uint32_t gate, uint32_t scan,
+                     uint8_t* q, uint8_t* k, uint8_t* v, uint8_t* g, uint8_t* beta,
+                     uint8_t* aLog, uint8_t* out, uint8_t* meta)
+{
+    constexpr int aux = ArenaGroups - Primary;
+    const auto key = GET_TPL_TILING_KEY(gate, scan, aux);
+    if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_SCAN, aux)) {
+        KdaCpScan<TEST_GATE, 0, false, aux, false, Primary>
+            <<<ArenaGroups, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch++, Primary);
+        return 0;
+    }
+    if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_DIRECT, aux)) {
+        KdaCpScan<TEST_GATE, 0, true, aux, false, Primary>
+            <<<ArenaGroups, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch++, Primary);
+        return 0;
+    }
+    if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_PAIRED, aux)) {
+        KdaCpScan<TEST_GATE, 0, true, aux, true, Primary>
+            <<<ArenaGroups, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch++, Primary);
+        return 0;
+    }
+    if constexpr (Primary != 20) {
+        if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_COLUMNS, aux)) {
+            KdaCpColumns<TEST_GATE, Primary>
+                <<<ArenaGroups, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch++);
+            return 0;
+        }
+    }
+    if constexpr (Primary == 16) {
+        if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_STREAM, aux)) {
+            KdaCpStream<TEST_GATE><<<4 * 5, nullptr, stream>>>(
+                ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch++);
+            return 0;
+        }
+    }
+    return -1;
+}
+#endif
+
 extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_t scan,
                            uint8_t* q, uint8_t* k,
                            uint8_t* v, uint8_t* g, uint8_t* beta, uint8_t* aLog, uint8_t* out, uint8_t* meta)
@@ -182,6 +225,11 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
         scan > 6) {
         return -1;
     }
+#ifdef FLA_CP_MIX
+    if (currentPrimary == 24) return LaunchMix<24>(stream, gate, scan, q, k, v, g, beta, aLog, out, meta);
+    if (currentPrimary == 20) return LaunchMix<20>(stream, gate, scan, q, k, v, g, beta, aLog, out, meta);
+    return LaunchMix<16>(stream, gate, scan, q, k, v, g, beta, aLog, out, meta);
+#else
 #ifdef FLA_CP_COLUMNS
     if (scan == 6 && gate == TEST_GATE && (heads == 32 || heads == 64 || heads == 96)) {
         const auto key = GET_TPL_TILING_KEY(gate, scan, HELPERS);
@@ -251,6 +299,7 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
                                                      nullptr, nullptr, epoch, groups);
     }
     return 0;
+#endif
 }
 
 // Check all sticky channel errors after draining the stream, outside the timed interval.
@@ -260,7 +309,7 @@ extern "C" int kda_close()
         return -1;
     }
     int errors = 0;
-    for (int group = 0; group < TEST_GROUPS; ++group) {
+    for (int group = 0; group < ArenaGroups; ++group) {
         for (int lane = 0; lane < 2; ++lane) {
             int code = 0;
             auto* src = arena + group * GROUP_BYTES + ARENA + lane * LINE_BYTES;

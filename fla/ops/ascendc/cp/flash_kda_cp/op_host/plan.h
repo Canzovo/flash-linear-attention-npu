@@ -16,8 +16,10 @@ struct Plan {
     int32_t longest;
     int32_t words;
     int32_t meta[MaxWords];
+    int32_t primary;
 };
 
+int ChoosePrimary(int cp, int heads, int tokens);
 bool ValidTopology(const FlashKdaCpTopology &topology, bool &singleHost);
 bool BuildPlan(const FlashKdaCpTopology &topology, const FlashKdaCpShape &shape, Plan &plan);
 } // namespace FlashKdaCp::Host

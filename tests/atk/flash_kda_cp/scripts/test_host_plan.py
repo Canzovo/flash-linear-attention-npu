@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
 """Cross-check the C++ Host dispatch and every descriptor without CANN or a device."""
 import ctypes as ct
+import math
 from pathlib import Path
 import subprocess
 
@@ -22,11 +23,19 @@ def planner(tmp_path_factory):
     shim = tmp / "test.cpp"
     shim.write_text("""
 #include "plan.h"
+#include <algorithm>
 using namespace FlashKdaCp::Host;
 extern "C" int compute(int size, int rank, int *pe, int *nodes, int heads, int tokens,
-                       int count, int64_t *edges, Plan *out)
+                       int count, int64_t *edges, int *out)
 {
-    return BuildPlan({size, rank, pe, nodes}, {heads, tokens, count, edges}, *out);
+    Plan plan;
+    if (!BuildPlan({size, rank, pe, nodes}, {heads, tokens, count, edges}, plan)) return 0;
+    out[0] = plan.route;
+    out[1] = plan.localFirst;
+    out[2] = plan.longest;
+    out[3] = plan.words;
+    std::copy_n(plan.meta, plan.words, out + 4);
+    return plan.primary;
 }
 """, encoding="utf-8")
     lib = tmp / "plan.so"
@@ -40,9 +49,11 @@ extern "C" int compute(int size, int rank, int *pe, int *nodes, int heads, int t
     def invoke(pe, nodes, heads, tokens, edges, rank=0):
         world = len(pe)
         out = (i32 * (4 + 323 + 64 * 14))()
-        if not compute(world, rank, (i32 * world)(*pe), (i32 * world)(*nodes), heads, tokens,
-                       len(edges), (ct.c_int64 * len(edges))(*edges), out):
+        primary = compute(world, rank, (i32 * world)(*pe), (i32 * world)(*nodes), heads, tokens,
+                          len(edges), (ct.c_int64 * len(edges))(*edges), out)
+        if not primary:
             return None
+        assert primary == expected_primary(world, heads, tokens)
         return out[0], bool(out[1]), out[2], out[4:4 + out[3]]
 
     return invoke
@@ -120,3 +131,40 @@ def test_invalid_inputs(planner):
     for edges in ([], [1, 128], [0, 60, 60, 128], [0, 129], [0, 127], [0, 7, -1, 128]):
         assert planner([0, 1], [0, 0], 32, 64, edges) is None
     assert planner([0, 1], [0, 0], 32, 64, range(129)) is not None
+
+def expected_primary(cp, heads, tokens):
+    # Frozen three-variable reference, independent of the route and PE map.
+    costs = {16: 0.0}
+    for main, bias, wave, depth, block in (
+        (20, 0.150231260399, 0.81372222337, -0.006975316017, 0.083725709136),
+        (24, 0.287935410862, 0.906756196747, -0.002978632104, -2.54372585515),
+    ):
+        change = math.ceil(heads / main) / math.ceil(heads / 16) - 1
+        costs[main] = bias + wave * change + depth * math.log2(cp) + block * 64 / tokens
+    return min(costs, key=costs.get)
+
+
+@pytest.mark.parametrize("heads", [24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128])
+def test_mix_waves(planner, heads):
+    for cp in (2, 5, 8, 16, 32, 64, 128):
+        pe = list(reversed(range(cp)))
+        hosts = [r // 16 for r in range(cp)]
+        for n in (127, 2048, 3072, 4096, 5120, 16384):
+            main = expected_primary(cp, heads, n)
+            mode, _, _, _ = planner(pe, hosts, heads, n, [0, n * cp])
+            if mode == 4:
+                assert main == 24 or heads % (2 * main) == 0
+            if mode == 6:
+                assert main == 24 or (main == 16 and heads % 16 == 0)
+            if mode == 5:
+                assert main == 16
+            if cp > 16:
+                assert mode == 1
+            if mode in (4, 6):
+                # Every short last wave covers both members of each pair once.
+                width = main * 2 if mode == 4 else main
+                seen = []
+                for start in range(0, heads, width):
+                    step = min(width, heads - start) // 2
+                    seen.extend(start + j + side * step for j in range(step) for side in range(2))
+                assert sorted(seen) == list(range(heads))
