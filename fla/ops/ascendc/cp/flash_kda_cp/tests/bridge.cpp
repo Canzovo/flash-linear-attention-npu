@@ -10,9 +10,11 @@ namespace {
 uint8_t* arena = nullptr;
 uint64_t ffts = 0;
 int nextEpoch = 0;
+#ifndef FLA_CP_DYNAMIC
 constexpr size_t HEAP_BYTES = (TEST_SCAN ? (TEST_PREP_HELPERS == 8 ? 196ULL : 192ULL) : 64ULL) << 20;
 constexpr size_t BYTES_PER_GROUP = TEST_SCAN ? sizeof(ScanGroup) +
     (TEST_SCAN == 2 ? sizeof(TreeScratch) : 0) : GROUP_BYTES;
+#endif
 static_assert(TEST_GROUPS > 0 && TEST_GROUPS <= MAX_GROUPS);
 constexpr int HELPERS = TEST_PREP_HELPERS;
 static_assert(HELPERS == 0 || ((HELPERS == 4 || HELPERS == 8) && TEST_SCAN != 0 && TEST_GROUPS == HELPERS * FANOUT));
@@ -21,17 +23,28 @@ constexpr size_t STREAM_BYTES = FlashKdaCp::BT * FlashKdaCp::BT * sizeof(uint16_
 #else
 constexpr size_t STREAM_BYTES = 0;
 #endif
+#ifndef FLA_CP_DYNAMIC
 constexpr size_t ALLOCATION = STREAM_BYTES + TEST_GROUPS * BYTES_PER_GROUP + HELPERS * sizeof(PrepHelper) +
                               (TEST_SCAN ? sizeof(Summary) : 0);
-static_assert(ALLOCATION < HEAP_BYTES && TEST_GROUPS + HELPERS <= 24);
+static_assert(ALLOCATION < HEAP_BYTES);
+#endif
+static_assert(TEST_GROUPS + HELPERS <= 24);
 }
+
+#ifdef FLA_CP_DYNAMIC
+#include "workspace.h"
+#endif
 
 #ifdef FLA_CP_FAMILY
 constexpr bool FAMILY = true;
 static_assert(TEST_SCAN == 2 && TEST_CUT_PARTS == 2 && EARLY_WEIGHTS && OVERLAP_SCAN);
 extern "C" size_t kda_family_bytes()
 {
+#ifdef FLA_CP_DYNAMIC
+    return session.bytes + localBytes;
+#else
     return ALLOCATION;
+#endif
 }
 #else
 constexpr bool FAMILY = false;
@@ -67,7 +80,11 @@ extern "C" int kda_column_tiles()
 }
 #endif
 
+#ifdef FLA_CP_DYNAMIC
+extern "C" int kda_open(int rank, int world, const char* endpoint, int routes)
+#else
 extern "C" int kda_init(int rank, int world, const char* endpoint)
+#endif
 {
     if constexpr (HELPERS == 8) {
         int32_t device = -1;
@@ -89,7 +106,14 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
     uid.n_pes = attr.n_pes = world;
     attr.comm_args = &uid;
     std::strcpy(attr.ip_port, endpoint);
+#ifdef FLA_CP_DYNAMIC
+    if (routes <= 0 || routes > 7) return -1;
+    session = Symmetric(world, routes);
+    attr.local_mem_size = session.heap;
+    const auto ALLOCATION = session.bytes;
+#else
     attr.local_mem_size = HEAP_BYTES;
+#endif
     attr.option_attr = {int((1 << 16) + sizeof(attr)), ACLSHMEM_DATA_OP_MTE, 30, 30, 30};
     int rc = aclshmemx_init_attr(ACLSHMEMX_INIT_WITH_DEFAULT, &attr);
     if (rc) {
@@ -114,7 +138,12 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
             for (int i = 0; i < rows; ++i) {
                 identity[i * (rows + 1)] = 0x3f80;
             }
-            rc = aclrtMemcpy(arena + ALLOCATION - STREAM_BYTES, STREAM_BYTES, identity, STREAM_BYTES,
+#ifdef FLA_CP_DYNAMIC
+            constexpr auto eyeOffset = EyeOffset;
+#else
+            constexpr auto eyeOffset = ALLOCATION - STREAM_BYTES;
+#endif
+            rc = aclrtMemcpy(arena + eyeOffset, STREAM_BYTES, identity, STREAM_BYTES,
                              ACL_MEMCPY_HOST_TO_DEVICE);
         }
 #endif
@@ -130,10 +159,20 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
     return 0;
 }
 
+#ifdef FLA_CP_DYNAMIC
+extern "C" int kda_init(int rank, int world, const char* endpoint)
+{
+    return kda_open(rank, world, endpoint, 7);
+}
+#endif
+
 extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_t scan,
                            uint8_t* q, uint8_t* k,
                            uint8_t* v, uint8_t* g, uint8_t* beta, uint8_t* aLog, uint8_t* out, uint8_t* meta)
 {
+#ifdef FLA_CP_DYNAMIC
+    if (!local || currentScan != int(scan) || currentHeads != heads || currentTokens == 0) return -1;
+#endif
     if (!arena || !stream || !q || !k || !v || !g || !beta || !aLog || !out || !meta ||
         heads <= 0 || heads > 128 || nextEpoch > 0xffffff || gate > 2 ||
         scan > 6) {
@@ -228,6 +267,13 @@ extern "C" int kda_close()
             errors |= code | rc;
         }
     }
+#ifdef FLA_CP_DYNAMIC
+    if (local) errors |= aclrtFree(local);
+    local = nullptr;
+    localBytes = 0;
+    currentScan = 0;
+    session = {};
+#endif
     aclshmem_free(arena);
     arena = nullptr;
     return aclshmem_finalize() | errors;

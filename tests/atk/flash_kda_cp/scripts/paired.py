@@ -57,7 +57,7 @@ class Bridge:
 
     def __init__(self, rank, world, scan, hosts_by_pe=None, cut=None, rank_to_pe=None, policy=None,
                  send_first=False, native=False, local_first=False, direct_table=None, pair_heads=False,
-                 stream_table=None, column_table=None, scan_comparison=None):
+                 stream_table=None, column_table=None, scan_comparison=None, route_mask=None):
         self.rank_to_pe = tuple(range(world)) if rank_to_pe is None else tuple(rank_to_pe)
         if sorted(self.rank_to_pe) != list(range(world)):
             raise ValueError("invalid SHMEM PE mapping")
@@ -123,7 +123,21 @@ class Bridge:
             if module.launch_address() != ct.cast(self.lib.kda_forward, ct.c_void_p).value:
                 raise ValueError("native adapter and SHMEM session use different bridges")
             self.native = module.forward
-        check(self.lib.kda_init(self.rank_to_pe[rank], world, os.environ["BOOTSTRAP"].encode()))
+        self.workspace = hasattr(self.lib, "kda_reserve")
+        self.prepared = None
+        self.sizes = {}
+        self.allocation = {}
+        address = os.environ["BOOTSTRAP"].encode()
+        if self.workspace:
+            self.lib.kda_open.argtypes = [ct.c_int, ct.c_int, ct.c_char_p, ct.c_int]
+            self.lib.kda_reserve.argtypes = [ct.c_int] * 6 + [ct.POINTER(ct.c_uint64)]
+            if not self.policy and scan not in (1, 2, 3):
+                raise ValueError("dynamic workspace requires C1, C2 or C3")
+            routes = 7 if self.policy else 5 if self.scan_comparison else (1 << (scan - 1))
+            check(self.lib.kda_open(self.rank_to_pe[rank], world, address,
+                                    routes if route_mask is None else route_mask))
+        else:
+            check(self.lib.kda_init(self.rank_to_pe[rank], world, address))
         self.cache = {}
 
     def view(self, case, device):
@@ -175,8 +189,39 @@ class Bridge:
             elif scan:
                 data.extend(scan_links(plan, self.rank, order=order))
             meta = torch.tensor(data, dtype=torch.int32, device=device)
+            if self.workspace:
+                longest = max(b - a for a, b in zip(part.cu_seqlens, part.cu_seqlens[1:]))
+                self.sizes[meta.data_ptr()] = (longest, len(part.segments) == 1, data[6] >= 0)
             cached = self.cache[key] = (scan, meta, cut, send_first, local, pair, stream, columns)
         self.last_scan, meta, self.last_cut, self.last_send_first, self.last_local, self.last_pair, self.last_stream, self.last_columns = cached
+        return meta
+
+    def prepare(self, case, device):
+        if not self.workspace:
+            return
+        meta = self.view(case, device)
+        if self.prepared is meta:
+            return
+        # The session owns one stream. Never rewrite GM addresses while
+        # a consumer from the previous plan could still be running.
+        torch.npu.current_stream(device).synchronize()
+        h, n = case["heads"], case["tokens"]
+        sizes = self.sizes[meta.data_ptr()]
+        data = (ct.c_uint64 * 8)()
+        self.prepared = None
+        check(self.lib.kda_reserve(self.launch_scan, h, n, *sizes, data))
+        self.prepared = meta
+        self.allocation = dict(zip(("local_bytes", "symmetric_bytes", "heap_bytes", "runtime_extra_bytes",
+                                    "slots", "helpers", "levels", "channel_stride"), data))
+        self.allocation.update(longest=sizes[0], input_bytes=h*n*(4*128+1)*2+h*4,
+                               output_bytes=h*n*128*2, plan_bytes=meta.numel()*4)
+        if not self.allocation["symmetric_bytes"] <= self.allocation["heap_bytes"]:
+            raise RuntimeError("invalid symmetric layout")
+
+    def active_view(self, case, device):
+        meta = self.view(case, device)
+        if self.workspace and meta is not self.prepared:
+            raise RuntimeError("prepare the workspace before changing plans")
         return meta
 
     @property
@@ -194,14 +239,14 @@ class Bridge:
         if self.native is not None:
             # The adapter checks all tensor metadata and allocates a new output
             # on every call. Only the existing session plan is cached.
-            meta = self.view(case, q.device)
+            meta = self.active_view(case, q.device)
             return self.native(*inputs, meta, h, n, self.launch_scan)
         if any(
                 t.device != q.device or not t.is_contiguous() or t.shape != s or t.dtype != d
                 for t, s, d in zip(inputs, [shape]*4 + [shape[:-1], (h,)],
                                    [torch.bfloat16]*5 + [torch.float32])):
             raise ValueError("benchmark expects Safe Gate BNSD and matching rank/device")
-        meta = self.view(case, q.device)
+        meta = self.active_view(case, q.device)
         out = torch.empty((1, n, h, 128), dtype=q.dtype, device=q.device)
         stream = torch.npu.current_stream(q.device)
         check(self.lib.kda_forward(stream.npu_stream, h, 2, self.launch_scan, *(t.data_ptr() for t in inputs),
@@ -285,6 +330,12 @@ def main():
         case = dict(case, gate=args.gate)
         print("case", index, case, flush=True)
         fingerprint = digest(inputs)
+        fused.prepare(case, inputs[0].device)
+        if fused.workspace:
+            with Path(f"workspace-{rank}.jsonl").open("a") as handle:
+                print(json.dumps(dict(index=index, rank=rank, world=world, layout=case["layout"],
+                                      heads=case["heads"], tokens=case["tokens"], mode=fused.launch_scan,
+                                      **fused.allocation)), file=handle)
         first = {}
         for iteration in range(args.repeat + 1):
             pair = [("base", baseline), ("fused", fused)]

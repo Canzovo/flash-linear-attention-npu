@@ -45,7 +45,7 @@ def run(layers=False):
     selected = {i: c for i, c in enumerate(cases("extended")) if c["cp"] == world}
     if len(selected) != 18:
         raise ValueError("incomplete calibration suite")
-    bridge = Bridge(rank, world, 1, hosts_by_pe=(0,) * world)
+    bridge = Bridge(rank, world, 1, hosts_by_pe=(0,) * world, route_mask=3)
     acl = ct.CDLL("libascendcl.so")
     devices = ct.c_uint32()
     addr = ct.byref(devices)
@@ -114,6 +114,7 @@ def run(layers=False):
         fingerprints = {}
         for scan in (2, 1, 2, 1):
             bridge.scan = scan
+            bridge.prepare(selected[0], inputs[0].device)
             y = bridge(inputs, selected[0], rank)
             if not torch.isfinite(y).all().item():
                 raise ValueError("nonfinite result")

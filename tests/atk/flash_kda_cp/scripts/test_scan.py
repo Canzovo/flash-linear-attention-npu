@@ -222,3 +222,31 @@ def test_matrix(suite, count):
         plan = build_plan(case["cu_seqlens"], range(case["cp"]))
         assert all(p.cu_seqlens[-1] == case["tokens"] for p in plan.partitions)
         assert all(seg.stop % 64 == 0 for chain in plan.chains for seg in chain)
+
+
+@pytest.mark.parametrize("n", [65, 129, 257])
+def test_bf16_summary_restarts_with_true_a(n):
+    x = transform(sample(n, retention=0.9999), normalize=True, sigmoid_beta=True, mixed=True)
+    blocks = [prepare(x, t, min(t + 64, n), 0, mixed=True, scale=128**-0.5) for t in range(0, n, 64)]
+    zero = torch.zeros(128, 128)
+    hm = summarize(blocks, zero, bf16_summary=True)
+    control = summarize(blocks, zero)
+    assert torch.equal(hm[:, :128], control[:, :128])
+    a = torch.eye(128)
+    for i, block in enumerate(blocks):
+        # Device Prepare stores the negative weight. Exercise the identity
+        # shortcut once, then explicitly round the true preceding state.
+        signed = -block.w if i == 0 else -block.w @ a.bfloat16().float()
+        a = block.decay * a + block.kg.T @ signed.bfloat16().float()
+    assert torch.equal(hm[:, 128:], a)
+    assert not torch.equal(hm[:, 128:], control[:, 128:])
+    h = torch.linspace(-1., 1., 128 * 128).view(128, 128)
+    assert torch.equal(apply(hm, h), a @ h + hm[:, :128])
+
+
+def test_fp64_scan_ignores_summary_rounding():
+    x = transform(sample(195), normalize=True, sigmoid_beta=True)
+    plan = build_plan((0, 195), range(3))
+    a, _, _ = scan(x, plan, "C3")
+    b, _, _ = scan(x, plan, "C3", bf16_summary=True)
+    assert a.dtype == torch.float64 and torch.equal(a, b)

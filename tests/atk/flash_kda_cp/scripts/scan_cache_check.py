@@ -65,6 +65,7 @@ def run(reverse, gates=DEFAULT_GATES, cut=None, matrix=CASES, *, native=False, l
                     inputs = g0_npu_inputs(case, rank)
                     set_gate(inputs[3], gate)
                     fingerprint = digest(inputs)
+                    session.prepare(case, inputs[0].device)
                     y = session(inputs, dict(case, gate=gate), rank)
                     finite = bool(torch.isfinite(y).all().item())
                     key = case["heads"], case["tokens"], case["layout"], gate

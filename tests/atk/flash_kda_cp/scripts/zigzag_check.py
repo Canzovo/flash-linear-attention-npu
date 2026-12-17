@@ -49,6 +49,7 @@ def main():
                     tokens=2*width, cp=world)
         inputs = (*tensors, a_log.npu())
         torch.npu.synchronize()
+        bridge.prepare(case, inputs[0].device)
         outputs = [bridge(inputs, case, rank).cpu() for _ in range(3)]
         if not all(torch.equal(outputs[0], y) for y in outputs[1:]):
             raise ValueError("unstable output")

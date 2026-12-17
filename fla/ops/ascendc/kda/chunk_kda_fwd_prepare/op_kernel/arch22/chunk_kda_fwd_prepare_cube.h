@@ -89,12 +89,6 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
             auto C=lc_.Get<float>()[lane*4096];
             auto f=FixpipeParamsV220(Block,Block,Block,64,false);f.quantPre=QuantMode_t::F322BF16;
             Fixpipe<bfloat16_t,float,NzOutput>(L1(lane,dst)[cc*64+cr*16],C,f);
-            if(publish&&a_.tiling.outputMode!=0&&cr<w_.rows) {
-                uint32_t rows=w_.rows-cr<Block?w_.rows-cr:Block;
-                auto g=FixpipeParamsV220(Block,rows,Block,64,false);g.quantPre=QuantMode_t::F322BF16;
-                uint64_t off=Out(a_.tiling,w_,w_.head[lane],a_.tiling.valueHeadNum,64)+cr*64+cc;
-                Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.akk,off),C,g);
-            }
         }
         SetFlag<HardEvent::FIX_M>(cFree_);
         SetFlag<HardEvent::FIX_MTE1>(l1Ready_);WaitFlag<HardEvent::FIX_MTE1>(l1Ready_);
@@ -134,12 +128,6 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
                 uint32_t b=leaf*16;
                 auto f=FixpipeParamsV220(16,16,64,64,false);f.quantPre=QuantMode_t::F322BF16;
                 Fixpipe<bfloat16_t,float,NzOutput>(L1(lane,square?Power:X)[b*80],C[b*80],f);
-                if(publish&&a_.tiling.outputMode!=0&&b<w_.rows) {
-                    uint32_t rows=w_.rows-b<16?w_.rows-b:16;
-                    auto g=FixpipeParamsV220(16,rows,64,64,false);g.quantPre=QuantMode_t::F322BF16;
-                    uint64_t off=Out(a_.tiling,w_,w_.head[lane],a_.tiling.valueHeadNum,64)+b*65;
-                    Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.akk,off),C[b*80],g);
-                }
             }
         }
         SetFlag<HardEvent::FIX_M>(cFree_);
@@ -227,7 +215,14 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
                 LoadSquareAFp32(A,L1Fp32(lane,FpT));
                 LoadSquareBFp32(B,L1Fp32(lane,FpX0));
             }
-            LoadsReady();Mmad(C,A,B,mm);SetFlag<HardEvent::M_MTE1>(abFree_[lane]);
+            LoadsReady();
+            // The W/U consumer needs BF16 in X. The 32x32 subtree needs FP32.
+            // Keep both operands until the last independent multiply retires.
+            Mmad(C,A,B,mm);
+            if constexpr(Leaves) {
+                if(w_.rows>32) Mmad(C[512],A,B,mm);
+            }
+            SetFlag<HardEvent::M_MTE1>(abFree_[lane]);
         }
         MatrixReady();
         for(uint32_t lane=0;lane<2;++lane) {
@@ -236,26 +231,19 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
             if constexpr(Leaves) {
                 auto leaves=Gm<float>(a_.workspace+GmLane(core_,slot_,lane)+DiagFp32);
                 for(uint32_t pair=0;pair<2;++pair) {
-                    const uint32_t row=pair*32+16,col=pair*32;
-                    auto fp=FixpipeParamsV220(16,16,16,16,false);fp.quantPre=QuantMode_t::NoQuant;
-                    Fixpipe<float,float,CFG_ROW_MAJOR>(leaves[pair*1024+512],C[pair*256],fp);
+                    // Each accumulator tile has one destination. The disjoint
+                    // second product is unnecessary when there is no upper merge.
+                    const uint32_t row=pair*32+16, col=pair*32;
+                    if(w_.rows>32) {
+                        auto fp=FixpipeParamsV220(16,16,16,16,false);fp.quantPre=QuantMode_t::NoQuant;
+                        Fixpipe<float,float,CFG_ROW_MAJOR>(leaves[pair*1024+512],C[512+pair*256],fp);
+                    }
                     auto bf=FixpipeParamsV220(16,16,16,64,false);bf.quantPre=QuantMode_t::F322BF16;
                     Fixpipe<bfloat16_t,float,NzOutput>(L1(lane,X)[col*64+row*16],C[pair*256],bf);
-                    if(a_.tiling.outputMode!=0 && row<w_.rows) {
-                        const uint32_t rows=w_.rows-row<16?w_.rows-row:16;
-                        auto g=FixpipeParamsV220(16,rows,16,64,false);g.quantPre=QuantMode_t::F322BF16;
-                        const uint64_t off=Out(a_.tiling,w_,w_.head[lane],a_.tiling.valueHeadNum,64)+row*64+col;
-                        Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.akk,off),C[pair*256],g);
-                    }
                 }
             } else {
                 auto bf=FixpipeParamsV220(32,32,32,64,false);bf.quantPre=QuantMode_t::F322BF16;
                 Fixpipe<bfloat16_t,float,NzOutput>(L1(lane,X)[32*16],C,bf);
-                if(a_.tiling.outputMode!=0) {
-                    auto g=FixpipeParamsV220(32,w_.rows-32,32,64,false);g.quantPre=QuantMode_t::F322BF16;
-                    const uint64_t off=Out(a_.tiling,w_,w_.head[lane],a_.tiling.valueHeadNum,64)+32*64;
-                    Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.akk,off),C,g);
-                }
             }
         }
         if constexpr(Leaves) {

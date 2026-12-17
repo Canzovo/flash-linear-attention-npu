@@ -138,11 +138,20 @@ def test_worker_does_not_leave_peers_on_value_mismatch(tmp_path, monkeypatch, de
     closed = []
     shapes = list(cases(4))[:2]
 
+    class Tensor(str):
+        device = 0
+
     class Session:
         def __init__(self, *args, **kwargs):
             self.cache = {}
 
+        def prepare(self, case, device):
+            assert device == 0
+            self.prepared = case["layout"]
+
         def __call__(self, inputs, case, rank):
+            assert self.prepared == case["layout"]
+            self.prepared = None
             self.last_scan = 1
             self.cache[case["layout"]] = True
             calls.append(case["layout"])
@@ -164,7 +173,7 @@ def test_worker_does_not_leave_peers_on_value_mismatch(tmp_path, monkeypatch, de
         return SimpleNamespace(all=lambda: SimpleNamespace(item=lambda: result != "nan"))
 
     torch = SimpleNamespace(npu=SimpleNamespace(set_device=lambda i: None), isfinite=isfinite)
-    matrix = SimpleNamespace(g0_npu_inputs=lambda *args: ["x"] * 4)
+    matrix = SimpleNamespace(g0_npu_inputs=lambda *args: [Tensor("x")] * 4)
     paired = SimpleNamespace(Bridge=Session, digest=lambda values: "".join(values))
     for name, module in (("torch", torch), ("matrix", matrix), ("paired", paired)):
         monkeypatch.setitem(sys.modules, name, module)

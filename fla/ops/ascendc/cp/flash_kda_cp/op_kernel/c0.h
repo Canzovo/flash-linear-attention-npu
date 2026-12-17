@@ -207,8 +207,8 @@ __aicore__ inline void VectorStep(__gm__ TileCache<Tiles>& s, GM_ADDR h, int val
     Fence<HardEvent::MTE3_V>(pipe);
 }
 
-template<int Tiles>
-__aicore__ inline void Bind(KdaPrepare::PrepareKernelArgs& a, __gm__ TileCache<Tiles>& s, int valid)
+template<class Cache>
+__aicore__ inline void Bind(KdaPrepare::PrepareKernelArgs& a, __gm__ Cache& s, int valid)
 {
     a.workspace = Bytes(s.prepare);
     a.gk = Bytes(s.gk);

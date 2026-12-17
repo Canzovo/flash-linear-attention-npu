@@ -218,9 +218,10 @@ def test_column_strategy_is_exclusive():
 
 @pytest.mark.parametrize("cp", [2, 4, 8, 16])
 @pytest.mark.parametrize("heads", [32, 64, 96])
-def test_one_host_scan_routing(cp, heads):
+@pytest.mark.parametrize("table", ["a3_scan.csv", "a3_scan_e4a.csv"])
+def test_one_host_scan_routing(cp, heads, table):
     parent = Path(__file__).with_name("calibration")
-    compare = ScanComparison(parent / "a3_scan.csv")
+    compare = ScanComparison(parent / table)
     policy = DirectPolicy(parent / "a3_direct.csv", parent / "a3_stream.csv", parent / "a3_columns.csv")
     for n in (2048, 4096, 8192, 16384):
         total = n * cp
@@ -235,8 +236,9 @@ def test_one_host_scan_routing(cp, heads):
                 assert decisions[0] == (len(edges) == 2)
 
 
-def test_scan_margin_is_global_and_requires_one_host():
-    compare = ScanComparison(Path(__file__).with_name("calibration") / "a3_scan.csv")
+@pytest.mark.parametrize("table", ["a3_scan.csv", "a3_scan_e4a.csv"])
+def test_scan_margin_is_global_and_requires_one_host(table):
+    compare = ScanComparison(Path(__file__).with_name("calibration") / table)
     plan = build_plan((0, 8192), (0, 1), hosts_by_pe=(0, 0))
     slowest = max(project_scan(plan, 64, "C3", compare.cost, compare))
     assert not compare.use_scan(plan, 64, DirectChoice(False, False, slowest / 0.96))

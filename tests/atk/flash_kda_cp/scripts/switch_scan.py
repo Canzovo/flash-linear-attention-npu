@@ -20,7 +20,7 @@ def run(args):
     if not shapes or len(args.hosts_by_pe) != world or min(args.hosts_by_pe) < 0:
         raise ValueError("invalid world or topology")
     # Use explicit test dispatch. No calibration file, online timing or tensor-dependent routing.
-    session = Bridge(rank, world, 1, args.hosts_by_pe)
+    session = Bridge(rank, world, 1, args.hosts_by_pe, route_mask=7 if args.family else 3)
     visits = [(1, None), (2, None), (2, None), (1, None), (2, None), (1, None)]
     records = []
     try:
@@ -29,7 +29,7 @@ def run(args):
             size.restype = ct.c_size_t
             size.argtypes = []
             allocation = size()
-            if not 0 < allocation < 192 << 20:
+            if not 0 < allocation:
                 raise ValueError("unexpected shared allocation")
             if rank == 0:
                 print("family allocation", allocation, flush=True)
@@ -48,6 +48,7 @@ def run(args):
                 for scan, quarter in visits:
                     session.scan, session.cut = scan, quarter
                     session.send_first = scan == 3
+                    session.prepare(case, inputs[0].device)
                     out = session(inputs, dict(case, gate=gate), rank)
                     if session.last_scan != scan or not torch.isfinite(out).all().item():
                         raise ValueError("wrong strategy or non-finite result")

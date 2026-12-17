@@ -99,8 +99,10 @@ class Block:
         out = store(self.qg @ snapshot + self.aqk @ x)
         return self.decay * h + self.kg.mT @ x, out
 
-    def advance_a(self, a):
-        # A never passes through the BF16 state snapshot.
+    def advance_a(self, a, *, bf16_summary=False):
+        if self.mixed and bf16_summary:
+            t1 = self.w @ _round(a)
+            return self.decay * a - self.kg.mT @ _round(t1)
         return self.decay * a - self.kg.mT @ (self.w @ a)
 
 
@@ -136,11 +138,11 @@ def prepare(x, start, stop, head, *, mixed, scale):
                  store(qk * scale), prefix[-1, :, None], mixed)
 
 
-def summarize(blocks, zero):
+def summarize(blocks, zero, *, bf16_summary=False):
     a = torch.eye(128, dtype=zero.dtype)
     b = zero
     for block in blocks:
-        a = block.advance_a(a)
+        a = block.advance_a(a, bf16_summary=bf16_summary)
         b, _ = block.step(b)
     return torch.cat((b, a), dim=1)
 
@@ -191,7 +193,7 @@ def hierarchical(groups, summaries, initial):
     return entries
 
 
-def scan(x, plan, strategy, *, mixed=False, quarter=2, scale=128**-0.5):
+def scan(x, plan, strategy, *, mixed=False, quarter=2, scale=128**-0.5, bf16_summary=False):
     """Return global output and every segment's actual entry and exit."""
     if strategy not in ("C0", "C1", "C2", "C3") or quarter not in range(5):
         raise ValueError("invalid scan policy")
@@ -209,7 +211,7 @@ def scan(x, plan, strategy, *, mixed=False, quarter=2, scale=128**-0.5):
             zero = x.q.new_zeros(128, 128)
             incoming = {}
             if strategy in ("C2", "C3") and len(chain) > 1:
-                hm = {seg: summarize(blocks[seg], zero) for seg in chain}
+                hm = {seg: summarize(blocks[seg], zero, bf16_summary=bf16_summary) for seg in chain}
                 if strategy == "C2":
                     incoming = hierarchical(plan.groups[seq], hm, zero)
                 else:
@@ -221,7 +223,7 @@ def scan(x, plan, strategy, *, mixed=False, quarter=2, scale=128**-0.5):
                 interior = seg != chain[0] and seg != chain[-1]
                 cut = seg.chunks * quarter // 4 if strategy == "C1" and interior else 0
                 prefix = blocks[seg][:cut]
-                state = apply(summarize(prefix, zero), h) if cut else h
+                state = apply(summarize(prefix, zero, bf16_summary=bf16_summary), h) if cut else h
                 for j, block in enumerate(blocks[seg][cut:], cut):
                     state, out = block.step(state)
                     t = seg.start + j * 64

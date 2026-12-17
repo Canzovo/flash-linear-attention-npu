@@ -49,6 +49,16 @@ if [[ "$family" == 1 ]]; then
     parts=2
 fi
 compile=(-DTEST_LOCAL_X="$local_x" -DTEST_SCAN_PIPELINE="$pipeline" -DTEST_CUT_PARTS="$parts" -DTEST_SCAN="$scan" -DTEST_CACHE_TILES="$tiles" -DTEST_PREP_HELPERS="$helpers")
+case "${TEST_CP_BF16_SUMMARY:-0}" in
+    0) ;;
+    1) [[ "$family" == 1 && "$local_x" == 1 && "$helpers" == 8 ]] || exit 2
+       compile+=(-DFLA_CP_BF16_SUMMARY) ;;
+    *) exit 2 ;;
+esac
+if [[ "${TEST_CP_DYNAMIC:-0}" == 1 ]]; then
+    [[ "$family" == 1 && "$helpers" == 8 && "${TEST_CP_STREAM:-0}" == 1 ]] || exit 2
+    compile+=(-DFLA_CP_DYNAMIC)
+fi
 # Isolated benchmark variants. Keep all default and non-CP builds unchanged.
 case "${TEST_CP_OVERLAP:-0}" in
     0) ;;
