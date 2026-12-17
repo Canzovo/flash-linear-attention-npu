@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
+# Standalone A3 operator. Build out of tree with the active CANN toolchain.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+sdk=${ASCEND_HOME_PATH:?source the CANN environment}
+shmem=${SHMEM_ROOT:?set SHMEM_ROOT to the SHMEM v1.7.0 build}
+out=${1:?provide an output directory}
+mkdir -p "$out/include" "$out/lib"
+cd "$out"
+prepare="$here/../../../kda/chunk_kda_fwd_prepare/op_kernel"
+defs=(-DTEST_GATE=2 -DTEST_GROUPS=16 -DTEST_PREP_HELPERS=8 -DTEST_CACHE_TILES=128
+      -DTEST_SCAN=2 -DTEST_CUT_PARTS=2 -DTEST_SCAN_PIPELINE=2 -DTEST_LOCAL_X=1
+      -DFLA_CP_DYNAMIC -DFLA_CP_BF16_SUMMARY -DFLA_CP_OVERLAP -DFLA_CP_OVERLAP_SCAN
+      -DFLA_CP_FAMILY -DFLA_CP_PAIR -DFLA_CP_STREAM -DFLA_CP_COLUMNS)
+flags=(-std=c++17 -O2 -fPIC)
+bisheng "${defs[@]}" "${flags[@]}" -I"$prepare" -xasc --npu-arch=dav-2201 \
+    --cce-auto-infer-kernel-type=false -Wno-macro-redefined -Wno-ignored-attributes \
+    -I"$shmem/include" -I"$shmem/src" -I"$shmem/src/device" -I"$sdk/include" \
+    -I"$sdk/aarch64-linux/tikcpp/tikcfw" -I"$sdk/aarch64-linux/tikcpp/tikcfw/impl" \
+    -I"$sdk/aarch64-linux/tikcpp/tikcfw/interface" -DFFTS_CONFIG=1 \
+    -c "$here/launch.cpp" -o launch.o
+for unit in plan op_api/flash_kda_cp; do
+    "${CXX:-g++}" "${flags[@]}" -ffp-contract=off -I"$sdk/include" -I"$here" \
+        -c "$here/$unit.cpp" -o "${unit##*/}.o"
+done
+bisheng -shared --cce-fatobj-link --npu-arch=dav-2201 launch.o plan.o flash_kda_cp.o \
+    -L"$shmem/build/lib" -L"$sdk/lib64" -lshmem -lshmem_utils -lascendcl -lruntime \
+    -lstdc++ -lm -ldl -lpthread -Wl,--version-script="$here/exports.map" \
+    -o lib/libflash_kda_cp.so
+cp "$here/op_api/flash_kda_cp.h" include/

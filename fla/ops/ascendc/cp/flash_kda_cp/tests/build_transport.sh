@@ -88,9 +88,11 @@ case "${TEST_CP_STREAM:-0}" in
 esac
 link=()
 target=$name
+source_file="$here/$name.cpp"
 if [[ $name == bridge ]]; then
     compile+=(-fPIC)
     link+=(-shared)
+    source_file="$here/../op_host/launch.cpp"
     target=libkda_cp.so
 fi
 case "${TEST_CP_COLUMNS:-0}" in
@@ -105,6 +107,6 @@ bisheng "${compile[@]}" -DTEST_GATE="$gate" -DTEST_GROUPS="$groups" -I"$prepare"
     -I"$root/include" -I"$root/src" -I"$root/src/device" -I"$sdk/include" \
     -I"$sdk/aarch64-linux/tikcpp/tikcfw" -I"$sdk/aarch64-linux/tikcpp/tikcfw/impl" \
     -I"$sdk/aarch64-linux/tikcpp/tikcfw/interface" -DFFTS_CONFIG=1 \
-    -c "$here/$name.cpp" -o "$name.o"
+    -c "$source_file" -o "$name.o"
 bisheng "${link[@]}" --cce-fatobj-link --npu-arch=dav-2201 "$name.o" -L"$root/build/lib" -L"$sdk/lib64" \
     -lshmem -lshmem_utils -lascendcl -lruntime -lstdc++ -lm -ldl -lpthread -o "$target"

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
-// Benchmark adapter. One session per process. The caller owns tensors and stream.
+// Ascend C launch implementation. One session per process. The caller owns tensors and stream.
 #include <cstring>
 #include "acl/acl.h"
 #include "../op_kernel/flash_kda_cp_tiling_key.h"
@@ -32,6 +32,10 @@ static_assert(TEST_GROUPS + HELPERS <= 24);
 }
 
 #ifdef FLA_CP_DYNAMIC
+#include "plan.h"
+static_assert(sizeof(View) == Host::HeaderWords * sizeof(int32_t));
+static_assert(sizeof(Links) == 2 * Host::Levels * sizeof(int32_t));
+static_assert(MAX_SEGMENTS == Host::MaxSegments && LEVELS == Host::Levels);
 #include "workspace.h"
 #endif
 

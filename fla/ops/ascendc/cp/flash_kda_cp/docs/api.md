@@ -1,6 +1,17 @@
 # Flash KDA CP 前向接口约定
 
-本文记录研发中的接口。当前可执行入口是独立的 Ascend C 测试程序和配对测试桥接库，尚未注册 ACLNN 或安装 Python 公共入口。
+当前 A3 单 Kernel 算子提供独立 C++ Host 库，公开 C ABI，使用进程内的 SHMEM 会话。尚未注册 ACLNN 或安装 Python 公共入口。下文的目标接口及早期测试程序另列。
+
+## C++ Host 会话
+
+在已加载 CANN 的 A3 环境设置 `SHMEM_ROOT` 指向 SHMEM v1.7.0 源码及构建目录。从算子目录执行 `bash op_host/build.sh "$OUT"`，产物为 `include/flash_kda_cp.h` 和 `lib/libflash_kda_cp.so`。部署时由动态链接器提供 CANN、SHMEM 及系统运行库。构建和运行均无需测试目录、Python 和校准 CSV。
+
+1. 每个进程绑定本地设备和一个流，构造 `FlashKdaCpTopology`。所有参与者使用同一逻辑 Rank 到 PE 的置换和按 PE 排列的物理主机编号。用本进程的逻辑 Rank 和共享的引导地址调用 `FlashKdaCpOpen`。一个进程只打开一个会话。
+2. 将全局序列边界、HV 和每卡长度传给 `FlashKdaCpPrepare`。返回信息包含执行路径、段顺序、发射组数、实际分配辅助工作区的组数及本地和对称内存字节数。边界与拓扑均为 Host 地址，调用返回后可释放。Prepare 会等待绑定流，更新计划与工作区。同形状同边界的连续发射可复用计划。
+3. 调用 `FlashKdaCpForward(q, k, v, g, beta, aLog, output)` 异步发射。传入同一设备的连续缓冲区，调用方负责确保类型、大小、布局正确并保留到流执行完成。Q/K/V/G 均为 BF16 [1, HV, T, 128]，beta 为 BF16 [1, HV, T]，aLog 为 FP32 [HV]，独立输出为 BF16 [1, T, HV, 128]。沿用 G0，开启 Safe Gate、QK L2Norm 和 beta sigmoid。
+4. 各进程串行、同序调用，每次集体发射的全局输入规格必须一致。返回值为零表示成功。Prepare 失败会使上一次计划失效，不可继续发射。结束时调用 `FlashKdaCpClose` 等待流并释放资源。更换通信组、设备或流时重建会话。
+
+支持连续等长分区，CP 2～128，HV 32、64、96，T 1～16384，每卡至多 64 段。全局边界从 0 严格递增至 CP × T。稠密输入用两个端点表示，多序列输入传递所有端点。测试工具的强制选路、Zigzag、额外 Gate 模式和 C2 不属于此接口。
 
 ## 目标与本次范围
 

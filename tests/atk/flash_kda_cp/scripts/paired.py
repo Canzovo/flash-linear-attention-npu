@@ -266,7 +266,7 @@ def digest(tensors):
     return hasher.hexdigest()
 
 
-def main():
+def main(bridge_type=Bridge):
     parser = argparse.ArgumentParser()
     parser.add_argument("--select", nargs="+", type=int, required=True)
     parser.add_argument("--repeat", type=int, default=3)
@@ -315,7 +315,7 @@ def main():
     # Prime the process group only. Neither path's KDA operators nor plans run here.
     dist.barrier()
     torch.npu.synchronize()
-    fused = Bridge(rank, world, args.scan, topology, args.cut, policy=args.policy,
+    fused = bridge_type(rank, world, args.scan, topology, args.cut, policy=args.policy,
                    send_first=args.send_first, native=args.native, local_first=args.local_first,
                    direct_table=args.direct_table, pair_heads=args.pair_heads, stream_table=args.stream_table,
                    column_table=args.column_table, scan_comparison=args.scan_comparison)

@@ -1,6 +1,8 @@
 // Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
 #pragma once
 #include "flash_kda_cp.h"
+#define FLA_CP_HOST_DEVICE __host__ __aicore__
+#include "prepare_split.h"
 
 namespace FlashKdaCp {
 #ifndef TEST_CUT_PARTS
@@ -1693,53 +1695,11 @@ __aicore__ inline void RunCut(__gm__ ScanGroup& group, __gm__ Summary& seed, con
 // are rounded A3 dense calibration medians in 0.01 us per block. The
 // helper serializes one suffix per active producer. The worker can use
 // the preceding tiles before the first dependent read, never an assumed H.
-struct PrepSplit {
-    int tail;
-    int front;
-};
-
-enum class PrepUse { Direct, Pair, Columns, Summary, Entry };
-
 __host__ __aicore__ inline PrepSplit PlanPrepare(int len, int heads, int workers, int helpers, PrepUse use,
-                                        bool bank = false)
+                                                 bool bank = false)
 {
-    constexpr int unit = 2 * BT;
-    if (len % unit || len < 2 * unit || !helpers || !workers) return {0, 0};
-    const int jobs = len / unit;
-    const int perWave = use == PrepUse::Pair ? 2 * workers : workers;
-    const int waves = (heads + perWave - 1) / perWave;
-    const int active = heads < workers ? heads : workers;
-    const int fan = (active + helpers - 1) / helpers;
-    const int prep = use == PrepUse::Pair ? 707 : (use == PrepUse::Columns ? 631 : 651);
-    const int consume = use == PrepUse::Summary ? 519 : (use == PrepUse::Entry ? 0 :
-                        (use == PrepUse::Pair ? 169 : (use == PrepUse::Columns ? 235 : 309)));
-    // A startup per extra worker. The summary prefetch reads one tile
-    // before the normal join. Common startup on both paths cancels.
-    const int setup = (fan - 1) * 775;
-    const int lag = setup + (use == PrepUse::Summary ? consume / 2 : 0);
-    const int rate = prep + consume;
-    const int denom = rate + fan * prep;
-    const int budget = jobs * rate - lag;
-    if (budget <= 0) return {0, 0};
-    int suffix = budget / denom;
-    int front = 0;
-    if (bank && waves > 1 && suffix > 0) {
-        // Only a later head can use the idle interval after the current
-        // suffix. Count the remaining summary and output, excluding all
-        // communication delays. A prior wave owns the opposite bank.
-        constexpr int spare = (TileCache<CACHE_TILES>::Capacity - CACHE_TILES) / 2;
-        const int available = jobs * 309 + suffix * consume - fan * 775;
-        if (available > 0) {
-            const int capacity = available / (fan * prep);
-            front = capacity < spare ? capacity : spare;
-            if (front > jobs - suffix - 1) front = jobs - suffix - 1;
-            // First wave has no early work. Charge only the waves that
-            // actually use the prefix. Both partners derive the same split.
-            suffix = (budget - prep * front * (waves - 1) / waves) / denom;
-            if (suffix <= 0) return {0, 0};
-        }
-    }
-    return {suffix * unit, front * unit};
+    return SplitPrepare(len, heads, workers, helpers, use, bank, BT,
+                        TileCache<CACHE_TILES>::Capacity - CACHE_TILES);
 }
 
 __aicore__ inline int LocalTail(int len, bool direct, int heads, PrepUse mode = PrepUse::Direct)
