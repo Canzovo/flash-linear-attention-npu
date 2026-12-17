@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from math import isfinite
 
 from scan_links import cut_order
-from schedule import direct_windows
+from schedule import direct_windows, prepare_split
 
 
 @dataclass(frozen=True)
@@ -55,7 +55,7 @@ def pair_eligible(plan):
 
 
 def project(plan, heads, costs, links, *, workers=16, cache_tiles=160, window_helpers=True,
-            paired=False, local_first=False, stream=None):
+            paired=False, local_first=False, stream=None, helpers=4):
     """Model send-first with blocking FP32 handoffs on a fixed topology.
 
     links maps directed physical PE pairs to the elapsed ready/copy/ack time.
@@ -66,12 +66,16 @@ def project(plan, heads, costs, links, *, workers=16, cache_tiles=160, window_he
     independent producer pairs alternate between successive windows.
     In this mode the receive can overlap Prepare. Report only the
     uncovered part of the handoff, including its own delay.
+    helpers identifies the shared build, including for Stream which
+    launches dedicated producers instead of using the Prepare helpers.
     Per-rank wait values are diagnostics, never summed across ranks for latency.
     """
     if plan.layout != "contiguous" or heads not in (32, 64, 96):
         raise ValueError("requires a calibrated contiguous family")
     if workers != 16 or cache_tiles not in (128, 160) or (cache_tiles > 128 and not window_helpers):
         raise ValueError("unsupported C1 cache layout or group count")
+    if helpers not in (4, 8) or (helpers == 8 and (not window_helpers or cache_tiles != 160)):
+        raise ValueError("unsupported Prepare helper layout")
     if paired and (cache_tiles != 160 or not pair_eligible(plan)):
         raise ValueError("paired waves need two aligned heads on every rank")
     if stream and (paired or local_first or cache_tiles != 160):
@@ -122,8 +126,24 @@ def project(plan, heads, costs, links, *, workers=16, cache_tiles=160, window_he
                         produced = start + stream.prepare_setup + blocks * stream.prepare_block
                         ready[r][producer] = produced
                         at = end[r]
+                        if helpers == 8 and cursor[r] and index == 0:
+                            # The stream fit covers one sequence per wave. A new
+                            # descriptor restarts both state lanes on the consumer.
+                            # Use the measured paired segment cost once here, before
+                            # the receive. Producer progress can still hide it.
+                            at += costs.segment
                     else:
-                        at = end[r] + costs.segment + blocks * (costs.prepare + (0 if suffix else costs.unassisted))
+                        prep = blocks * (costs.prepare + (0 if suffix else costs.unassisted))
+                        if paired and helpers == 8:
+                            # The paired fit includes a quarter-tail helper share.
+                            # Model one exposed head at the shared join. Price
+                            # the extra offloaded tiles on that head using
+                            # the fitted cost per foreground tile of one head.
+                            tail, _ = prepare_split(size, heads, workers, helpers, "pair")
+                            extra = (tail - suffix) // 64
+                            foreground = blocks - suffix // 64
+                            prep -= extra * blocks * costs.prepare / (2 * foreground)
+                        at = end[r] + costs.segment + prep
                     if not index and pos:
                         blocked.remove(prev)
                         edge = pes[prev], pes[r]

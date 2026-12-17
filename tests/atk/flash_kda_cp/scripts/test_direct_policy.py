@@ -262,3 +262,67 @@ def test_invalid_scan_calibration(tmp_path, field, bad):
         writer.writerows(rows)
     with pytest.raises(ValueError):
         ScanComparison(path)
+
+
+def test_stream_segment_cost_only_on_descriptor_change():
+    cost = WaveCost(0, 5, 1, 1, 0)
+    stream = StreamCost(0, 1, 0, 4)
+
+    def elapsed(edges, helpers):
+        plan = build_plan(edges, (1, 0), hosts_by_pe=(0, 0))
+        return project(plan, 32, cost, {}, stream=stream, helpers=helpers).end_us
+
+    # Same total length. Each rank either has a single two-window
+    # sequence or two independent sequences and one restart per wave.
+    whole = (0, 8192, 16384)
+    split = (0, 4096, 8192, 12288, 16384)
+    assert elapsed(whole, 8) == elapsed(whole, 4)
+    assert elapsed(split, 8) == tuple(x + 4 * cost.segment for x in elapsed(split, 4))
+
+
+def test_paired_prices_only_additional_helper_tiles():
+    cost = WaveCost(0, 0, 12, 1, 0)
+
+    def elapsed(n, helpers):
+        plan = build_plan((0, n, 2*n), (0, 1), hosts_by_pe=(0, 0))
+        return project(plan, 32, cost, {}, paired=True, helpers=helpers).end_us
+
+    assert elapsed(512, 4) == elapsed(512, 8)
+    # 64 tiles: 16 covered by the calibration vs. 22 by the 8-helper
+    # split. The paired prepare rate covers two 48-tile foregrounds.
+    assert elapsed(4096, 8) == tuple(x - 6 * (64 * 12 / 96) for x in elapsed(4096, 4))
+    with pytest.raises(ValueError):
+        elapsed(4096, 6)
+
+
+@pytest.mark.parametrize("cp,heads,tokens,packed,winner", [
+    (2, 32, 4096, False, "paired"),
+    (4, 64, 4096, False, "paired"),
+    (4, 96, 4096, False, "paired"),
+    (8, 64, 4096, True, "paired"),
+    (4, 96, 8192, True, "local"),
+    (4, 64, 2048, True, "paired_local"),
+    (4, 64, 4096, True, "paired_local"),
+    (2, 64, 8192, False, "columns"),
+    (2, 96, 8192, False, "columns"),
+    (4, 96, 8192, False, "columns"),
+    (8, 32, 2048, True, "columns"),
+    (8, 96, 2048, False, "columns"),
+    (16, 64, 4096, True, "scan"),
+    (16, 64, 8192, True, "scan"),
+])
+def test_dynamic_g0_paired_measurements(cp, heads, tokens, packed, winner):
+    parent = Path(__file__).with_name("calibration")
+    policy = DirectPolicy(parent / "a3_direct.csv", parent / "a3_stream.csv", parent / "a3_columns.csv")
+    scan = ScanComparison(parent / "a3_scan_e4a.csv")
+    total = cp * tokens
+    edges = (0, total // 16, 3 * total // 16, 13 * total // 16, total) if packed else (0, total)
+    for ranks in (range(cp), reversed(range(cp))):
+        plan = build_plan(edges, tuple(ranks), hosts_by_pe=(0,) * cp)
+        choice = policy.choose(plan, heads, dynamic=True)
+        if scan.use_scan(plan, heads, choice, dynamic=True):
+            assert winner == "scan"
+        else:
+            flags = ("paired", "local_first", "stream", "columns")
+            active = [flag.split("_")[0] for flag in flags if getattr(choice, flag)]
+            assert "_".join(active) == winner

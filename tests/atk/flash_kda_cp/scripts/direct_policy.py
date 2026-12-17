@@ -18,6 +18,12 @@ class DirectChoice:
     columns: bool = False
 
 
+def _faster(elapsed, selected, dynamic, legacy_margin=1.0):
+    if dynamic:
+        return elapsed < selected.end_us
+    return elapsed * legacy_margin <= 0.95 * selected.end_us
+
+
 class DirectPolicy:
     """Fit files summarize dense trials only. No lookups by benchmark shape."""
 
@@ -78,7 +84,7 @@ class DirectPolicy:
             self.columns = WaveCost(setup, median(c.segment for c in folds), median(c.prepare for c in folds),
                                     median(c.finish for c in folds), 0)
 
-    def options(self, plan, heads):
+    def options(self, plan, heads, *, dynamic=False):
         if any(len(chain) != 1 for chain in plan.groups) or plan.layout != "contiguous":
             raise ValueError("expected a single-host contiguous plan")
         ranks = plan.rank_to_pe
@@ -88,25 +94,30 @@ class DirectPolicy:
             costs, delay = self.costs[2 if paired else 1]
             links = dict.fromkeys(zip(ranks, ranks[1:]), delay)
             for local in (False, True):
-                timing = project(plan, heads, costs, links, paired=paired, local_first=local)
+                timing = project(plan, heads, costs, links, paired=paired, local_first=local,
+                                 helpers=8 if dynamic else 4)
                 yield DirectChoice(paired, local, max(timing.end_us))
 
-    def choose(self, plan, heads):
-        selected = self._resident(plan, heads)
+    def choose(self, plan, heads, *, dynamic=False):
+        # Dynamic workspace builds use 16+8. Keep legacy calibration and
+        # screening for the older 16+4 bridge.
+        if dynamic:
+            selected = min(self.options(plan, heads, dynamic=True), key=lambda x: x.end_us)
+        else:
+            selected = self._resident(plan, heads)
         if self.stream is not None:
             costs, delay = self.costs[2]
             ranks = plan.rank_to_pe
             links = dict.fromkeys(zip(ranks, ranks[1:]), delay)
-            elapsed = max(project(plan, heads, costs, links, stream=self.stream).end_us)
-            if elapsed <= 0.95 * selected.end_us:
+            timing = project(plan, heads, costs, links, stream=self.stream, helpers=8 if dynamic else 4)
+            elapsed = max(timing.end_us)
+            if _faster(elapsed, selected, dynamic):
                 selected = DirectChoice(False, False, elapsed, stream=True)
             # One worker prepares one head and consumes two half-width
             # states. Each head owns a cache. Guard all ranks together.
             if self.columns and all((s.stop - s.start) % 128 == 0 for p in plan.partitions for s in p.segments):
                 elapsed = max(project(plan, heads, self.columns, links, cache_tiles=160).end_us)
-                # Discount the predicted advantage by the held-out P90
-                # error of the column-to-control ratio, shared across plans.
-                if elapsed * self.column_margin <= 0.95 * selected.end_us:
+                if _faster(elapsed, selected, dynamic, self.column_margin):
                     return DirectChoice(False, False, elapsed, columns=True)
         return selected
 
@@ -152,8 +163,8 @@ class ScanComparison:
         half = self.latency * matrices / 2
         return LinkTiming(half, half, 0.0)
 
-    def use_scan(self, plan, heads, direct):
+    def use_scan(self, plan, heads, direct, *, dynamic=False):
         if any(len(runs) != 1 for runs in plan.groups):
             raise ValueError("expected a single-host plan")
         end = project_scan(plan, heads, "C3", self.cost, self)
-        return max(end) <= 0.95 * direct.end_us
+        return _faster(max(end), direct, dynamic)

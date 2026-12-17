@@ -161,8 +161,9 @@ class Bridge:
             send_first = (scan == 3) if self.policy else self.send_first
             local, pair, stream, columns = self.local_first, False, False, False
             if self.direct:
-                choice = self.direct.choose(plan, heads)
-                if self.scan_comparison and self.scan_comparison.use_scan(plan, heads, choice):
+                choice = self.direct.choose(plan, heads, dynamic=self.workspace)
+                if self.scan_comparison and self.scan_comparison.use_scan(
+                        plan, heads, choice, dynamic=self.workspace):
                     scan, cut, send_first = 1, None, False
                 else:
                     local, pair, stream = choice.local_first, choice.paired, choice.stream
