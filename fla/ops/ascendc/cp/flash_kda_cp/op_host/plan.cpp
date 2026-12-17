@@ -255,6 +255,30 @@ double Scan(const Partition &p, int heads, int tokens)
     return *std::max_element(end.begin(), end.end());
 }
 
+// Fitted to relative time residuals for the two resident C1 kernels.
+// Normalize work in 128-tile cache banks. The dispatch estimator only
+// sees global dimensions; segment boundaries still determine eligibility.
+double UnassistedCost(int heads, int tokens, int route, double depth)
+{
+    const bool pair = route == FLASH_KDA_CP_PAIRED;
+    const PrepUse use = pair ? PrepUse::Pair : PrepUse::Columns;
+    const int tail = SplitPrepare(tokens, heads, Workers, Helpers, use, false, Chunk, SpareTiles).tail;
+    // One of two paired heads is exposed at the join. Both Columns
+    // consumers wait for both producers, exposing the entire suffix.
+    const double exposed = static_cast<double>(tail) / (pair ? 2 : 1);
+    constexpr double suffixCost = 0.110802511819;
+    constexpr double depthCost = 0.038402159939;
+    return (suffixCost * exposed + depthCost * depth * tokens) / (MainTiles * Chunk);
+}
+
+bool SupportsPrimary(int route, int heads, int primary)
+{
+    if (route == FLASH_KDA_CP_PAIRED) return primary == 24 || heads % (2 * primary) == 0;
+    if (route == FLASH_KDA_CP_COLUMNS) return primary == 24 || (primary == Workers && heads % Workers == 0);
+    if (route == FLASH_KDA_CP_STREAM) return primary == Workers;
+    return true;
+}
+
 void Select(const Partition &p, const FlashKdaCpShape &shape, Plan &out)
 {
     double best = std::numeric_limits<double>::infinity();
@@ -270,14 +294,14 @@ void Select(const Partition &p, const FlashKdaCpShape &shape, Plan &out)
     offer(FLASH_KDA_CP_DIRECT, true);
     // Assisted pairs need a full two-head wave for every helper.
     // With no helpers, both endpoints can shorten the last wave.
-    if (p.paired && (out.primary == 24 || shape.heads % (2 * out.primary) == 0)) {
+    if (p.paired && SupportsPrimary(FLASH_KDA_CP_PAIRED, shape.heads, out.primary)) {
         offer(FLASH_KDA_CP_PAIRED);
         offer(FLASH_KDA_CP_PAIRED, true);
     }
     // Stream uses its own four 4+1 teams. Column pairs cannot share
     // one helper when its five slots straddle a pair boundary.
-    if (out.primary == Workers) offer(FLASH_KDA_CP_STREAM);
-    if (p.columns && (out.primary == 24 || (out.primary == Workers && shape.heads % Workers == 0))) {
+    if (SupportsPrimary(FLASH_KDA_CP_STREAM, shape.heads, out.primary)) offer(FLASH_KDA_CP_STREAM);
+    if (p.columns && SupportsPrimary(FLASH_KDA_CP_COLUMNS, shape.heads, out.primary)) {
         offer(FLASH_KDA_CP_COLUMNS);
     }
     if (Scan(p, shape.heads, shape.tokens) < best) {
@@ -288,20 +312,25 @@ void Select(const Partition &p, const FlashKdaCpShape &shape, Plan &out)
 } // namespace
 
 // A3 G0 fit of T(primary) / T(16) - 1. The coefficients are shared
-// across all shapes and layouts. Evaluate once per global partition.
+// across all shapes and layouts. Use the actual wave geometry of the route.
 // The 16+8 reference costs already count the head waves; this relative
 // model accounts for the change in waves without charging them twice.
-int ChoosePrimary(int cp, int heads, int tokens)
+int ChoosePrimary(int cp, int heads, int tokens, int route)
 {
     if (cp <= 0 || heads <= 0 || tokens <= 0) return 0;
-    auto waves = [heads](int workers) { return 1 + (heads - 1) / workers; };
+    const bool paired = route == FLASH_KDA_CP_PAIRED;
+    const bool resident = paired || route == FLASH_KDA_CP_COLUMNS;
+    const int perWorker = paired ? 2 : 1;
+    auto waves = [=](int workers) { return 1 + (heads - 1) / (perWorker * workers); };
     const double depth = std::log2(static_cast<double>(cp));
     const double inverse = static_cast<double>(Chunk) / tokens;
     int primary = Workers;
-    double best = 0;
+    double best = SupportsPrimary(route, heads, Workers) ? 0 : std::numeric_limits<double>::infinity();
     auto compare = [&](int workers, double offset, double wave, double link, double block) {
+        if (!SupportsPrimary(route, heads, workers)) return;
         const double ratio = static_cast<double>(waves(workers)) / waves(Workers);
-        const double delta = offset + wave * (ratio - 1.0) + link * depth + block * inverse;
+        double delta = offset + wave * (ratio - 1.0) + link * depth + block * inverse;
+        if (resident && workers == Workers + Helpers) delta += UnassistedCost(heads, tokens, route, depth);
         if (delta < best) {
             best = delta;
             primary = workers;
@@ -337,6 +366,11 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
     // The direct transport calibration covers intra-host exchanges only.
     out.route = FLASH_KDA_CP_SCAN;
     if (singleHost) Select(p, shape, out);
+    // Only refine a resident route after comparing algorithms in their
+    // common reference units. Keep scan, ordinary C1 and Stream unchanged.
+    if (out.route == FLASH_KDA_CP_PAIRED || out.route == FLASH_KDA_CP_COLUMNS) {
+        out.primary = ChoosePrimary(t.world, shape.heads, shape.tokens, out.route);
+    }
     const int rank = t.rank;
     const auto &parts = p.parts[rank];
     auto *meta = out.meta;

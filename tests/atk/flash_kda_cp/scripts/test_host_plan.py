@@ -53,7 +53,7 @@ extern "C" int compute(int size, int rank, int *pe, int *nodes, int heads, int t
                           len(edges), (ct.c_int64 * len(edges))(*edges), out)
         if not primary:
             return None
-        assert primary == expected_primary(world, heads, tokens)
+        assert primary == expected_primary(world, heads, tokens, out[0])
         return out[0], bool(out[1]), out[2], out[4:4 + out[3]]
 
     return invoke
@@ -132,15 +132,28 @@ def test_invalid_inputs(planner):
         assert planner([0, 1], [0, 0], 32, 64, edges) is None
     assert planner([0, 1], [0, 0], 32, 64, range(129)) is not None
 
-def expected_primary(cp, heads, tokens):
-    # Frozen three-variable reference, independent of the route and PE map.
-    costs = {16: 0.0}
+
+def expected_primary(cp, heads, tokens, mode):
+    # Use the device integer task budget as a reference for the amount
+    # of suffix work exposed when resident kernels run without helpers.
+    pair = mode == 4
+    width = 2 if pair else 1
+    costs = {}
+    if (not pair or heads % 32 == 0) and (mode != 6 or heads % 16 == 0):
+        costs[16] = 0.0
     for main, bias, wave, depth, block in (
         (20, 0.150231260399, 0.81372222337, -0.006975316017, 0.083725709136),
         (24, 0.287935410862, 0.906756196747, -0.002978632104, -2.54372585515),
     ):
-        change = math.ceil(heads / main) / math.ceil(heads / 16) - 1
+        if mode == 5 or (main == 20 and (mode == 6 or (pair and heads % 40))):
+            continue
+        change = math.ceil(heads / (width * main)) / math.ceil(heads / (width * 16)) - 1
         costs[main] = bias + wave * change + depth * math.log2(cp) + block * 64 / tokens
+        if mode in (4, 6) and main == 24:
+            prep, finish = (707, 169) if pair else (631, 235)
+            units = (tokens // 128 * (prep + finish) - 775) // (3 * prep + finish)
+            tail = 128 * max(units, 0) if tokens % 128 == 0 else 0
+            costs[main] += (0.110802511819 * tail / width + 0.038402159939 * math.log2(cp) * tokens) / 8192
     return min(costs, key=costs.get)
 
 
@@ -150,8 +163,8 @@ def test_mix_waves(planner, heads):
         pe = list(reversed(range(cp)))
         hosts = [r // 16 for r in range(cp)]
         for n in (127, 2048, 3072, 4096, 5120, 16384):
-            main = expected_primary(cp, heads, n)
             mode, _, _, _ = planner(pe, hosts, heads, n, [0, n * cp])
+            main = expected_primary(cp, heads, n, mode)
             if mode == 4:
                 assert main == 24 or heads % (2 * main) == 0
             if mode == 6:
@@ -168,3 +181,17 @@ def test_mix_waves(planner, heads):
                     step = min(width, heads - start) // 2
                     seen.extend(start + j + side * step for j in range(step) for side in range(2))
                 assert sorted(seen) == list(range(heads))
+
+
+@pytest.mark.parametrize("cp,hv,n,mode,main", [
+    (2, 64, 2048, 4, 16),   # paired heads need two waves in both splits
+    (2, 96, 2048, 4, 24),   # three waves become two
+    (8, 96, 2048, 6, 24),   # short Columns retains the wave-count advantage
+    (8, 96, 8192, 6, 16),   # longer Columns benefits from assisted Prepare
+    (2, 56, 2048, 3, 20),   # ordinary direct path
+    (64, 96, 8192, 1, 24),  # multi-host scan
+])
+def test_resident_cost_regression(planner, cp, hv, n, mode, main):
+    selected, *_ = planner(list(range(cp)), [i // 16 for i in range(cp)], hv, n, [0, cp * n])
+    assert selected == mode
+    assert expected_primary(cp, hv, n, mode) == main
