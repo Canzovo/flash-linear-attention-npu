@@ -4,7 +4,7 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
+#include <cstdint>
 #include <limits>
 #include <vector>
 
@@ -15,26 +15,12 @@ constexpr int Groups = 24;
 constexpr int MainTiles = 128;
 constexpr int SpareTiles = 32;
 constexpr int DirectTiles = MainTiles + SpareTiles;
-constexpr int BankRows = 7232;
+constexpr int BankRows = SpareTiles * (3 * Chunk + Chunk / 2 + 2);
 
-// A3 E4a effective us, measured in the shared-head wave (not single-core
-// peak rates). Medians of the held-out HV folds. Common setup cancels.
-// See docs/design.md for the shared rates and limits of this fit.
-struct A3 {
-    static constexpr double segment = 15.496947004638175;
-    static constexpr double prepare = 4.886830265591879;
-    static constexpr double finish = 3.0829691906208536;
-    static constexpr double handoff = 5.137708626195078;
-    static constexpr double pairPrepare = 10.610685483643572;
-    static constexpr double pairFinish = 3.3771491964843805;
-    static constexpr double columnPrepare = 4.731867375933709;
-    static constexpr double columnFinish = 2.3452136455760804;
-    static constexpr double summary = 4.329141687406488;
-    static constexpr double compose = 30.3741180697668;
-    static constexpr double bank = 73.70136018189883;
-    // Uncovered part of a state shift. Summary sends two matrices.
-    static constexpr double shift = 3.7342356565134294e-6;
-};
+using Work = int64_t;
+namespace W = TileWork;
+static_assert(Chunk == W::Chunk);
+constexpr int BankWork = 3 * W::D + 1 + 1; // W,U,Kg,Aqk,decay (rounded)
 
 int Tiles(int length) { return (length + Chunk - 1) / Chunk; }
 
@@ -102,7 +88,7 @@ const Piece &Ordered(const Pieces &parts, int rank, int i, int route, bool local
 }
 
 struct Progress {
-    double end = 0;
+    Work end = 0;
     int cursor = 0;
     bool pending = false;
 };
@@ -123,17 +109,9 @@ struct Wave {
     }
 };
 
-// The shared preparation rates were measured with one quarter of the
-// blocks offloaded. Convert to a cost per block of actual producer work.
-double PrepareUnit(double rate) { return rate * 4 / 3; }
-
-// Time until the last owner of a fan can finish the piece. The helper
-// prepares the suffix serially while the owners prepare and consume the
-// prefix. Startup of the first job is shared with the main path.
-double HelperReady(const Wave &wave, int tail, double unit, double startup)
+Work HelperReady(const Wave &wave, int tail, int unit)
 {
-    if (!tail) return 0;
-    return wave.Fan() * tail * unit + (wave.Fan() - 1) * startup;
+    return Work(wave.Fan()) * tail * unit;
 }
 
 void DirectPiece(Progress &r, Progress *prev, int length, const Wave &wave, int route)
@@ -141,29 +119,29 @@ void DirectPiece(Progress &r, Progress *prev, int length, const Wave &wave, int 
     const bool pair = route == FLASH_KDA_CP_PAIRED;
     const bool columns = route == FLASH_KDA_CP_COLUMNS;
     const int width = DirectTiles * Chunk / (pair ? 2 : 1);
-    const double lanes = route == FLASH_KDA_CP_DIRECT ? 1.0 : 2.0;
-    const double unit = PrepareUnit(columns ? A3::columnPrepare : pair ? A3::pairPrepare : A3::prepare);
-    const double finish = columns ? A3::columnFinish : pair ? A3::pairFinish : A3::finish;
+    const int lanes = pair ? 2 : 1;
+    const int unit = lanes * W::Prepare;
+    const int finish = columns ? W::Columns : pair ? W::Pair : W::Direct;
     const auto use = pair ? PrepUse::Pair : columns ? PrepUse::Columns : PrepUse::Direct;
     for (int pos = 0; pos < length; pos += width) {
         const int span = std::min(width, length - pos);
         const int tail = wave.Split(span, use).tail / Chunk;
         const int prefix = Tiles(span) - tail;
-        // Pair costs already cover both heads. Columns prepares one head
-        // per producer, but both column owners must reach the join.
-        r.end += lanes * A3::segment;
-        const double ready = r.end + HelperReady(wave, tail, unit, pair ? 2 * A3::segment : A3::segment);
+        // State load and final store. Two subblocks on each Columns
+        // owner publish readiness and acknowledge reuse of the window.
+        r.end += lanes * W::State + (columns ? 2 * 2 : 0);
+        const Work ready = r.end + HelperReady(wave, tail, unit);
         r.end += prefix * unit;
         if (pos == 0 && prev) {
-            r.end = std::max(r.end, prev->end) + lanes * A3::handoff;
+            r.end = std::max(r.end, prev->end) + lanes * W::State;
             prev->end = r.end;
             prev->pending = false;
         }
-        r.end = std::max(r.end + prefix * finish, ready) + tail * finish;
+        r.end = std::max(r.end + prefix * finish, ready) + tail * finish + lanes * W::State;
     }
 }
 
-double Direct(const Partition &p, int heads, int route, bool localFirst, int primary)
+Work Direct(const Partition &p, int heads, int route, bool localFirst, int primary)
 {
     const int world = static_cast<int>(p.parts.size());
     const int perOwner = route == FLASH_KDA_CP_PAIRED ? 2 : 1;
@@ -189,19 +167,18 @@ double Direct(const Partition &p, int heads, int route, bool localFirst, int pri
                 ++r.cursor;
                 --left;
             }
-            if (before == left) return std::numeric_limits<double>::infinity();
+            if (before == left) return std::numeric_limits<Work>::max();
         }
     }
-    double end = 0;
+    Work end = 0;
     for (const auto &r : clocks) end = std::max(end, r.end);
     return end;
 }
 
-
 // Each round snapshots all issue times. Traverse destinations backwards
 // so that this round's receives cannot be used by the same round's sends.
-using Times = std::array<double, MaxRanks>;
-void Exchange(Times &end, Times &drain, int first, int last, int step, double half, double merge)
+using Times = std::array<Work, MaxRanks>;
+void Exchange(Times &end, Times &drain, int first, int last, int step, Work half, Work merge)
 {
     for (int i = first; i + step <= last; ++i) end[i] += half;
     for (int i = last - step; i >= first; --i) {
@@ -211,7 +188,7 @@ void Exchange(Times &end, Times &drain, int first, int last, int step, double ha
     }
 }
 
-double Scan(const Partition &p, int heads, int tokens, int primary)
+Work Scan(const Partition &p, int heads, int tokens, int primary)
 {
     Times end{};
     for (int h = 0; h < heads; h += primary) {
@@ -242,22 +219,22 @@ double Scan(const Partition &p, int heads, int tokens, int primary)
                 // The last active owner has the fewest future heads for spill banks.
                 const int future = (heads - h - wave.owners) / primary;
                 const int banks = tail ? std::min(evicted, future * (tokens / BankRows)) : 0;
-                const double unit = PrepareUnit(A3::prepare);
-                const double ready = HelperReady(wave, tail, unit, A3::segment);
+                const int unit = W::Prepare;
+                const Work ready = HelperReady(wave, tail, unit);
                 const int prefix = Tiles(extent) - tail;
-                const double work = (prefix - front) * unit + (summary ? prefix * A3::summary : 0);
+                const Work work = (prefix - front) * unit + (summary ? prefix * W::Summary : 0);
                 const int remaining = blocks - Tiles(extent);
-                end[i] += A3::segment / 2 + std::max(work, ready) +
+                end[i] += W::State + std::max(work, ready) +
                           (remaining + (evicted - banks) * SpareTiles) * unit +
-                          (summary ? (remaining + tail) * A3::summary : 0) + banks * A3::bank;
+                          (summary ? (remaining + tail) * W::Summary : 0) + banks * SpareTiles * BankWork;
             }
             // Last rank consumes the exclusive entry only.
             for (int step = 1; step < last - first; step *= 2) {
-                Exchange(end, drain, first, last - 1, step, A3::shift, A3::compose);
+                Exchange(end, drain, first, last - 1, step, W::State, W::Compose);
             }
-            Exchange(end, drain, first, last, 1, A3::shift / 2, 0);
+            Exchange(end, drain, first, last, 1, W::State / 2, 0);
             for (int i = first; i <= last; ++i) {
-                end[i] = std::max(end[i], drain[i]) + Tiles(count(i)) * A3::finish;
+                end[i] = std::max(end[i], drain[i]) + Tiles(count(i)) * W::Direct + W::State;
             }
         }
     }
@@ -273,11 +250,11 @@ bool SupportsPrimary(int route, int heads, int primary)
 
 void Select(const Partition &p, const FlashKdaCpShape &shape, bool singleHost, Plan &out)
 {
-    double best = std::numeric_limits<double>::infinity();
+    Work best = std::numeric_limits<Work>::max();
     auto offer = [&](int route, bool local) {
         for (int main : {16, 20, 24}) {
             if (!SupportsPrimary(route, shape.heads, main)) continue;
-            const double time = route == FLASH_KDA_CP_SCAN ?
+            const Work time = route == FLASH_KDA_CP_SCAN ?
                 Scan(p, shape.heads, shape.tokens, main) : Direct(p, shape.heads, route, local, main);
             if (time >= best) continue;
             best = time;

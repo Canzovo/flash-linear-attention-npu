@@ -1711,10 +1711,7 @@ __aicore__ inline void RunCut(__gm__ ScanGroup& group, __gm__ Summary& seed, con
 
 // Only resident, complete pairs are eligible. Their two H tensors are
 // independent and never alias an active summary or partial-tile output.
-// Whole pairs of 64-token blocks are the scheduling unit. Stage costs
-// are rounded A3 dense calibration medians in 0.01 us per block. The
-// helper serializes one suffix per active producer. The worker can use
-// the preceding tiles before the first dependent read, never an assumed H.
+// The worker and helper use the same integer tile budget as the Host.
 __host__ __aicore__ inline PrepSplit PlanPrepare(int len, int heads, int workers, int helpers, PrepUse use,
                                                  bool bank = false)
 {
