@@ -9,8 +9,7 @@ import pytest
 
 from _kda_cp_plan import build_plan
 from direct_policy import DirectPolicy, ScanComparison
-from direct_wave import project
-from schedule import project_scan
+from schedule import prepare_split
 from matrix import cases
 from scan_links import cut_order, scan_links
 
@@ -55,35 +54,133 @@ extern "C" int compute(int size, int rank, int *pe, int *nodes, int heads, int t
                           len(edges), (ct.c_int64 * len(edges))(*edges), out)
         if not primary:
             return None
-        assert primary == expected_primary(world, heads, tokens, out[0])
+        assert primary in legal(out[0], heads)
         return out[0], bool(out[1]), primary, out[2], out[4:4 + out[3]]
 
     return invoke
 
 
+def legal(mode, heads):
+    if mode == 4:
+        return [m for m in (16, 20, 24) if m == 24 or heads % (2 * m) == 0]
+    if mode == 6:
+        return [24] if heads % 16 else [16, 24]
+    return [16, 20, 24]
+
+
+def work(n, heads, main, active, mode, unit, startup, bank=False):
+    if main == 24:
+        return 0, 0, 0
+    tail, front = prepare_split(n, heads, main, 24 - main, mode, bank=bank)
+    # Enumerate the owners assigned to the busiest helper.
+    count = min(active, main // (24 - main))
+    ready = sum(tail // 64 * unit + (startup if i else 0) for i in range(count)) if tail else 0
+    return tail // 64, front // 64, ready
+
+
+def recurrence(plan, heads, main, mode, local, policy):
+    pair = mode == 4
+    kind = {3: "direct", 4: "pair", 6: "columns"}[mode]
+    rate = policy.columns if mode == 6 else policy.costs[2 if pair else 1][0]
+    unit = rate.prepare * 4 / 3
+    startup = policy.costs[1][0].segment
+    lanes = 1 if mode == 3 else 2
+    stride = main * (2 if pair else 1)
+    width = 5120 if pair else 10240
+    clock = [0.] * len(plan.partitions)
+    order = [cut_order(plan, r, True, local_first=local) for r in range(len(clock))]
+    for h in range(0, heads, stride):
+        active = min(heads - h, stride) // (2 if pair else 1)
+        pending = set()
+        tasks = [list(reversed(seq)) for seq in order]
+        while any(tasks):
+            before = sum(map(len, tasks))
+            for r, queue in enumerate(tasks):
+                if not queue or r in pending:
+                    continue
+                seg = plan.partitions[r].segments[queue[-1]]
+                chain = plan.chains[seg.seq]
+                receive = seg != chain[0]
+                if receive and r - 1 not in pending:
+                    continue
+                queue.pop()
+                for start in range(seg.start, seg.stop, width):
+                    span = min(seg.stop - start, width)
+                    tail, _, wait = work(span, heads, main, active, kind, unit, startup * (2 if pair else 1))
+                    prefix = math.ceil(span / 64) - tail
+                    issue = clock[r] + lanes * startup
+                    end = issue + prefix * unit
+                    if start == seg.start and receive:
+                        end = max(end, clock[r - 1]) + policy.costs[1][1] * lanes
+                        clock[r - 1] = end
+                        pending.remove(r - 1)
+                    clock[r] = max(end + prefix * rate.finish, issue + wait) + tail * rate.finish
+                if seg != chain[-1]:
+                    pending.add(r)
+            assert sum(map(len, tasks)) < before
+        assert not pending
+    return max(clock)
+
+
+def doubling(plan, heads, main, tokens, policy, scan):
+    rate = policy.costs[1][0]
+    unit = rate.prepare * 4 / 3
+    clock = [0.] * len(plan.partitions)
+    for h in range(0, heads, main):
+        active = min(main, heads - h)
+        future = (heads - h - active) // main
+        for chain in plan.chains:
+            ack = {}
+            for seg in chain:
+                r, n = seg.rank, seg.stop - seg.start
+                summary = seg != chain[-1]
+                tail = early = wait = 0
+                if len(plan.partitions[r].segments) == 1 and (n <= 8192 or n >= 10240):
+                    tail, early, wait = work(min(10240, n), heads, main, active,
+                                             "summary" if summary else "entry", unit, rate.segment, n <= 8192)
+                spills = max(0, (seg.chunks - 129) // 32) if summary else 0
+                banks = min(spills, future * (tokens // 7232)) if tail else 0
+                prefix = min(160, seg.chunks) - tail
+                post = seg.chunks - prefix - tail
+                merge = scan.cost.summary if summary else 0
+                ready = (prefix - (early if h else 0)) * unit + prefix * merge
+                clock[r] += (rate.segment / 2 + max(wait, ready) + post * (unit + merge)
+                             + tail * merge + banks * scan.cost.bank + (spills - banks) * 32 * unit)
+            # Snapshot the whole round before making any received state visible.
+            steps = [1 << j for j in range(max(0, len(chain) - 2).bit_length())]
+            for step in steps + [None]:
+                owners = chain if step is None else chain[:-1]
+                half = scan.latency / 2 if step is None else scan.latency
+                compose = 0 if step is None else scan.cost.compose
+                edges = [(a.rank, b.rank) for a, b in zip(owners, owners[step or 1:])]
+                for src, _ in edges:
+                    clock[src] += half
+                snapshot = clock.copy()
+                for src, dst in edges:
+                    clock[dst] = max(snapshot[src], snapshot[dst]) + half + compose
+                    ack[src] = max(ack.get(src, 0), clock[dst])
+            for seg in chain:
+                r = seg.rank
+                clock[r] = max(clock[r], ack.get(r, 0)) + seg.chunks * rate.finish
+    return max(clock)
+
+
 @pytest.fixture(scope="module")
 def reference():
-    # The previous Python policy and calibration are a test oracle only.
+    # Only tests read the original stage calibration.
     policy = DirectPolicy(CAL / "a3_direct.csv", CAL / "a3_columns.csv")
     scan = ScanComparison(CAL / "a3_scan_e4a.csv")
 
     def select(plan, heads, nodes, tokens):
-        ranks = plan.rank_to_pe
         scores = {}
-
-        def offer(mode, local, elapsed):
-            for main, ratio in relative_costs(len(ranks), heads, tokens, mode).items():
-                key = mode, local, main
-                scores[key] = elapsed * (1 + ratio)
-
         if len(set(nodes)) == 1:
-            for route in policy.options(plan, heads, dynamic=True):
-                offer(4 if route.paired else 3, route.local_first, route.end_us)
-            links = dict.fromkeys(zip(ranks, ranks[1:]), policy.costs[2][1])
-            if all((seg.stop - seg.start) % 128 == 0 for p in plan.partitions for seg in p.segments):
-                offer(6, False, max(project(plan, heads, policy.columns, links, cache_tiles=160).end_us))
-
-        offer(1, False, max(project_scan(plan, heads, "C3", scan.cost, scan)))
+            aligned = all((s.stop - s.start) % 128 == 0 for chain in plan.chains for s in chain)
+            for mode in ([3, 4, 6] if aligned else [3]):
+                for local in ([False] if mode == 6 else [False, True]):
+                    for main in legal(mode, heads):
+                        scores[mode, local, main] = recurrence(plan, heads, main, mode, local, policy)
+        for main in legal(1, heads):
+            scores[1, False, main] = doubling(plan, heads, main, tokens, policy, scan)
         return min(scores, key=scores.get)
 
     return select
@@ -145,43 +242,15 @@ def test_invalid_inputs(planner):
     assert planner([0, 1], [0, 0], 32, 64, range(129)) is not None
 
 
-def relative_costs(cp, heads, tokens, mode):
-    # Use the device integer task budget as a reference for the amount
-    # of suffix work exposed when resident kernels run without helpers.
-    pair = mode == 4
-    width = 2 if pair else 1
-    costs = {}
-    if (not pair or heads % 32 == 0) and (mode != 6 or heads % 16 == 0):
-        costs[16] = 0.0
-    for main, bias, wave, depth, block in (
-        (20, 0.150231260399, 0.81372222337, -0.006975316017, 0.083725709136),
-        (24, 0.287935410862, 0.906756196747, -0.002978632104, -2.54372585515),
-    ):
-        if main == 20 and (mode == 6 or (pair and heads % 40)):
-            continue
-        change = math.ceil(heads / (width * main)) / math.ceil(heads / (width * 16)) - 1
-        costs[main] = bias + wave * change + depth * math.log2(cp) + block * 64 / tokens
-        if mode in (4, 6) and main == 24:
-            prep, finish = (707, 169) if pair else (631, 235)
-            units = (tokens // 128 * (prep + finish) - 775) // (3 * prep + finish)
-            tail = 128 * max(units, 0) if tokens % 128 == 0 else 0
-            costs[main] += (0.110802511819 * tail / width + 0.038402159939 * math.log2(cp) * tokens) / 8192
-    return {main: cost for main, cost in costs.items() if cost > -1}
-
-
-def expected_primary(cp, heads, tokens, mode):
-    costs = relative_costs(cp, heads, tokens, mode)
-    return min(costs, key=costs.get)
-
-
 @pytest.mark.parametrize("heads", [24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128])
-def test_mix_waves(planner, heads):
+def test_mix_waves(planner, reference, heads):
     for cp in (2, 5, 8, 16, 32, 64, 128):
         pe = list(reversed(range(cp)))
         hosts = [r // 16 for r in range(cp)]
         for n in (127, 2048, 3072, 4096, 5120, 16384):
-            mode, _, main, _, _ = planner(pe, hosts, heads, n, [0, n * cp])
-            assert main in relative_costs(cp, heads, n, mode)
+            mode, local, main, _, _ = planner(pe, hosts, heads, n, [0, n * cp])
+            plan = build_plan([0, n * cp], pe, hosts_by_pe=hosts)
+            assert (mode, local, main) == reference(plan, heads, hosts, n)
             if mode == 4:
                 assert main == 24 or heads % (2 * main) == 0
             if mode == 6:
@@ -203,11 +272,11 @@ def test_mix_waves(planner, heads):
     (2, 64, 2048, 4, 16),   # paired heads need two waves in both splits
     (2, 96, 2048, 4, 24),   # three waves become two
     (8, 96, 2048, 6, 24),   # short Columns retains the wave-count advantage
-    (8, 96, 8192, 6, 16),   # longer Columns benefits from assisted Prepare
+    (8, 96, 8192, 6, 24),   # same wave ratio at the larger window
     (2, 56, 2048, 3, 20),   # partial five-worker team
     (2, 40, 2048, 4, 20),   # a complete assisted pair wave
-    (4, 64, 2048, 4, 16),
-    (16, 96, 2048, 1, 24),  # compare actual relative costs across algorithms
+    (4, 64, 2048, 6, 24),
+    (16, 96, 2048, 1, 24),  # compare critical paths across algorithms
     (64, 96, 8192, 1, 24),  # multi-host scan
 ])
 def test_resident_cost_regression(planner, cp, hv, n, mode, main):
@@ -231,14 +300,33 @@ def test_multi_host_scan_links(planner, pe, ends):
 
 @pytest.mark.parametrize("cp,heads,tokens,packed,expected", [
     (2, 48, 5120, True, (4, False, 24)),
-    (2, 48, 6144, False, (6, False, 16)),
+    (2, 48, 6144, False, (6, False, 24)),
     (4, 128, 5120, True, (4, True, 16)),
-    (2, 128, 6144, False, (4, False, 16)),
-    (4, 64, 8192, True, (4, True, 16)),
-    (4, 96, 8192, True, (4, True, 16)),
+    (2, 128, 6144, False, (6, False, 16)),
+    (4, 64, 8192, True, (3, True, 16)),
+    (4, 96, 8192, True, (3, True, 24)),
 ])
-def test_intermediate_lengths(planner, cp, heads, tokens, packed, expected):
+def test_intermediate_lengths(planner, reference, cp, heads, tokens, packed, expected):
     total = cp * tokens
     edges = [0, total // 16, 3 * total // 16, 13 * total // 16, total] if packed else [0, total]
+    plan = build_plan(edges, list(range(cp)), hosts_by_pe=[0] * cp)
+    assert reference(plan, heads, [0] * cp, tokens) == expected
     for rank in range(cp):
         assert planner(list(range(cp)), [0] * cp, heads, tokens, edges, rank)[:3] == expected
+
+
+def test_all_specializations_reachable(planner):
+    seen = set()
+    for cp in (2, 4, 8, 16):
+        pe = list(range(cp))
+        for heads in range(24, 129, 8):
+            for tokens in (1, 32, 64, 128, 512, 1024, 2048, 3072, 4096, 5120, 6144, 8192, 10240, 12288, 16384):
+                total = cp * tokens
+                edges = [[0, total]]
+                if total >= 16:
+                    edges.append([0, total // 16, 3 * total // 16, 13 * total // 16, total])
+                for cuts in edges:
+                    mode, _, main, *_ = planner(pe, [0] * cp, heads, tokens, cuts)
+                    seen.add((mode, main))
+    assert seen == {(mode, main) for mode in (1, 3, 4, 6) for main in (16, 20, 24)
+                    if (mode, main) != (6, 20)}

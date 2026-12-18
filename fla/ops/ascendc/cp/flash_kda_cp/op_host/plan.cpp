@@ -11,8 +11,7 @@
 namespace FlashKdaCp::Host {
 namespace {
 constexpr int Chunk = 64;
-constexpr int Workers = 16;
-constexpr int Helpers = 8;
+constexpr int Groups = 24;
 constexpr int MainTiles = 128;
 constexpr int SpareTiles = 32;
 constexpr int DirectTiles = MainTiles + SpareTiles;
@@ -108,41 +107,70 @@ struct Progress {
     bool pending = false;
 };
 
-void DirectPiece(Progress &r, Progress *prev, int length, int heads, int route)
+// One wave of a compiled MIX specialization. A helper serves a contiguous
+// fan of owners. The last wave may leave part of that fan idle.
+struct Wave {
+    int primary;
+    int heads;
+    int first;
+    int owners;
+
+    int Helpers() const { return Groups - primary; }
+    int Fan() const { return Helpers() ? std::min(owners, primary / Helpers()) : 0; }
+    PrepSplit Split(int length, PrepUse use, bool bank = false) const
+    {
+        return SplitPrepare(length, heads, primary, Helpers(), use, bank, Chunk, SpareTiles);
+    }
+};
+
+// The shared preparation rates were measured with one quarter of the
+// blocks offloaded. Convert to a cost per block of actual producer work.
+double PrepareUnit(double rate) { return rate * 4 / 3; }
+
+// Time until the last owner of a fan can finish the piece. The helper
+// prepares the suffix serially while the owners prepare and consume the
+// prefix. Startup of the first job is shared with the main path.
+double HelperReady(const Wave &wave, int tail, double unit, double startup)
+{
+    if (!tail) return 0;
+    return wave.Fan() * tail * unit + (wave.Fan() - 1) * startup;
+}
+
+void DirectPiece(Progress &r, Progress *prev, int length, const Wave &wave, int route)
 {
     const bool pair = route == FLASH_KDA_CP_PAIRED;
     const bool columns = route == FLASH_KDA_CP_COLUMNS;
     const int width = DirectTiles * Chunk / (pair ? 2 : 1);
     const double lanes = route == FLASH_KDA_CP_DIRECT ? 1.0 : 2.0;
+    const double unit = PrepareUnit(columns ? A3::columnPrepare : pair ? A3::pairPrepare : A3::prepare);
+    const double finish = columns ? A3::columnFinish : pair ? A3::pairFinish : A3::finish;
+    const auto use = pair ? PrepUse::Pair : columns ? PrepUse::Columns : PrepUse::Direct;
     for (int pos = 0; pos < length; pos += width) {
         const int span = std::min(width, length - pos);
-        const int blocks = Tiles(span);
-        double prepare = blocks * (columns ? A3::columnPrepare : pair ? A3::pairPrepare : A3::prepare);
-        if (pair) {
-            // The paired fit prices both heads at the quarter-tail reference.
-            // Correct the one head exposed at the shared helper join.
-            const int ref = (blocks / 8) * 2;
-            const int tail = SplitPrepare(span, heads, Workers, Helpers, PrepUse::Pair,
-                                          false, Chunk, SpareTiles).tail / Chunk;
-            prepare -= (tail - ref) * prepare / (2 * (blocks - ref));
-        }
-        r.end += lanes * A3::segment + prepare;
+        const int tail = wave.Split(span, use).tail / Chunk;
+        const int prefix = Tiles(span) - tail;
+        // Pair costs already cover both heads. Columns prepares one head
+        // per producer, but both column owners must reach the join.
+        r.end += lanes * A3::segment;
+        const double ready = r.end + HelperReady(wave, tail, unit, pair ? 2 * A3::segment : A3::segment);
+        r.end += prefix * unit;
         if (pos == 0 && prev) {
-            // A blocking send leases the sender through receiver acquisition.
             r.end = std::max(r.end, prev->end) + lanes * A3::handoff;
             prev->end = r.end;
             prev->pending = false;
         }
-        r.end += blocks * (columns ? A3::columnFinish : pair ? A3::pairFinish : A3::finish);
+        r.end = std::max(r.end + prefix * finish, ready) + tail * finish;
     }
 }
 
-double Direct(const Partition &p, int heads, int route, bool localFirst)
+double Direct(const Partition &p, int heads, int route, bool localFirst, int primary)
 {
     const int world = static_cast<int>(p.parts.size());
-    const int stride = route == FLASH_KDA_CP_PAIRED ? 2 * Workers : Workers;
+    const int perOwner = route == FLASH_KDA_CP_PAIRED ? 2 : 1;
+    const int stride = perOwner * primary;
     std::vector<Progress> clocks(world);
     for (int h = 0; h < heads; h += stride) {
+        const Wave wave{primary, heads, h, std::min(stride, heads - h) / perOwner};
         int left = 0;
         for (int i = 0; i < world; ++i) {
             clocks[i].cursor = 0;
@@ -156,7 +184,7 @@ double Direct(const Partition &p, int heads, int route, bool localFirst)
                 const auto &seg = Ordered(p.parts[i], i, r.cursor, route, localFirst);
                 auto *prev = i > seg.first ? &clocks[i - 1] : nullptr;
                 if (prev && !prev->pending) continue;
-                DirectPiece(r, prev, seg.Length(), heads, route);
+                DirectPiece(r, prev, seg.Length(), wave, route);
                 r.pending = i < seg.last;
                 ++r.cursor;
                 --left;
@@ -183,10 +211,11 @@ void Exchange(Times &end, Times &drain, int first, int last, int step, double ha
     }
 }
 
-double Scan(const Partition &p, int heads, int tokens)
+double Scan(const Partition &p, int heads, int tokens, int primary)
 {
     Times end{};
-    for (int h = 0; h < heads; h += Workers) {
+    for (int h = 0; h < heads; h += primary) {
+        const Wave wave{primary, heads, h, std::min(primary, heads - h)};
         for (const auto &chain : p.chains) {
             const int first = chain.first;
             const int last = chain.last;
@@ -199,22 +228,28 @@ double Scan(const Partition &p, int heads, int tokens)
                 const bool single = p.parts[i].size() == 1;
                 const int blocks = Tiles(n);
                 const int summary = i < last ? blocks : 0;
-                // The scan rates were measured with one helper per four
-                // heads. Charge the exposed main-lane work in those units.
-                const int unit = 2 * Chunk;
-                int tail = single && blocks <= MainTiles && n % unit == 0 ? n / (4 * unit) * unit : 0;
-                const int front = tail && h ? n * 3 / (Workers * unit) * unit : 0;
-                if (single && n >= DirectTiles * Chunk) tail = 48 * Chunk;
-                int banks = 0;
-                int evicted = 0;
-                if (summary > MainTiles) {
-                    evicted = (blocks - MainTiles - 1) / SpareTiles;
-                    const int future = (heads - h) / Workers - 1;
-                    if (tail) banks = std::min(evicted, future * (tokens / BankRows));
+                // Match KdaCpScan: only a single segment can prefetch.
+                // A long segment assists the first full bank, never a replay.
+                const int extent = n >= DirectTiles * Chunk ? DirectTiles * Chunk : n;
+                const bool bank = n <= MainTiles * Chunk;
+                PrepSplit split{};
+                if (single && (bank || extent == DirectTiles * Chunk)) {
+                    split = wave.Split(extent, summary ? PrepUse::Summary : PrepUse::Entry, bank);
                 }
-                const int prep = blocks + (evicted - banks) * SpareTiles - (tail + front) / Chunk;
-                end[i] += A3::segment / 2 + prep * (A3::prepare * 4 / 3) +
-                          summary * A3::summary + banks * A3::bank;
+                const int tail = split.tail / Chunk;
+                const int front = wave.first ? split.front / Chunk : 0;
+                const int evicted = summary > MainTiles ? (blocks - MainTiles - 1) / SpareTiles : 0;
+                // The last active owner has the fewest future heads for spill banks.
+                const int future = (heads - h - wave.owners) / primary;
+                const int banks = tail ? std::min(evicted, future * (tokens / BankRows)) : 0;
+                const double unit = PrepareUnit(A3::prepare);
+                const double ready = HelperReady(wave, tail, unit, A3::segment);
+                const int prefix = Tiles(extent) - tail;
+                const double work = (prefix - front) * unit + (summary ? prefix * A3::summary : 0);
+                const int remaining = blocks - Tiles(extent);
+                end[i] += A3::segment / 2 + std::max(work, ready) +
+                          (remaining + (evicted - banks) * SpareTiles) * unit +
+                          (summary ? (remaining + tail) * A3::summary : 0) + banks * A3::bank;
             }
             // Last rank consumes the exclusive entry only.
             for (int step = 1; step < last - first; step *= 2) {
@@ -229,60 +264,21 @@ double Scan(const Partition &p, int heads, int tokens)
     return *std::max_element(end.begin(), end.end());
 }
 
-// Fitted to relative time residuals for the two resident C1 kernels.
-// Normalize work in 128-tile cache banks. The dispatch estimator only
-// sees global dimensions; segment boundaries still determine eligibility.
-double UnassistedCost(int heads, int tokens, int route, double depth)
-{
-    const bool pair = route == FLASH_KDA_CP_PAIRED;
-    const PrepUse use = pair ? PrepUse::Pair : PrepUse::Columns;
-    const int tail = SplitPrepare(tokens, heads, Workers, Helpers, use, false, Chunk, SpareTiles).tail;
-    // One of two paired heads is exposed at the join. Both Columns
-    // consumers wait for both producers, exposing the entire suffix.
-    const double exposed = static_cast<double>(tail) / (pair ? 2 : 1);
-    constexpr double suffixCost = 0.110802511819;
-    constexpr double depthCost = 0.038402159939;
-    return (suffixCost * exposed + depthCost * depth * tokens) / (MainTiles * Chunk);
-}
-
 bool SupportsPrimary(int route, int heads, int primary)
 {
     if (route == FLASH_KDA_CP_PAIRED) return primary == 24 || heads % (2 * primary) == 0;
-    if (route == FLASH_KDA_CP_COLUMNS) return primary == 24 || (primary == Workers && heads % Workers == 0);
+    if (route == FLASH_KDA_CP_COLUMNS) return primary == 24 || (primary == 16 && heads % primary == 0);
     return true;
-}
-
-// All scores use the calibrated 16+8 clock for their own route. Score
-// only assignments the kernel can actually execute, including tail waves.
-double RelativeTime(int cp, int heads, int tokens, int route, int workers)
-{
-    if (!SupportsPrimary(route, heads, workers)) return std::numeric_limits<double>::infinity();
-    if (workers == Workers) return 1;
-    const bool pair = route == FLASH_KDA_CP_PAIRED;
-    auto waves = [=](int m) { return 1 + (heads - 1) / ((pair ? 2 : 1) * m); };
-    const double change = static_cast<double>(waves(workers)) / waves(Workers) - 1;
-    const double depth = std::log2(static_cast<double>(cp));
-    const double inverse = static_cast<double>(Chunk) / tokens;
-    if (workers == 20) {
-        return 1 + 0.150231260399 + 0.813722223370 * change - 0.006975316017 * depth
-               + 0.083725709136 * inverse;
-    }
-    double time = 1 + 0.287935410862 + 0.906756196747 * change - 0.002978632104 * depth
-                  - 2.54372585515 * inverse;
-    if (pair || route == FLASH_KDA_CP_COLUMNS) time += UnassistedCost(heads, tokens, route, depth);
-    // Do not extrapolate a nonphysical speedup for sub-tile sequences.
-    return time > 0 ? time : std::numeric_limits<double>::infinity();
 }
 
 void Select(const Partition &p, const FlashKdaCpShape &shape, bool singleHost, Plan &out)
 {
-    const int cp = static_cast<int>(p.parts.size());
-    const int heads = shape.heads;
-    const int tokens = shape.tokens;
     double best = std::numeric_limits<double>::infinity();
-    auto offer = [&](int route, bool local, double reference) {
+    auto offer = [&](int route, bool local) {
         for (int main : {16, 20, 24}) {
-            const double time = reference * RelativeTime(cp, heads, tokens, route, main);
+            if (!SupportsPrimary(route, shape.heads, main)) continue;
+            const double time = route == FLASH_KDA_CP_SCAN ?
+                Scan(p, shape.heads, shape.tokens, main) : Direct(p, shape.heads, route, local, main);
             if (time >= best) continue;
             best = time;
             out.route = route;
@@ -290,19 +286,16 @@ void Select(const Partition &p, const FlashKdaCpShape &shape, bool singleHost, P
             out.localFirst = local;
         }
     };
-    auto direct = [&](int route, bool local) {
-        offer(route, local, Direct(p, heads, route, local));
-    };
     if (singleHost) {
-        direct(FLASH_KDA_CP_DIRECT, false);
-        direct(FLASH_KDA_CP_DIRECT, true);
+        offer(FLASH_KDA_CP_DIRECT, false);
+        offer(FLASH_KDA_CP_DIRECT, true);
         if (p.aligned) {
-            direct(FLASH_KDA_CP_PAIRED, false);
-            direct(FLASH_KDA_CP_PAIRED, true);
-            direct(FLASH_KDA_CP_COLUMNS, false);
+            offer(FLASH_KDA_CP_PAIRED, false);
+            offer(FLASH_KDA_CP_PAIRED, true);
+            offer(FLASH_KDA_CP_COLUMNS, false);
         }
     }
-    offer(FLASH_KDA_CP_SCAN, false, Scan(p, heads, tokens));
+    offer(FLASH_KDA_CP_SCAN, false);
 }
 } // namespace
 

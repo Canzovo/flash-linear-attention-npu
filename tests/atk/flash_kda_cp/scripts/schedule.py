@@ -201,7 +201,8 @@ def prepare_suffix(tokens, segments, cache_tiles=128):
 
 def prepare_split(tokens, heads, workers, helpers, mode, *, bank=False):
     """Predict (suffix, early prefix) in tokens for the A3 work-sharing build."""
-    if not (0 < tokens <= 10240 and heads in (32, 64, 96) and workers == 16 and helpers in (4, 8)):
+    if not (0 < tokens <= 10240 and 24 <= heads <= 128 and heads % 8 == 0
+            and (workers, helpers) in ((16, 4), (16, 8), (20, 4))):
         raise ValueError("unsupported Prepare geometry")
     if mode not in ("direct", "pair", "columns", "summary", "entry"):
         raise ValueError("unknown Prepare use")
