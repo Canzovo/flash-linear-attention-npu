@@ -100,18 +100,21 @@ struct Wave {
     int heads;
     int first;
     int owners;
+    PrepPolicy policy;
 
     int Helpers() const { return Groups - primary; }
     int Fan() const { return Helpers() ? std::min(owners, primary / Helpers()) : 0; }
     PrepSplit Split(int length, PrepUse use, bool bank = false) const
     {
-        return SplitPrepare(length, heads, primary, Helpers(), use, bank, Chunk, SpareTiles);
+        return SplitPrepare(length, heads, primary, Helpers(), use, bank, Chunk, SpareTiles, policy);
     }
 };
 
 Work HelperReady(const Wave &wave, int tail, int unit)
 {
-    return Work(wave.Fan()) * tail * unit;
+    const int fan = wave.Fan();
+    if (!fan || !tail) return 0;
+    return (Work(fan) * tail + 2 * (fan - 1)) * unit;
 }
 
 void DirectPiece(Progress &r, Progress *prev, int length, const Wave &wave, int route)
@@ -141,14 +144,14 @@ void DirectPiece(Progress &r, Progress *prev, int length, const Wave &wave, int 
     }
 }
 
-Work Direct(const Partition &p, int heads, int route, bool localFirst, int primary)
+Work Direct(const Partition &p, int heads, int route, bool localFirst, int primary, PrepPolicy policy)
 {
     const int world = static_cast<int>(p.parts.size());
     const int perOwner = route == FLASH_KDA_CP_PAIRED ? 2 : 1;
     const int stride = perOwner * primary;
     std::vector<Progress> clocks(world);
     for (int h = 0; h < heads; h += stride) {
-        const Wave wave{primary, heads, h, std::min(stride, heads - h) / perOwner};
+        const Wave wave{primary, heads, h, std::min(stride, heads - h) / perOwner, policy};
         int left = 0;
         for (int i = 0; i < world; ++i) {
             clocks[i].cursor = 0;
@@ -188,11 +191,11 @@ void Exchange(Times &end, Times &drain, int first, int last, int step, Work half
     }
 }
 
-Work Scan(const Partition &p, int heads, int tokens, int primary)
+Work Scan(const Partition &p, int heads, int tokens, int primary, PrepPolicy policy)
 {
     Times end{};
     for (int h = 0; h < heads; h += primary) {
-        const Wave wave{primary, heads, h, std::min(primary, heads - h)};
+        const Wave wave{primary, heads, h, std::min(primary, heads - h), policy};
         for (const auto &chain : p.chains) {
             const int first = chain.first;
             const int last = chain.last;
@@ -220,7 +223,8 @@ Work Scan(const Partition &p, int heads, int tokens, int primary)
                 const int future = (heads - h - wave.owners) / primary;
                 const int banks = tail ? std::min(evicted, future * (tokens / BankRows)) : 0;
                 const int unit = W::Prepare;
-                const Work ready = HelperReady(wave, tail, unit);
+                const Work ready = HelperReady(wave, tail, unit) +
+                                   (summary && tail ? W::Summary : 0);
                 const int prefix = Tiles(extent) - tail;
                 const Work work = (prefix - front) * unit + (summary ? prefix * W::Summary : 0);
                 const int remaining = blocks - Tiles(extent);
@@ -288,13 +292,18 @@ void Select(const Partition &p, const FlashKdaCpShape &shape, bool singleHost, P
     auto offer = [&](int route, bool local) {
         for (int main : {16, 20, 24}) {
             if (!SupportsPrimary(route, shape.heads, main)) continue;
-            const Work time = route == FLASH_KDA_CP_SCAN ?
-                Scan(p, shape.heads, shape.tokens, main) : Direct(p, shape.heads, route, local, main);
-            if (time >= best) continue;
-            best = time;
-            out.route = route;
-            out.primary = main;
-            out.localFirst = local;
+            for (auto policy : {PrepPolicy::Mixed, PrepPolicy::Pipeline}) {
+                if (main == Groups && policy == PrepPolicy::Pipeline) continue;
+                const Work time = route == FLASH_KDA_CP_SCAN ?
+                    Scan(p, shape.heads, shape.tokens, main, policy) :
+                    Direct(p, shape.heads, route, local, main, policy);
+                if (time >= best) continue;
+                best = time;
+                out.route = route;
+                out.primary = main;
+                out.localFirst = local;
+                out.split = policy;
+            }
         }
     };
     if (singleHost) {
@@ -307,7 +316,7 @@ void Select(const Partition &p, const FlashKdaCpShape &shape, bool singleHost, P
         }
     }
     offer(FLASH_KDA_CP_SCAN, false);
-    out.split = Rounding(p, out.route, out.primary);
+    if (out.split == PrepPolicy::Mixed) out.split = Rounding(p, out.route, out.primary);
 }
 } // namespace
 

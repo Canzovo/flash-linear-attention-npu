@@ -2,5 +2,5 @@
 #pragma once
 
 namespace FlashKdaCp {
-enum class PrepPolicy : unsigned { None, Floor, Ceil, Mixed };
+enum class PrepPolicy : unsigned { None, Floor, Ceil, Mixed, Pipeline };
 } // namespace FlashKdaCp

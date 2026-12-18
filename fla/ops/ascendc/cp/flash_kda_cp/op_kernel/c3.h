@@ -1528,7 +1528,14 @@ __aicore__ inline void TransferBank(__gm__ ScanGroup& group, const Inputs& src, 
 #endif
 
 template<uint32_t Gate>
-__aicore__ inline void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, int span,
+// The pipelined Direct specialization calls Prepare from both producer
+// loops and the replay path. Share its body to keep DAV_2201 jumps in range.
+#ifdef FLA_CP_OUTLINE_PREPARE
+__aicore__ __attribute__((noinline))
+#else
+__aicore__ inline
+#endif
+void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, int span,
                                    int offset = 0, GM_ADDR workspace = nullptr, GM_ADDR tail = nullptr, GM_ADDR rows = nullptr)
 {
     const int count = (span + BT - 1) / BT;

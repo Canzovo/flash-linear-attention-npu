@@ -207,6 +207,7 @@ static int LaunchAssisted(uint64_t key, const ForwardArgs &args)
         case PrepPolicy::Floor: return LaunchMix<Primary, PrepPolicy::Floor>(key, args);
         case PrepPolicy::Ceil: return LaunchMix<Primary, PrepPolicy::Ceil>(key, args);
         case PrepPolicy::Mixed: return LaunchMix<Primary, PrepPolicy::Mixed>(key, args);
+        case PrepPolicy::Pipeline: return LaunchMix<Primary, PrepPolicy::Pipeline>(key, args);
         default: return -1;
     }
 }

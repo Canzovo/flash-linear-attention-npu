@@ -25,13 +25,17 @@ compile_variant() {
 objects=()
 pids=()
 for primary in 16 20 24; do
-    splits=(Floor Ceil Mixed)
+    splits=(Floor Ceil Mixed Pipeline)
     if ((primary == 24)); then splits=(None); fi
     for route in SCAN DIRECT PAIRED COLUMNS; do
         if ((primary == 20)) && [[ $route == COLUMNS ]]; then continue; fi
         for split in "${splits[@]}"; do
             obj="variant_${primary}_${route}_${split}.o"
-            compile_variant -DFLASH_KDA_CP_PRIMARY="$primary" -DFLASH_KDA_CP_VARIANT="FLASH_KDA_CP_$route" \
+            extra=()
+            if [[ $route == DIRECT && $split == Pipeline ]]; then
+                extra+=(-DFLA_CP_OUTLINE_PREPARE)
+            fi
+            compile_variant "${extra[@]}" -DFLASH_KDA_CP_PRIMARY="$primary" -DFLASH_KDA_CP_VARIANT="FLASH_KDA_CP_$route" \
                 -DFLASH_KDA_CP_SPLIT="$split" "$here/launch_variant.cpp" -o "$obj" &
             pids+=("$!")
             objects+=("$obj")

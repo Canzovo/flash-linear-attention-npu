@@ -53,7 +53,11 @@ extern "C" int compute(int size, int rank, int *pe, int *nodes, int heads, int t
         if not primary:
             return None
         assert primary in legal(out[0], heads)
-        assert out[4 + out[3]] == policy_for(edges, world, tokens, heads, out[0], primary)
+        invoke.policy = out[4 + out[3]]
+        if invoke.policy == 4:
+            assert primary != 24
+        else:
+            assert invoke.policy == policy_for(edges, world, tokens, heads, out[0], primary)
         return out[0], bool(out[1]), primary, out[2], out[4:4 + out[3]]
 
     return invoke
@@ -63,7 +67,8 @@ def tile_work(mode):
     """Block geometry for a 64-row tile and 128-wide keys and values."""
     d = 128 // 64
     state = d * d
-    prep = 2 * (4 * d + 1)
+    relay = 0x26000 // (64 * 64 * 2)  # AIV/AIC workspace per lane in BF16 tiles
+    prep = 4 * d + 1 + 6 * d + 1 + 2 * relay
     products = 3 * state + d
     shared = 3 * d + 1
     private = 2 * d + 3 * state
@@ -88,6 +93,23 @@ def prepare_split(tokens, heads, workers, helpers, mode, *, bank=False, policy=3
         return 0, 0
     jobs = tokens // 128
     fan = workers // helpers
+    if policy == 4:
+        prep, consume = tile_work(mode)
+
+        def feasible(tail, front):
+            prefix = jobs - tail
+            until_join = 2 * (prefix - front) * prep + (2 * prefix - (mode == "summary")) * consume
+            helper = 2 * (tail * fan + fan - 1) * prep
+            return until_join >= helper
+
+        suffix = next((t for t in range(jobs - 1, 0, -1) if feasible(t, 0)), 0)
+        front = 0
+        if bank and heads > workers and suffix:
+            for k in range(1, min(16, jobs - suffix - 1) + 1):
+                if k * fan * prep <= jobs * tile_work("direct")[1] and feasible(1, k):
+                    front = k
+            suffix = next(t for t in range(suffix, 0, -1) if feasible(t, front))
+        return suffix * 128, front * 128
     if policy == 3:
         # Exhaustively minimize the two serialized loads independently of the C++ shortcut.
         suffix = min(range(jobs), key=lambda n: (max(jobs - n, fan * n), n != 0, -n))
@@ -130,17 +152,21 @@ def legal(mode, heads):
     return [16, 20, 24]
 
 
-def work(n, heads, main, active, mode, unit, bank=False):
+def work(n, heads, main, active, mode, unit, policy, bank=False):
     if main == 24:
         return 0, 0, 0
-    tail, front = prepare_split(n, heads, main, 24 - main, mode, bank=bank)
+    tail, front = prepare_split(n, heads, main, 24 - main, mode, bank=bank, policy=policy)
     # Enumerate the owners assigned to the busiest helper.
     count = min(active, main // (24 - main))
     ready = sum(tail // 64 * unit for i in range(count)) if tail else 0
+    if tail:
+        ready += 2 * (count - 1) * unit
+        if mode == "summary":
+            ready += tile_work("summary")[1]
     return tail // 64, front // 64, ready
 
 
-def recurrence(plan, heads, main, mode, local):
+def recurrence(plan, heads, main, mode, local, policy):
     pair = mode == 4
     kind = {3: "direct", 4: "pair", 6: "columns"}[mode]
     unit, finish = tile_work(kind)
@@ -166,7 +192,7 @@ def recurrence(plan, heads, main, mode, local):
                 queue.pop()
                 for start in range(seg.start, seg.stop, width):
                     span = min(seg.stop - start, width)
-                    tail, _, wait = work(span, heads, main, active, kind, unit)
+                    tail, _, wait = work(span, heads, main, active, kind, unit, policy)
                     prefix = ((span + 63) // 64) - tail
                     issue = clock[r] + lanes * STATE + (4 if mode == 6 else 0)
                     end = issue + prefix * unit
@@ -182,7 +208,7 @@ def recurrence(plan, heads, main, mode, local):
     return max(clock)
 
 
-def doubling(plan, heads, main, tokens):
+def doubling(plan, heads, main, tokens, policy):
     unit, finish = tile_work("direct")
     clock = [0] * len(plan.partitions)
     for h in range(0, heads, main):
@@ -196,7 +222,7 @@ def doubling(plan, heads, main, tokens):
                 tail = early = wait = 0
                 if len(plan.partitions[r].segments) == 1 and (n <= 8192 or n >= 10240):
                     tail, early, wait = work(min(10240, n), heads, main, active,
-                                             "summary" if summary else "entry", unit, n <= 8192)
+                                             "summary" if summary else "entry", unit, policy, n <= 8192)
                 spills = max(0, (seg.chunks - 129) // 32) if summary else 0
                 banks = min(spills, future * (tokens // 7232)) if tail else 0
                 prefix = min(160, seg.chunks) - tail
@@ -233,10 +259,14 @@ def reference():
             for mode in ([3, 4, 6] if aligned else [3]):
                 for local in ([False] if mode == 6 else [False, True]):
                     for main in legal(mode, heads):
-                        scores[mode, local, main] = recurrence(plan, heads, main, mode, local)
+                        for policy in ([0] if main == 24 else [3, 4]):
+                            scores[mode, local, main, policy] = recurrence(plan, heads, main, mode, local, policy)
         for main in legal(1, heads):
-            scores[1, False, main] = doubling(plan, heads, main, tokens)
-        return min(scores, key=scores.get)
+            for policy in ([0] if main == 24 else [3, 4]):
+                scores[1, False, main, policy] = doubling(plan, heads, main, tokens, policy)
+        key = min(scores, key=scores.get)
+        select.pipeline = key[-1] == 4
+        return key[:3]
 
     return select
 
@@ -270,6 +300,7 @@ def test_matrix(planner, reference, case):
         longest = max(s.stop - s.start for s in part.segments)
         assert planner(pe, nodes, heads, tokens, edges, rank) == (
             mode, local, main, longest, descriptor(plan, rank, heads, tokens, mode, local))
+        assert (planner.policy == 4) == reference.pipeline
 
 
 @pytest.mark.parametrize("nodes", [[0, 0, 0], [0, 1, 0]])
@@ -306,6 +337,7 @@ def test_mix_waves(planner, reference, heads):
             mode, local, main, _, _ = planner(pe, hosts, heads, n, [0, n * cp])
             plan = build_plan([0, n * cp], pe, hosts_by_pe=hosts)
             assert (mode, local, main) == reference(plan, heads, hosts, n)
+            assert (planner.policy == 4) == reference.pipeline
             if mode == 4:
                 assert main == 24 or heads % (2 * main) == 0
             if mode == 6:
@@ -324,17 +356,20 @@ def test_mix_waves(planner, reference, heads):
 
 
 @pytest.mark.parametrize("cp,hv,n,mode,main", [
-    (2, 64, 2048, 6, 24),
+    (2, 64, 2048, 4, 16),
     (2, 96, 2048, 4, 24),
     (8, 96, 2048, 1, 24),
     (8, 96, 8192, 1, 24),
-    (2, 56, 2048, 6, 24),
+    (2, 56, 2048, 3, 20),
     (2, 40, 2048, 4, 20),
     (4, 64, 2048, 6, 24),
     (16, 96, 2048, 1, 24),  # compare critical paths across algorithms
     (64, 96, 8192, 1, 24),  # multi-host scan
 ])
-def test_resident_cost_regression(planner, cp, hv, n, mode, main):
+def test_resident_cost_regression(planner, reference, cp, hv, n, mode, main):
+    hosts = [i // 16 for i in range(cp)]
+    plan = build_plan([0, cp * n], list(range(cp)), hosts_by_pe=hosts)
+    assert reference(plan, hv, hosts, n) == (mode, False, main)
     selected, _, groups, *_ = planner(list(range(cp)), [i // 16 for i in range(cp)], hv, n, [0, cp * n])
     assert selected == mode
     assert groups == main
@@ -354,12 +389,12 @@ def test_multi_host_scan_links(planner, pe, ends):
 
 
 @pytest.mark.parametrize("cp,heads,tokens,packed,expected", [
-    (2, 48, 5120, True, (4, True, 24)),
+    (2, 48, 5120, True, (4, False, 24)),
     (2, 48, 6144, False, (6, False, 24)),
-    (4, 128, 5120, True, (4, True, 24)),
-    (2, 128, 6144, False, (4, False, 24)),
-    (4, 64, 8192, True, (3, True, 24)),
-    (4, 96, 8192, True, (4, True, 24)),
+    (4, 128, 5120, True, (4, True, 16)),
+    (2, 128, 6144, False, (4, False, 16)),
+    (4, 64, 8192, True, (4, True, 16)),
+    (4, 96, 8192, True, (3, True, 24)),
 ])
 def test_intermediate_lengths(planner, reference, cp, heads, tokens, packed, expected):
     total = cp * tokens
@@ -372,6 +407,7 @@ def test_intermediate_lengths(planner, reference, cp, heads, tokens, packed, exp
 
 def test_all_specializations_reachable(planner):
     seen = set()
+    pipeline = set()
     for cp in (2, 4, 8, 16):
         pe = list(range(cp))
         for heads in range(24, 129, 8):
@@ -383,6 +419,9 @@ def test_all_specializations_reachable(planner):
                 for cuts in edges:
                     mode, _, main, *_ = planner(pe, [0] * cp, heads, tokens, cuts)
                     seen.add((mode, main))
+                    if planner.policy == 4:
+                        pipeline.add((mode, main))
+    assert pipeline == {(mode, main) for mode, main in seen if main != 24}
     assert seen == {(mode, main) for mode in (1, 3, 4, 6) for main in (16, 20, 24)
                     if (mode, main) != (6, 20)}
 
@@ -410,7 +449,7 @@ extern "C" int split(int n, int h, int m, int use, int bank, int policy)
             for use, kind in enumerate(("direct", "pair", "columns", "summary", "entry")):
                 for n in [1, 63, 127, 129, 255, 8191, 8193, 10239, *range(128, 10241, 128)]:
                     bank = kind in ("summary", "entry") and n <= 8192
-                    for policy in ((0,) if m == 24 else (1, 2, 3)):
+                    for policy in ((0,) if m == 24 else (1, 2, 3, 4)):
                         tail, front = divmod(split(n, h, m, use, bank, policy), 65536)
                         assert (tail, front) == prepare_split(n, h, m, 24 - m, kind, bank=bank, policy=policy)
                         assert tail + front < n and front <= 2048 and tail % 128 == front % 128 == 0
