@@ -107,8 +107,9 @@ extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int
     int capacity = tiles;
     int helpers = configured;
     if (scan == 4) {
-        if (longest % (2 * FlashKdaCp::BT) || 2 * tiles > DIRECT_TOKENS / FlashKdaCp::BT) return -1;
-        capacity = 2 * tiles;
+        if (longest % (2 * FlashKdaCp::BT)) return -1;
+        constexpr int perHead = DIRECT_TOKENS / (2 * FlashKdaCp::BT);
+        capacity = 2 * (tiles < perHead ? tiles : perHead);
     } else if (scan >= 3) {
         if (capacity > DIRECT_TOKENS / FlashKdaCp::BT) capacity = DIRECT_TOKENS / FlashKdaCp::BT;
     } else if (tiles > CACHE_TILES) {

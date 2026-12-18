@@ -106,7 +106,7 @@ def descriptor(plan, rank, heads, tokens, mode, local):
     return data
 
 
-@pytest.mark.parametrize("case", [c for suite in ("main", "extended") for c in cases(suite)])
+@pytest.mark.parametrize("case", [c for suite in ("main", "extended", "16k", "extended-16k") for c in cases(suite)])
 def test_matrix(planner, reference, case):
     world, heads, tokens = case["cp"], case["heads"], case["tokens"]
     pe = list(range(world))
@@ -233,7 +233,9 @@ def test_multi_host_scan_links(planner, pe, ends):
     (2, 48, 5120, True, (4, False, 24)),
     (2, 48, 6144, False, (6, False, 16)),
     (4, 128, 5120, True, (4, True, 16)),
-    (2, 128, 6144, False, (6, False, 16)),
+    (2, 128, 6144, False, (4, False, 16)),
+    (4, 64, 8192, True, (4, True, 16)),
+    (4, 96, 8192, True, (4, True, 16)),
 ])
 def test_intermediate_lengths(planner, cp, heads, tokens, packed, expected):
     total = cp * tokens

@@ -33,9 +33,9 @@ class Projection:
 
 
 def pair_eligible(plan):
-    """Both heads must fit the shared cache on every rank of a direct wave."""
+    """Each rank must admit aligned windows for the two heads."""
     return plan.layout == "contiguous" and all(
-        all(2 * (seg.stop - seg.start) <= 160 * 64 and (seg.stop - seg.start) % 128 == 0
+        all((seg.stop - seg.start) % 128 == 0
             for seg in part.segments)
         for part in plan.partitions
     )
@@ -85,7 +85,8 @@ def project(plan, heads, costs, links, *, workers=16, cache_tiles=160, window_he
                 if pos and prev not in blocked:
                     continue
                 length = seg.stop - seg.start
-                windows = direct_windows(length, cache_tiles, window_helpers=window_helpers)
+                windows = direct_windows(length, cache_tiles, window_helpers=window_helpers,
+                                         mode="pair" if paired else "direct")
                 for index, (size, suffix) in enumerate(windows):
                     blocks = (size + 63) // 64
                     prep = blocks * (costs.prepare + (0 if suffix else costs.unassisted))

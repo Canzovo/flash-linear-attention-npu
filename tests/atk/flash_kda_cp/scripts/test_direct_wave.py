@@ -78,13 +78,25 @@ def test_window_boundaries_do_not_issue_extra_handoffs():
     assert timing.wait_us == (0, 0)
 
 
-def test_pair_needs_alignment_and_capacity_globally():
-    assert pair_eligible(build_plan((0, 10240), [1, 0]))
-    for edges in ((0, 10496), (0, 512, 769, 1024)):
-        plan = build_plan(edges, [1, 0])
-        assert not pair_eligible(plan)
-        with pytest.raises(ValueError, match="aligned"):
-            project(plan, 32, WaveCost(0, 0, 1, 1, 0), {}, paired=True)
+@pytest.mark.parametrize("tokens,sizes", [
+    (5120, [5120]), (5248, [5120, 128]), (6144, [5120, 1024]),
+    (8192, [5120, 3072]), (10240, [5120, 5120]),
+    (10368, [5120, 5120, 128]), (16384, [5120, 5120, 5120, 1024]),
+])
+def test_pair_windows_keep_one_handoff_per_segment(tokens, sizes):
+    plan = build_plan((0, 2 * tokens), [1, 0])
+    assert pair_eligible(plan)
+    assert [span for span, _ in direct_windows(tokens, mode="pair")] == sizes
+    cost = WaveCost(0, 1, 0, 0, 0)
+    timing = project(plan, 32, cost, {(1, 0): 3}, paired=True)
+    assert timing.end_us == (len(sizes) + 3, 2 * len(sizes) + 2)
+
+
+def test_pair_requires_global_alignment():
+    plan = build_plan((0, 512, 769, 1024), [1, 0])
+    assert not pair_eligible(plan)
+    with pytest.raises(ValueError, match="aligned"):
+        project(plan, 32, WaveCost(0, 0, 1, 1, 0), {}, paired=True)
 
 
 def test_pair_costs_cover_both_heads_and_both_messages():

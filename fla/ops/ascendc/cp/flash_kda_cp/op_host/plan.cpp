@@ -55,8 +55,7 @@ using Pieces = std::vector<Piece>;
 struct Partition {
     std::vector<Pieces> parts;
     std::vector<Chain> chains;
-    bool paired = true;
-    bool columns = true;
+    bool aligned = true;
 };
 
 bool PartitionSequences(int world, const FlashKdaCpShape &shape, Partition &p)
@@ -82,11 +81,9 @@ bool PartitionSequences(int world, const FlashKdaCpShape &shape, Partition &p)
             const int begin = std::max(0, lo - r * n);
             const int end = std::min(n, hi - r * n);
             p.parts[r].push_back({begin, end, first, last});
-            p.columns &= (end - begin) % (2 * Chunk) == 0;
-            p.paired &= 2 * Tiles(end - begin) <= DirectTiles;
+            p.aligned &= (end - begin) % (2 * Chunk) == 0;
         }
     }
-    p.paired &= p.columns;
     return true;
 }
 
@@ -115,7 +112,7 @@ void DirectPiece(Progress &r, Progress *prev, int length, int heads, int route)
 {
     const bool pair = route == FLASH_KDA_CP_PAIRED;
     const bool columns = route == FLASH_KDA_CP_COLUMNS;
-    constexpr int width = DirectTiles * Chunk;
+    const int width = DirectTiles * Chunk / (pair ? 2 : 1);
     const double lanes = route == FLASH_KDA_CP_DIRECT ? 1.0 : 2.0;
     for (int pos = 0; pos < length; pos += width) {
         const int span = std::min(width, length - pos);
@@ -299,11 +296,11 @@ void Select(const Partition &p, const FlashKdaCpShape &shape, bool singleHost, P
     if (singleHost) {
         direct(FLASH_KDA_CP_DIRECT, false);
         direct(FLASH_KDA_CP_DIRECT, true);
-        if (p.paired) {
+        if (p.aligned) {
             direct(FLASH_KDA_CP_PAIRED, false);
             direct(FLASH_KDA_CP_PAIRED, true);
+            direct(FLASH_KDA_CP_COLUMNS, false);
         }
-        if (p.columns) direct(FLASH_KDA_CP_COLUMNS, false);
     }
     offer(FLASH_KDA_CP_SCAN, false, Scan(p, heads, tokens));
 }

@@ -30,7 +30,7 @@ def test_complete_segments_can_reuse_capacity_across_sequences(tmp_path):
     plan = build_plan(edges, (1, 0), hosts_by_pe=(0, 0))
     assert pair_eligible(plan)
     assert policy.choose(plan, 32).paired
-    assert not pair_eligible(build_plan((0, 2944, 13312, 16384), (1, 0)))
+    assert pair_eligible(build_plan((0, 2944, 13312, 16384), (1, 0)))
     assert not pair_eligible(build_plan((0, 3072, 13311, 16384), (1, 0)))
 
 
@@ -224,7 +224,7 @@ def test_paired_prices_only_additional_helper_tiles():
     (4, 64, 4096, False, "paired"),
     (4, 96, 4096, False, "paired"),
     (8, 64, 4096, True, "paired"),
-    (4, 96, 8192, True, "local"),
+    (4, 96, 8192, True, "paired_local"),
     (4, 64, 2048, True, "paired_local"),
     (4, 64, 4096, True, "paired_local"),
     (2, 64, 8192, False, "columns"),

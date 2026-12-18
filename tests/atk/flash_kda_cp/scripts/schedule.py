@@ -239,7 +239,7 @@ def direct_windows(tokens, cache_tiles=160, *, window_helpers=True, helpers=4, h
         raise ValueError("unsupported direct window")
     if helpers not in (4, 8) or (helpers == 8 and cache_tiles != 160):
         raise ValueError("expected a supported direct Prepare configuration")
-    width = cache_tiles * 64
+    width = cache_tiles * 64 // (2 if mode == "pair" else 1)
     for start in range(0, tokens, width):
         span = min(width, tokens - start)
         assist = (window_helpers or tokens <= width) and span % 128 == 0

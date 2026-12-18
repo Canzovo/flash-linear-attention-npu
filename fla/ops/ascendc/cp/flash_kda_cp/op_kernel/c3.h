@@ -2143,7 +2143,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
         bool paired = groups == Primary && (!Helpers || heads % (2 * groups) == 0);
         for (int i = 0; i < view.segments; ++i) {
             const auto& v = view.parts[i];
-            paired = paired && !v.part && !cuts[i] && v.stop - v.start <= width &&
+            paired = paired && !v.part && !cuts[i] &&
                      (v.stop - v.start) % (2 * BT) == 0;
         }
         if (paired) {
@@ -2161,57 +2161,66 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                 for (int i = 0; i < view.segments; ++i) {
                     const auto& v = view.parts[i];
                     Segment segment{v.start, v.stop, v.from, v.to, v.part};
-                    const int pos = v.start, span = v.stop - v.start;
-                    const int tail = LocalTail<Primary, Helpers>(span, true, heads, PrepUse::Pair), front = span - tail;
-                    if (assist) {
-                        if (!tail) continue;
-                        for (int side = 0; side < 2; ++side) {
-                            for (int slot = 0; slot < Fan; ++slot) {
-                                auto& g = workers[base + slot];
-                                const int h = wave + slot;
-                                const int stamp = sign * ((epoch - 1) * 128 + h + 1);
-                                if (!side) {
-                                    if ASCEND_IS_AIV {
-                                        LocalWait(peer.ready[slot][GetSubBlockIdx()], stamp, g);
-                                        CrossCoreSetFlag<2, PIPE_MTE3>(0);
+                    // Two heads share the cache. Only the first and last windows
+                    // cross ranks; FinishPair carries both FP32 states locally.
+                    for (int pos = v.start; pos < v.stop; pos += width) {
+                        const int span = v.stop - pos < width ? v.stop - pos : width;
+                        const bool last = pos + span == v.stop;
+                        const int tail = LocalTail<Primary, Helpers>(span, true, heads, PrepUse::Pair), front = span - tail;
+                        if (assist) {
+                            if (!tail) continue;
+                            for (int side = 0; side < 2; ++side) {
+                                for (int slot = 0; slot < Fan; ++slot) {
+                                    auto& g = workers[base + slot];
+                                    const int h = wave + slot;
+                                    const int stamp = sign * ((epoch - 1) * 128 + h + 1);
+                                    if (!side) {
+                                        if ASCEND_IS_AIV {
+                                            LocalWait(peer.ready[slot][GetSubBlockIdx()], stamp, g);
+                                            CrossCoreSetFlag<2, PIPE_MTE3>(0);
+                                        }
+                                        if ASCEND_IS_AIC {
+                                            CrossCoreWaitFlag<2, PIPE_MTE2>(0);
+                                        }
                                     }
-                                    if ASCEND_IS_AIC {
-                                        CrossCoreWaitFlag<2, PIPE_MTE2>(0);
+                                    const int start = (h + side * step) * n + pos + front;
+                                    PrepareBatch<Gate>(g, inputs, h + side * step, start, tail,
+                                                       (side * span + front) / BT, Bytes(peer.prepare));
+                                    if ASCEND_IS_AIV {
+                                        if (side) LocalSignal(peer.done[slot][GetSubBlockIdx()], stamp);
                                     }
                                 }
-                                const int start = (h + side * step) * n + pos + front;
-                                PrepareBatch<Gate>(g, inputs, h + side * step, start, tail,
-                                                   (side * span + front) / BT, Bytes(peer.prepare));
-                                if ASCEND_IS_AIV {
-                                    if (side) LocalSignal(peer.done[slot][GetSubBlockIdx()], stamp);
+                            }
+                        } else {
+                            auto& g = workers[worker];
+                            const int ticket = (epoch - 1) * 128 + wave + 1;
+                            const int slot = worker % Fan;
+                            if (tail) {
+                                PreparePrefix<Gate, Primary>(g, peer, inputs, slot, sign * ticket, wave, span, tail,
+                                                    0, wave * (n - span) + pos);
+                            } else {
+                                PrepareBatch<Gate>(g, inputs, wave, wave * n + pos, span);
+                            }
+                            PrepareBatch<Gate>(g, inputs, wave + step, (wave + step) * n + pos,
+                                               front, span / BT, Bytes(g.cache.prepare));
+                            PrepareJoin join{&peer, slot, sign * ticket, front / BT};
+                            if ASCEND_IS_AIV {
+                                if (pos == v.start) {
+                                    CutTransfer(g, Bytes(seed.b), segment, ticket, true, true);
+                                    CutTransfer(g, Bytes(seed.b), segment, ticket + step, true);
+                                }
+                            }
+                            FinishPair(g, g, output + (pos * heads + wave) * K * 2, heads, span / BT,
+                                       !last || segment.to >= 0, span / BT, tail ? &join : nullptr, nullptr, 0, nullptr, step);
+                            if ASCEND_IS_AIV {
+                                if (last) {
+                                    CutTransfer(g, Bytes(seed.b), segment, ticket, false, true);
+                                    CutTransfer(g, Bytes(seed.b), segment, ticket + step, false);
                                 }
                             }
                         }
-                    } else {
-                        auto& g = workers[worker];
-                        const int ticket = (epoch - 1) * 128 + wave + 1;
-                        const int slot = worker % Fan;
-                        if (tail) {
-                            PreparePrefix<Gate, Primary>(g, peer, inputs, slot, sign * ticket, wave, span, tail,
-                                                0, wave * (n - span) + pos);
-                        } else {
-                            PrepareBatch<Gate>(g, inputs, wave, wave * n + pos, span);
-                        }
-                        PrepareBatch<Gate>(g, inputs, wave + step, (wave + step) * n + pos,
-                                           front, span / BT, Bytes(g.cache.prepare));
-                        PrepareJoin join{&peer, slot, sign * ticket, front / BT};
-                        if ASCEND_IS_AIV {
-                            CutTransfer(g, Bytes(seed.b), segment, ticket, true, true);
-                            CutTransfer(g, Bytes(seed.b), segment, ticket + step, true);
-                        }
-                        FinishPair(g, g, output + (pos * heads + wave) * K * 2, heads, span / BT,
-                                   segment.to >= 0, span / BT, tail ? &join : nullptr, nullptr, 0, nullptr, step);
-                        if ASCEND_IS_AIV {
-                            CutTransfer(g, Bytes(seed.b), segment, ticket, false, true);
-                            CutTransfer(g, Bytes(seed.b), segment, ticket + step, false);
-                        }
+                        if (tail) sign = -sign;
                     }
-                    if (tail) sign = -sign;
                 }
             }
             return;
