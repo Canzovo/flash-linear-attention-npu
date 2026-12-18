@@ -124,10 +124,27 @@ void DirectPiece(Progress &r, Progress *prev, int length, const Wave &wave, int 
     const int width = DirectTiles * Chunk / (pair ? 2 : 1);
     const int lanes = pair ? 2 : 1;
     const int unit = lanes * W::Prepare;
-    const int finish = columns ? W::Columns : pair ? W::Pair : W::Direct;
+    // Each V half consumes the same W/Kg/Qg/Aqk. Account for the
+    // union of the two read sets for the shared reads.
+    // Paired alternates two complete contractions and overlaps writes.
+    constexpr int pairStep = std::max({W::Products + W::D, W::Shared + W::D + W::H,
+                                       W::State + W::D, W::Update});
     const auto use = pair ? PrepUse::Pair : columns ? PrepUse::Columns : PrepUse::Direct;
     for (int pos = 0; pos < length; pos += width) {
         const int span = std::min(width, length - pos);
+        // Lower bound on the reusable set (W, Kg, Qg, Aqk and U).
+        // CANN's 24-core A3 platform descriptors report 192 MiB L2.
+        // Beyond capacity charge both columns for shared reads and use
+        // the full paired traffic. Partial waves count active heads only.
+        constexpr int l2Tiles = 192 * 1024 * 1024 / W::BytesPerTile;
+        const int live = lanes * wave.owners * Tiles(span) * (W::Shared + W::D);
+        constexpr int reads = 2 * W::Shared + W::D + W::H;
+        // The first half-width delta must retire before that side can
+        // advance again. The other side overlaps its state update.
+        constexpr int dependent = reads + W::State / 2;
+        const int columnStep = live <= l2Tiles ? std::max(W::SharedColumns, dependent) : W::Columns;
+        const int paired = live <= l2Tiles ? 2 * pairStep : W::Pair;
+        const int finish = columns ? columnStep : pair ? paired : W::Direct;
         const int tail = wave.Split(span, use).tail / Chunk;
         const int prefix = Tiles(span) - tail;
         // State load and final store. Two subblocks on each Columns
@@ -191,7 +208,8 @@ void Exchange(Times &end, Times &drain, int first, int last, int step, Work half
     }
 }
 
-Work Scan(const Partition &p, int heads, int tokens, int primary, PrepPolicy policy)
+Work Scan(const Partition &p, int heads, int tokens, int primary, PrepPolicy policy,
+          int summaryWork = W::Summary)
 {
     Times end{};
     for (int h = 0; h < heads; h += primary) {
@@ -224,13 +242,13 @@ Work Scan(const Partition &p, int heads, int tokens, int primary, PrepPolicy pol
                 const int banks = tail ? std::min(evicted, future * (tokens / BankRows)) : 0;
                 const int unit = W::Prepare;
                 const Work ready = HelperReady(wave, tail, unit) +
-                                   (summary && tail ? W::Summary : 0);
+                                   (summary && tail ? summaryWork : 0);
                 const int prefix = Tiles(extent) - tail;
-                const Work work = (prefix - front) * unit + (summary ? prefix * W::Summary : 0);
+                const Work work = (prefix - front) * unit + (summary ? prefix * summaryWork : 0);
                 const int remaining = blocks - Tiles(extent);
                 end[i] += W::State + std::max(work, ready) +
                           (remaining + (evicted - banks) * SpareTiles) * unit +
-                          (summary ? (remaining + tail) * W::Summary : 0) + banks * SpareTiles * BankWork;
+                          (summary ? (remaining + tail) * summaryWork : 0) + banks * SpareTiles * BankWork;
             }
             // Last rank consumes the exclusive entry only.
             for (int step = 1; step < last - first; step *= 2) {
@@ -292,7 +310,8 @@ void Select(const Partition &p, const FlashKdaCpShape &shape, bool singleHost, P
     auto offer = [&](int route, bool local) {
         for (int main : {16, 20, 24}) {
             if (!SupportsPrimary(route, shape.heads, main)) continue;
-            for (auto policy : {PrepPolicy::Mixed, PrepPolicy::Pipeline}) {
+            for (auto policy : {PrepPolicy::Mixed, PrepPolicy::Pipeline, PrepPolicy::Shared}) {
+                if (policy == PrepPolicy::Shared && (main != 16 || route != FLASH_KDA_CP_COLUMNS)) continue;
                 if (main == Groups && policy == PrepPolicy::Pipeline) continue;
                 const Work time = route == FLASH_KDA_CP_SCAN ?
                     Scan(p, shape.heads, shape.tokens, main, policy) :
@@ -313,9 +332,20 @@ void Select(const Partition &p, const FlashKdaCpShape &shape, bool singleHost, P
             offer(FLASH_KDA_CP_PAIRED, false);
             offer(FLASH_KDA_CP_PAIRED, true);
             offer(FLASH_KDA_CP_COLUMNS, false);
+            offer(FLASH_KDA_CP_COLUMNS, true);
         }
     }
     offer(FLASH_KDA_CP_SCAN, false);
+    // The overlap of the GM relay with A/B update is uncertain. Compare
+    // layouts at the state-traffic bound, then resolve the prefetch
+    // distance at the serialized relay bound for this selected layout.
+    if (out.route == FLASH_KDA_CP_SCAN && out.primary == 16 && shape.heads % out.primary == 0 &&
+        shape.heads > out.primary && shape.tokens <= MainTiles * Chunk) {
+        const auto staged = [&](PrepPolicy policy) {
+            return Scan(p, shape.heads, shape.tokens, out.primary, policy, W::ScanRelay);
+        };
+        if (staged(PrepPolicy::Lookahead) < staged(out.split)) out.split = PrepPolicy::Lookahead;
+    }
     if (out.split == PrepPolicy::Mixed) out.split = Rounding(p, out.route, out.primary);
 }
 } // namespace

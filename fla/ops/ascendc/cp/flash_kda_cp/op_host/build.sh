@@ -29,7 +29,10 @@ for primary in 16 20 24; do
     if ((primary == 24)); then splits=(None); fi
     for route in SCAN DIRECT PAIRED COLUMNS; do
         if ((primary == 20)) && [[ $route == COLUMNS ]]; then continue; fi
-        for split in "${splits[@]}"; do
+        policies=("${splits[@]}")
+        if ((primary == 16)) && [[ $route == COLUMNS ]]; then policies+=(Shared); fi
+        if ((primary == 16)) && [[ $route == SCAN ]]; then policies+=(Lookahead); fi
+        for split in "${policies[@]}"; do
             obj="variant_${primary}_${route}_${split}.o"
             extra=()
             if [[ $route == DIRECT && $split == Pipeline ]]; then

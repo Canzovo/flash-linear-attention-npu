@@ -42,7 +42,13 @@ constexpr int Direct = Step + Update;
 // Independent heads overlap the state update with their partner's step.
 constexpr int Pair = 2 * Max(Step, Update);
 constexpr int Columns = Max(Max(Products, 2 * Shared + Private), Update);
+// Two column owners consume the same W, Kg, Qg and Aqk. Count a single
+// distinct read across the pair for the lower bound on external traffic.
+constexpr int SharedColumns = Max(Step, Update);
 constexpr int Summary = Max(4 * H, 2 * State * 2); // read and write A,B
+// A and B plus FP32 W/Kg publication and the FP32 projection and
+// its residual relay. Estimate the extra summary work before replay.
+constexpr int ScanRelay = Summary + 2 * 2 * D + 2 * D + 2 * D;
 constexpr int Compose = Max(2 * H * D, (4 + 2) * State);
 } // namespace TileWork
 
@@ -92,6 +98,29 @@ FLA_CP_HOST_DEVICE inline PrepSplit PipelineSplit(int jobs, int heads, int worke
     return {tail * unit, front * unit};
 }
 
+// After a suffix is delivered the helper can work on the next head
+// during the remaining summary and the output pass. The first wave
+// has no prefetched input. Average its contribution over full waves.
+FLA_CP_HOST_DEVICE inline PrepSplit LookaheadSplit(int jobs, int waves, int fan, PrepUse use,
+                                                  int unit, int spareTiles)
+{
+    constexpr int prep = TileWork::Prepare;
+    const int merge = use == PrepUse::Summary ? TileWork::ScanRelay : 0;
+    const int rate = prep + merge;
+    const int budget = 2 * (jobs * rate - (fan - 1) * prep) - merge;
+    const int need = 2 * (rate + fan * prep);
+    if (budget < need) return {0, 0};
+    int suffix = budget / need;
+    const int slack = jobs * TileWork::Direct + suffix * merge - fan * prep;
+    int front = slack > 0 ? slack / (fan * prep) : 0;
+    if (front > spareTiles / 2) front = spareTiles / 2;
+    if (front > jobs - suffix - 1) front = jobs - suffix - 1;
+    const int charge = 2 * prep * front * (waves - 1);
+    suffix = (budget * waves - charge) / (need * waves);
+    if (suffix < 1) return {0, 0};
+    return {suffix * unit, front * unit};
+}
+
 FLA_CP_HOST_DEVICE inline PrepSplit SplitPrepare(int len, int heads, int workers, int helpers, PrepUse use,
                                                 bool bank, int chunk, int spareTiles,
                                                 PrepPolicy mode = PrepPolicy::Mixed)
@@ -102,6 +131,19 @@ FLA_CP_HOST_DEVICE inline PrepSplit SplitPrepare(int len, int heads, int workers
     // The last partial wave uses the same split as its predecessor.
     // Both producer and consumer must address the same prefetch bank.
     const int fan = (workers + helpers - 1) / helpers;
+    if (mode == PrepPolicy::Shared && use == PrepUse::Columns) {
+        const int prep = TileWork::Prepare;
+        const int rate = prep + TileWork::SharedColumns;
+        const int available = jobs * rate - (fan - 1) * prep;
+        return {available > 0 ? available / (rate + fan * prep) * unit : 0, 0};
+    }
+    if (mode == PrepPolicy::Lookahead) {
+        if (bank && heads > workers && heads % workers == 0 &&
+            (use == PrepUse::Summary || use == PrepUse::Entry)) {
+            return LookaheadSplit(jobs, heads / workers, fan, use, unit, spareTiles);
+        }
+        mode = PrepPolicy::Pipeline;
+    }
     if (mode == PrepPolicy::Pipeline) {
         return PipelineSplit(jobs, heads, workers, fan, use, bank, unit, spareTiles);
     }

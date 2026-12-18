@@ -54,7 +54,9 @@ extern "C" int compute(int size, int rank, int *pe, int *nodes, int heads, int t
             return None
         assert primary in legal(out[0], heads)
         invoke.policy = out[4 + out[3]]
-        if invoke.policy == 4:
+        if invoke.policy in (5, 6):
+            assert (primary, out[0]) == (16, 6 if invoke.policy == 5 else 1)
+        elif invoke.policy == 4:
             assert primary != 24
         else:
             assert invoke.policy == policy_for(edges, world, tokens, heads, out[0], primary)
@@ -93,6 +95,34 @@ def prepare_split(tokens, heads, workers, helpers, mode, *, bank=False, policy=3
         return 0, 0
     jobs = tokens // 128
     fan = workers // helpers
+    if policy == 5 and mode == "columns":
+        prep = tile_work("columns")[0]
+        unique = tile_work("direct")[1] - 3 * (128 // 64) ** 2
+        candidates = [i for i in range(jobs) if (jobs - i) * (prep + unique) >= (i * fan + fan - 1) * prep]
+        return max(candidates, default=0) * 128, 0
+    if policy == 6:
+        if bank and heads > workers and heads % workers == 0:
+            waves = heads // workers
+            prep, output = tile_work("direct")
+            merge = tile_work("summary")[1] + 8 * (128 // 64) if mode == "summary" else 0
+
+            def largest(front):
+                for i in reversed(range(1, jobs)):
+                    time = ((jobs - i) * (prep + merge) - (fan * i + fan - 1) * prep) * waves
+                    if 2 * time >= merge * waves + 2 * front * prep * (waves - 1):
+                        return i
+                return 0
+
+            initial = largest(0)
+            if not initial:
+                return 0, 0
+            front = 0
+            for t in range(1, min(jobs - initial, 17)):
+                if (t + 1) * fan * prep <= jobs * output + initial * merge:
+                    front = t
+            suffix = largest(front)
+            return (suffix * 128, front * 128) if suffix else (0, 0)
+        policy = 4
     if policy == 4:
         prep, consume = tile_work(mode)
 
@@ -110,7 +140,7 @@ def prepare_split(tokens, heads, workers, helpers, mode, *, bank=False, policy=3
                     front = k
             suffix = next(t for t in range(suffix, 0, -1) if feasible(t, front))
         return suffix * 128, front * 128
-    if policy == 3:
+    if policy in (3, 5):
         # Exhaustively minimize the two serialized loads independently of the C++ shortcut.
         suffix = min(range(jobs), key=lambda n: (max(jobs - n, fan * n), n != 0, -n))
     elif policy:
@@ -170,6 +200,14 @@ def recurrence(plan, heads, main, mode, local, policy):
     pair = mode == 4
     kind = {3: "direct", 4: "pair", 6: "columns"}[mode]
     unit, finish = tile_work(kind)
+    d = 128 // 64
+    if mode == 4:
+        reads = 3 * d + 1 + d + d * d
+        finish = 2 * max(3 * d * d + 2 * d, reads, STATE + d, 3 * d * d)
+    if mode == 6:
+        shared = 3 * d + 1
+        finish = max(shared + 2 * d + 3 * d * d, 2 * shared + d + d * d + STATE // 2)
+    resident = finish
     lanes = 2 if pair else 1
     stride = main * (2 if pair else 1)
     width = 5120 if pair else 10240
@@ -192,6 +230,9 @@ def recurrence(plan, heads, main, mode, local, policy):
                 queue.pop()
                 for start in range(seg.start, seg.stop, width):
                     span = min(seg.stop - start, width)
+                    elements = (4 * 64 * 128 + 64 * 64) * ((span + 63) // 64)
+                    size = elements * 2 * active * lanes
+                    finish = resident if size <= 192 * 1024 * 1024 else tile_work(kind)[1]
                     tail, _, wait = work(span, heads, main, active, kind, unit, policy)
                     prefix = ((span + 63) // 64) - tail
                     issue = clock[r] + lanes * STATE + (4 if mode == 6 else 0)
@@ -208,7 +249,7 @@ def recurrence(plan, heads, main, mode, local, policy):
     return max(clock)
 
 
-def doubling(plan, heads, main, tokens, policy):
+def doubling(plan, heads, main, tokens, policy, staged=False):
     unit, finish = tile_work("direct")
     clock = [0] * len(plan.partitions)
     for h in range(0, heads, main):
@@ -228,6 +269,10 @@ def doubling(plan, heads, main, tokens, policy):
                 prefix = min(160, seg.chunks) - tail
                 post = seg.chunks - prefix - tail
                 merge = tile_work("summary")[1] if summary else 0
+                if staged and summary:
+                    merge += 8 * (128 // 64)
+                    if tail:
+                        wait += 8 * (128 // 64)
                 ready = (prefix - (early if h else 0)) * unit + prefix * merge
                 clock[r] += (STATE + max(wait, ready) + post * (unit + merge)
                              + tail * merge + banks * 32 * (3 * (128 // 64) + 2) + (spills - banks) * 32 * unit)
@@ -257,15 +302,19 @@ def reference():
         if len(set(nodes)) == 1:
             aligned = all((s.stop - s.start) % 128 == 0 for chain in plan.chains for s in chain)
             for mode in ([3, 4, 6] if aligned else [3]):
-                for local in ([False] if mode == 6 else [False, True]):
+                for local in (False, True):
                     for main in legal(mode, heads):
-                        for policy in ([0] if main == 24 else [3, 4]):
+                        alternatives = [3, 4, 5] if (mode, main) == (6, 16) else [3, 4]
+                        for policy in ([0] if main == 24 else alternatives):
                             scores[mode, local, main, policy] = recurrence(plan, heads, main, mode, local, policy)
         for main in legal(1, heads):
             for policy in ([0] if main == 24 else [3, 4]):
                 scores[1, False, main, policy] = doubling(plan, heads, main, tokens, policy)
         key = min(scores, key=scores.get)
-        select.pipeline = key[-1] == 4
+        policy = key[-1]
+        if key[:3] == (1, False, 16) and heads > 16 and heads % 16 == 0 and tokens <= 8192:
+            policy = min((policy, 6), key=lambda k: doubling(plan, heads, 16, tokens, k, staged=True))
+        select.policy = policy if policy >= 4 else None
         return key[:3]
 
     return select
@@ -300,7 +349,7 @@ def test_matrix(planner, reference, case):
         longest = max(s.stop - s.start for s in part.segments)
         assert planner(pe, nodes, heads, tokens, edges, rank) == (
             mode, local, main, longest, descriptor(plan, rank, heads, tokens, mode, local))
-        assert (planner.policy == 4) == reference.pipeline
+        assert (planner.policy if planner.policy >= 4 else None) == reference.policy
 
 
 @pytest.mark.parametrize("nodes", [[0, 0, 0], [0, 1, 0]])
@@ -337,7 +386,7 @@ def test_mix_waves(planner, reference, heads):
             mode, local, main, _, _ = planner(pe, hosts, heads, n, [0, n * cp])
             plan = build_plan([0, n * cp], pe, hosts_by_pe=hosts)
             assert (mode, local, main) == reference(plan, heads, hosts, n)
-            assert (planner.policy == 4) == reference.pipeline
+            assert (planner.policy if planner.policy >= 4 else None) == reference.policy
             if mode == 4:
                 assert main == 24 or heads % (2 * main) == 0
             if mode == 6:
@@ -358,11 +407,12 @@ def test_mix_waves(planner, reference, heads):
 @pytest.mark.parametrize("cp,hv,n,mode,main", [
     (2, 64, 2048, 4, 16),
     (2, 96, 2048, 4, 24),
-    (8, 96, 2048, 1, 24),
+    (8, 96, 2048, 6, 24),
     (8, 96, 8192, 1, 24),
-    (2, 56, 2048, 3, 20),
+    (2, 56, 2048, 6, 24),
     (2, 40, 2048, 4, 20),
-    (4, 64, 2048, 6, 24),
+    (4, 64, 2048, 4, 16),
+    (8, 96, 4096, 6, 24),
     (16, 96, 2048, 1, 24),  # compare critical paths across algorithms
     (64, 96, 8192, 1, 24),  # multi-host scan
 ])
@@ -393,8 +443,8 @@ def test_multi_host_scan_links(planner, pe, ends):
     (2, 48, 6144, False, (6, False, 24)),
     (4, 128, 5120, True, (4, True, 16)),
     (2, 128, 6144, False, (4, False, 16)),
-    (4, 64, 8192, True, (4, True, 16)),
-    (4, 96, 8192, True, (3, True, 24)),
+    (4, 64, 8192, True, (6, True, 16)),
+    (4, 96, 8192, True, (6, True, 24)),
 ])
 def test_intermediate_lengths(planner, reference, cp, heads, tokens, packed, expected):
     total = cp * tokens
@@ -408,19 +458,25 @@ def test_intermediate_lengths(planner, reference, cp, heads, tokens, packed, exp
 def test_all_specializations_reachable(planner):
     seen = set()
     pipeline = set()
+    extras = set()
     for cp in (2, 4, 8, 16):
         pe = list(range(cp))
         for heads in range(24, 129, 8):
             for tokens in (1, 32, 64, 128, 512, 1024, 2048, 3072, 4096, 5120, 6144, 8192, 10240, 12288, 16384):
                 total = cp * tokens
-                edges = [[0, total]]
+                # A short independent piece leaves complete later ranks
+                # available for Direct helpers but rules out two-head execution.
+                edges = [[0, total], [0, 1, total]]
                 if total >= 16:
                     edges.append([0, total // 16, 3 * total // 16, 13 * total // 16, total])
                 for cuts in edges:
                     mode, _, main, *_ = planner(pe, [0] * cp, heads, tokens, cuts)
                     seen.add((mode, main))
+                    if planner.policy in (5, 6):
+                        extras.add((mode, main, planner.policy))
                     if planner.policy == 4:
                         pipeline.add((mode, main))
+    assert extras == {(6, 16, 5), (1, 16, 6)}
     assert pipeline == {(mode, main) for mode, main in seen if main != 24}
     assert seen == {(mode, main) for mode in (1, 3, 4, 6) for main in (16, 20, 24)
                     if (mode, main) != (6, 20)}
@@ -449,7 +505,12 @@ extern "C" int split(int n, int h, int m, int use, int bank, int policy)
             for use, kind in enumerate(("direct", "pair", "columns", "summary", "entry")):
                 for n in [1, 63, 127, 129, 255, 8191, 8193, 10239, *range(128, 10241, 128)]:
                     bank = kind in ("summary", "entry") and n <= 8192
-                    for policy in ((0,) if m == 24 else (1, 2, 3, 4)):
+                    policies = [0] if m == 24 else [1, 2, 3, 4]
+                    if m == 16 and kind == "columns":
+                        policies.append(5)
+                    if m == 16 and kind in ("summary", "entry"):
+                        policies.append(6)
+                    for policy in policies:
                         tail, front = divmod(split(n, h, m, use, bank, policy), 65536)
                         assert (tail, front) == prepare_split(n, h, m, 24 - m, kind, bank=bank, policy=policy)
                         assert tail + front < n and front <= 2048 and tail % 128 == front % 128 == 0

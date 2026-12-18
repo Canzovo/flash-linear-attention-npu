@@ -203,6 +203,22 @@ static int LaunchMix(uint64_t key, const ForwardArgs &args)
 template<int Primary>
 static int LaunchAssisted(uint64_t key, const ForwardArgs &args)
 {
+    if constexpr (Primary == 16) {
+        if (currentSplit == PrepPolicy::Lookahead) {
+            constexpr unsigned split = static_cast<unsigned>(PrepPolicy::Lookahead);
+            if (key != GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_SCAN, ArenaGroups - Primary, split)) return -1;
+            LaunchVariant<FLASH_KDA_CP_SCAN, Primary, PrepPolicy::Lookahead>(args);
+            ++nextEpoch;
+            return 0;
+        }
+        if (currentSplit == PrepPolicy::Shared) {
+            constexpr unsigned split = static_cast<unsigned>(PrepPolicy::Shared);
+            if (key != GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_COLUMNS, ArenaGroups - Primary, split)) return -1;
+            LaunchVariant<FLASH_KDA_CP_COLUMNS, Primary, PrepPolicy::Shared>(args);
+            ++nextEpoch;
+            return 0;
+        }
+    }
     switch (currentSplit) {
         case PrepPolicy::Floor: return LaunchMix<Primary, PrepPolicy::Floor>(key, args);
         case PrepPolicy::Ceil: return LaunchMix<Primary, PrepPolicy::Ceil>(key, args);
