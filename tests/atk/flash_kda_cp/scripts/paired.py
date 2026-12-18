@@ -57,7 +57,7 @@ class Bridge:
 
     def __init__(self, rank, world, scan, hosts_by_pe=None, cut=None, rank_to_pe=None, policy=None,
                  send_first=False, native=False, local_first=False, direct_table=None, pair_heads=False,
-                 stream_table=None, column_table=None, scan_comparison=None, route_mask=None):
+                 column_table=None, scan_comparison=None, route_mask=None):
         self.rank_to_pe = tuple(range(world)) if rank_to_pe is None else tuple(rank_to_pe)
         if sorted(self.rank_to_pe) != list(range(world)):
             raise ValueError("invalid SHMEM PE mapping")
@@ -78,10 +78,9 @@ class Bridge:
         self.scan = scan
         self.rank, self.world = rank, world
         self.lib = ct.CDLL(os.environ["KDA_BRIDGE"])
-        if column_table and (not stream_table or getattr(self.lib, "kda_column_tiles", lambda: 0)() != 160):
-            raise ValueError("column table requires 160-tile columns and stream calibration")
-        if stream_table and (not direct_table or getattr(self.lib, "kda_stream_tiles", lambda: 0)() != 64):
-            raise ValueError("stream table requires the 64-tile stream and direct calibration")
+        if column_table and (not direct_table or getattr(self.lib, "kda_column_tiles", lambda: 0)() != 160):
+            raise ValueError("column table requires 160-tile columns and direct calibration")
+
         self.scan_comparison = None
         if scan_comparison is not None:
             if not column_table or not hasattr(self.lib, "kda_family_bytes"):
@@ -99,7 +98,7 @@ class Bridge:
                 from direct_policy import DirectPolicy
                 if not self.hosts_by_pe or len(self.hosts_by_pe) != world or len(set(self.hosts_by_pe)) != 1:
                     raise ValueError("requires an explicit single-host mapping")
-                self.direct = DirectPolicy(direct_table, stream_table, column_table)
+                self.direct = DirectPolicy(direct_table, column_table)
         if self.policy and self.policy.family and not hasattr(self.lib, "kda_family_bytes"):
             raise ValueError("calibrated C1 requires the shared family build")
         if self.cut == 4 and (scan != 3 or not getattr(self.lib, "kda_whole_cut", lambda: 0)()):
@@ -159,14 +158,14 @@ class Bridge:
             # outgoing segments first. Store the effective mode with its device plan.
             cut = 0 if self.policy and scan == 3 else self.cut
             send_first = (scan == 3) if self.policy else self.send_first
-            local, pair, stream, columns = self.local_first, False, False, False
+            local, pair, columns = self.local_first, False, False
             if self.direct:
                 choice = self.direct.choose(plan, heads, dynamic=self.workspace)
                 if self.scan_comparison and self.scan_comparison.use_scan(
                         plan, heads, choice, dynamic=self.workspace):
                     scan, cut, send_first = 1, None, False
                 else:
-                    local, pair, stream = choice.local_first, choice.paired, choice.stream
+                    local, pair = choice.local_first, choice.paired
                     columns = choice.columns
             elif self.pair_heads:
                 from direct_wave import pair_eligible
@@ -193,8 +192,8 @@ class Bridge:
             if self.workspace:
                 longest = max(b - a for a, b in zip(part.cu_seqlens, part.cu_seqlens[1:]))
                 self.sizes[meta.data_ptr()] = (longest, len(part.segments) == 1, data[6] >= 0)
-            cached = self.cache[key] = (scan, meta, cut, send_first, local, pair, stream, columns)
-        self.last_scan, meta, self.last_cut, self.last_send_first, self.last_local, self.last_pair, self.last_stream, self.last_columns = cached
+            cached = self.cache[key] = (scan, meta, cut, send_first, local, pair, columns)
+        self.last_scan, meta, self.last_cut, self.last_send_first, self.last_local, self.last_pair, self.last_columns = cached
         return meta
 
     def prepare(self, case, device):
@@ -227,7 +226,7 @@ class Bridge:
 
     @property
     def launch_scan(self):
-        return 6 if self.last_columns else 5 if self.last_stream else 4 if self.last_pair else self.last_scan
+        return 6 if self.last_columns else 4 if self.last_pair else self.last_scan
 
     def __call__(self, inputs, case, rank):
         h, n = case["heads"], case["tokens"]
@@ -278,7 +277,6 @@ def main(bridge_type=Bridge, case_factory=cases):
     parser.add_argument("--native", action="store_true", help="Use the optional ATen adapter for the same bridge")
     parser.add_argument("--scan-comparison", type=Path, help="Compare the selected one-host C1 with C3")
     parser.add_argument("--column-table", type=Path, help="Optional resident V-slice model")
-    parser.add_argument("--stream-table", type=Path, help="Optional cost model for dedicated producers")
     parser.add_argument("--direct-table", type=Path, help="One-host direct wave calibration")
     parser.add_argument("--pair-heads", action="store_true", help="Interleave eligible complete segments")
     parser.add_argument("--local-first", action="store_true",
@@ -294,10 +292,8 @@ def main(bridge_type=Bridge, case_factory=cases):
         args.scan = 3
     if args.scan_comparison and not args.column_table:
         parser.error("scan-comparison requires column-table")
-    if args.column_table and not args.stream_table:
-        parser.error("column-table requires stream-table")
-    if args.stream_table and not args.direct_table:
-        parser.error("stream-table requires direct-table")
+    if args.column_table and not args.direct_table:
+        parser.error("column-table requires direct-table")
     if (args.direct_table or args.pair_heads) and (args.cut != 0 or not args.send_first):
         parser.error("paired waves require --cut 0 --send-first")
     if args.direct_table and (args.local_first or args.pair_heads or not args.hosts_by_pe or
@@ -317,7 +313,7 @@ def main(bridge_type=Bridge, case_factory=cases):
     torch.npu.synchronize()
     fused = bridge_type(rank, world, args.scan, topology, args.cut, policy=args.policy,
                    send_first=args.send_first, native=args.native, local_first=args.local_first,
-                   direct_table=args.direct_table, pair_heads=args.pair_heads, stream_table=args.stream_table,
+                   direct_table=args.direct_table, pair_heads=args.pair_heads,
                    column_table=args.column_table, scan_comparison=args.scan_comparison)
     sync = ct.CDLL("libascendcl.so").aclrtSynchronizeDeviceWithTimeout
     sync.argtypes = [ct.c_int32]
@@ -362,7 +358,7 @@ def main(bridge_type=Bridge, case_factory=cases):
             delta = b - a
             row = dict(index=index, suite=args.suite, gate=args.gate, scan=fused.last_scan, cut=fused.last_cut,
                        send_first=fused.last_send_first, local_first=fused.last_local, pair_heads=fused.last_pair,
-                       stream_heads=fused.last_stream, column_heads=fused.last_columns,
+                       column_heads=fused.last_columns,
                        heads=case["heads"], tokens=case["tokens"], layout=case["layout"],
                        rank=rank, iteration=iteration, order=[v for v, _ in pair],
                        inputs=fingerprint, outputs=current, stable=current == first,

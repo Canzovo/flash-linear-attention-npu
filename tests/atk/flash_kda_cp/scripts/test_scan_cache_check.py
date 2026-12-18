@@ -216,18 +216,15 @@ def test_direct_policy_needs_single_host():
     assert parse_args(opts + ["--hosts-by-pe", "1", "1"]).hosts_by_pe == [1, 1]
 
 
-def test_stream_requires_direct_table():
-    flags = ["--stream-table", "stream.csv", "--cut", "0", "--hosts-by-pe", "0", "0"]
+def test_column_table_requires_direct_model():
+    flags = ["--column-table", "columns.csv", "--cut", "0", "--hosts-by-pe", "0", "0"]
     with pytest.raises(SystemExit):
         parse_args(flags)
     args = parse_args(flags + ["--direct-table", "direct.csv"])
-    assert args.stream_table.name == "stream.csv"
-
-
-def test_column_table_requires_stream_model():
-    flags = ["--column-table", "columns.csv", "--cut", "0", "--hosts-by-pe", "0", "0",
-             "--direct-table", "direct.csv"]
-    with pytest.raises(SystemExit):
-        parse_args(flags)
-    args = parse_args(flags + ["--stream-table", "stream.csv"])
     assert args.column_table.name == "columns.csv"
+
+
+def test_retired_schedule_is_rejected():
+    with pytest.raises(SystemExit):
+        parse_args(["--stream-table", "stream.csv", "--direct-table", "direct.csv",
+                    "--cut", "0", "--hosts-by-pe", "0", "0"])

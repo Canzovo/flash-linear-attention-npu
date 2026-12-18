@@ -1760,19 +1760,18 @@ __aicore__ inline void AdvanceOne(TPipe& pipe, __gm__ ScanGroup& group, LocalTen
     Fence<HardEvent::MTE3_V>(pipe);
 }
 
-template<bool Stream = false, int Width = K, class Join = PrepareJoin>
+template<int Width = K, class Join = PrepareJoin>
 __aicore__ inline void FinishPair(__gm__ ScanGroup& group, __gm__ ScanGroup& owner, GM_ADDR output, int heads,
                                  int tiles, bool carry, int gap, const Join* join, GM_ADDR eye = nullptr,
                                  int column = 0, __gm__ ScanGroup* other = nullptr, int pairStep = TEST_GROUPS)
 {
     TPipe pipe;
     auto& cache = group.cache;
-    const int headStride = Stream && Width == K ? 4 : pairStep;
     auto& state = Width != K ? owner : group;
     auto& mate = Width != K ? *other : group;
     if ASCEND_IS_AIC {
         OutputCube core;
-        if constexpr (Stream) {
+        if constexpr (Width != K) {
             core.Copy<BT, BT>(OutputCube::I_POS, eye);
         } else {
             core.PrepareI(cache);
@@ -1781,7 +1780,7 @@ __aicore__ inline void FinishPair(__gm__ ScanGroup& group, __gm__ ScanGroup& own
             if (join && t == join->tile) join->Wait(group);
             auto dst = output + (t * BT * heads * K + column) * 2;
             core.LocalStep<false, Width>(pipe, cache, t, dst, heads * K, nullptr, &state, column);
-            core.LocalStep<true, Width>(pipe, mate.cache, gap + t, dst + headStride * K * 2, heads * K,
+            core.LocalStep<true, Width>(pipe, mate.cache, gap + t, dst + pairStep * K * 2, heads * K,
                                         nullptr, &state, column);
         }
     }
@@ -1816,7 +1815,6 @@ __aicore__ inline void FinishPair(__gm__ ScanGroup& group, __gm__ ScanGroup& own
     }
 }
 
-#ifdef FLA_CP_STREAM
 #ifdef FLA_CP_COLUMNS
 // Each Prepare worker owns one head. Both consumers need both
 // producer lanes before reading the suffix of either head.
@@ -1949,8 +1947,8 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
                     auto dst = output + (pos * heads + wave + team) * K * 2;
                     const bool last = pos + live == part.stop;
                     ColumnJoin join{&helper, (team * 2) % FANOUT, sign * tag, front / BT};
-                    FinishPair<true, width>(bank, owner, dst, heads, live / BT, !last || part.to >= 0,
-                                            0, tail ? &join : nullptr, eye, side * width, &query, stepHeads);
+                    FinishPair<width>(bank, owner, dst, heads, live / BT, !last || part.to >= 0,
+                                      0, tail ? &join : nullptr, eye, side * width, &query, stepHeads);
                     if ASCEND_IS_AIC {
                         CrossCoreSetFlag<2, PIPE_FIX>(7);
                     }
@@ -1969,118 +1967,6 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
     }
 }
 #endif
-
-// Each team of five has four Prepare producers and one consumer. The
-// consumer owns two FP32 states. Even and odd windows have different
-// producers and each head has its own resources, including a tail Qg.
-template<uint32_t Gate>
-__global__ __mix__(1, 2) void KdaCpStream(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k,
-                                          GM_ADDR v, GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog,
-                                          GM_ADDR output, GM_ADDR meta, int epoch)
-{
-    util_set_ffts_config(ffts);
-    const auto& view = *reinterpret_cast<__gm__ View*>(meta);
-    auto groups = reinterpret_cast<__gm__ ScanGroup*>(arena);
-    auto seed = reinterpret_cast<__gm__ Summary*>(groups + ArenaGroups);
-    auto eye = Bytes(seed + 1) + TEST_PREP_HELPERS * sizeof(PrepHelper)
-#ifndef FLA_CP_DYNAMIC
-               + TEST_GROUPS * sizeof(TreeScratch)
-#endif
-               ;
-    const Inputs src{q, k, v, gate, beta, aLog, output, view.tokens, view.heads};
-    constexpr int batch = 64, depth = 4;
-    static_assert(TEST_GROUPS == 16 && LOCAL_X && OVERLAP_SCAN && 2 * batch * BT <= DIRECT_TOKENS);
-    static_assert(sizeof(ScanGroup::cutPadding) >= depth * 6 * LINE_BYTES);
-    int worker = GetBlockIdx();
-    if ASCEND_IS_AIV {
-        worker /= GetSubBlockNum();
-    }
-    const int team = worker / 5, slot = worker % 5;
-    const int n = view.tokens, heads = view.heads;
-    int seq = 0;
-    auto& owner = groups[team];
-    for (int h = team; h < heads; h += 8) {
-        const int ticket = (epoch - 1) * 128 + h + 1;
-        for (int i = 0; i < view.segments; ++i) {
-            auto& vpart = view.parts[i];
-            Segment part{vpart.start, vpart.stop, vpart.from, vpart.to, vpart.part};
-            for (int pos = part.start; pos < part.stop; pos += batch * BT, ++seq) {
-                const int live = part.stop - pos < batch * BT ? part.stop - pos : batch * BT;
-                const int cell = seq % depth;
-                const int stamp = (seq / depth) % 2 ? -epoch : epoch;
-                auto& bank = groups[team + 4 * cell];
-                // Private lines are never used by other scan modes. One new
-                // epoch per call, alternating signs after each full rotation.
-                auto words = reinterpret_cast<__gm__ int32_t*>(owner.cutPadding + cell * 6 * LINE_BYTES);
-                constexpr int step = LINE_BYTES / sizeof(int32_t);
-                auto freeSlot = words + 4 * step;
-                if (slot) {
-                    if ((slot - 1) / 2 != cell % 2) continue;
-                    if (seq >= depth) {
-                        if ASCEND_IS_AIV {
-                            LocalWait(freeSlot, -stamp, owner);
-                            LocalWait(freeSlot + step, -stamp, owner);
-                            CrossCoreSetFlag<2, PIPE_MTE3>(0);
-                        }
-                        if ASCEND_IS_AIC {
-                            CrossCoreWaitFlag<2, PIPE_MTE2>(0);
-                        }
-                    }
-                    const int side = (slot - 1) % 2;
-                    const int head = h + side * 4;
-                    auto scratch = Bytes(groups[team * 4 + slot - 1].cache.prepare);
-                    auto tail = side ? Bytes(bank.left.a) : Bytes(bank.cache.qg);
-                    PrepareBatch<Gate>(bank, src, head, head * n + pos, live, side * batch, scratch, tail);
-                    if ASCEND_IS_AIV {
-                        LocalSignal(words + (2 * side + GetSubBlockIdx()) * step, stamp);
-                    }
-                } else {
-                    if ASCEND_IS_AIV {
-                        if (pos == part.start) {
-                            CutTransfer(owner, Bytes(seed->b), part, ticket, true, true);
-                            CutTransfer(owner, Bytes(seed->b), part, ticket + 4, true);
-                        }
-                        for (int j = 0; j < 4; ++j) LocalWait(words + j * step, stamp, owner);
-                        CrossCoreSetFlag<2, PIPE_MTE3>(6);
-                    }
-                    if ASCEND_IS_AIC {
-                        CrossCoreWaitFlag<2, PIPE_MTE2>(6);
-                    }
-                    auto dst = output + (pos * heads + h) * K * 2;
-                    const bool last = pos + live == part.stop;
-                    const bool carry = !last || part.to >= 0;
-                    const int tiles = live / BT;
-                    const int rem = live % BT;
-                    if (tiles) {
-                        FinishPair<true>(bank, owner, dst, heads, tiles, carry || rem, batch, static_cast<const PrepareJoin*>(nullptr), eye);
-                    }
-                    if (rem) {
-                        for (int side = 0; side < 2; ++side) {
-                            auto out = dst + (tiles * BT * heads + side * 4) * K * 2;
-                            auto tail = side ? Bytes(bank.left.a) : Bytes(bank.cache.qg);
-                            auto state = side ? Bytes(owner.left.b) : Bytes(owner.right.b);
-                            Finish(bank, out, heads * K, rem, 1, carry, side * batch + tiles,
-                                   nullptr, nullptr, 0, nullptr, 0, 0, state, tail);
-                        }
-                    }
-                    if ASCEND_IS_AIC {
-                        CrossCoreSetFlag<2, PIPE_FIX>(7);
-                    }
-                    if ASCEND_IS_AIV {
-                        CrossCoreWaitFlag<2, PIPE_MTE3>(7);
-                        LocalSignal(freeSlot + GetSubBlockIdx() * step, stamp);
-                        if (last) {
-                            CutTransfer(owner, Bytes(seed->b), part, ticket, false, true);
-                            CutTransfer(owner, Bytes(seed->b), part, ticket + 4, false);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-#endif
-
 
 template<uint32_t Gate, int Fan>
 __aicore__ inline void PrepareSuffix(__gm__ ScanGroup* workers, __gm__ PrepHelper& helper,
@@ -2518,7 +2404,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                         if constexpr (TreeGroups > 0) {
                             auto* extra = reinterpret_cast<__gm__ TreeScratch*>(
                                 Bytes(helpers + Helpers)
-#if defined(FLA_CP_DYNAMIC) && defined(FLA_CP_STREAM)
+#if defined(FLA_CP_DYNAMIC) && defined(FLA_CP_COLUMNS)
                                 + BT * BT * sizeof(uint16_t)
 #endif
                                 );

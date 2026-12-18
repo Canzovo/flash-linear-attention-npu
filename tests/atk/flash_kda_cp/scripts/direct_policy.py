@@ -6,7 +6,7 @@ from math import isfinite
 from statistics import median
 
 from schedule import LinkTiming, ScanCost, project_scan
-from direct_wave import StreamCost, WaveCost, pair_eligible, project
+from direct_wave import WaveCost, pair_eligible, project
 
 
 @dataclass(frozen=True)
@@ -14,7 +14,6 @@ class DirectChoice:
     paired: bool
     local_first: bool
     end_us: float
-    stream: bool = False
     columns: bool = False
 
 
@@ -27,7 +26,7 @@ def _faster(elapsed, selected, dynamic, legacy_margin=1.0):
 class DirectPolicy:
     """Fit files summarize dense trials only. No lookups by benchmark shape."""
 
-    def __init__(self, table, stream_table=None, column_table=None):
+    def __init__(self, table, column_table=None):
         with open(table, newline="") as f:
             rows = list(csv.DictReader(f))
         folds = [(int(r["k"]), int(r["excluded_hv"])) for r in rows]
@@ -49,22 +48,8 @@ class DirectPolicy:
                 raise ValueError("expected positive block and link costs")
             self.costs[k] = costs, delay
 
-        self.stream = None
-        if stream_table is not None:
-            with open(stream_table, newline="") as f:
-                rows = list(csv.DictReader(f))
-            if sorted(int(r["excluded_hv"]) for r in rows) != [32, 64, 96]:
-                raise ValueError("incomplete producer calibration")
-            costs, delay = self.costs[2]
-            if any(float(r["setup"]) != costs.setup or float(r["delay"]) != delay for r in rows):
-                raise ValueError("calibration belongs to a different handoff model")
-            folds = [StreamCost(**{k: float(r[k]) for k in StreamCost.__annotations__}) for r in rows]
-            self.stream = StreamCost(**{k: median(getattr(r, k) for r in folds) for k in vars(folds[0])})
-
         self.columns = None
         if column_table is not None:
-            if self.stream is None:
-                raise ValueError("column calibration requires both previous models")
             with open(column_table, newline="") as f:
                 rows = list(csv.DictReader(f))
             if sorted(int(r["excluded_hv"]) for r in rows) != [32, 64, 96]:
@@ -105,20 +90,12 @@ class DirectPolicy:
             selected = min(self.options(plan, heads, dynamic=True), key=lambda x: x.end_us)
         else:
             selected = self._resident(plan, heads)
-        if self.stream is not None:
-            costs, delay = self.costs[2]
+        if self.columns and all((s.stop - s.start) % 128 == 0 for p in plan.partitions for s in p.segments):
             ranks = plan.rank_to_pe
-            links = dict.fromkeys(zip(ranks, ranks[1:]), delay)
-            timing = project(plan, heads, costs, links, stream=self.stream, helpers=8 if dynamic else 4)
-            elapsed = max(timing.end_us)
-            if _faster(elapsed, selected, dynamic):
-                selected = DirectChoice(False, False, elapsed, stream=True)
-            # One worker prepares one head and consumes two half-width
-            # states. Each head owns a cache. Guard all ranks together.
-            if self.columns and all((s.stop - s.start) % 128 == 0 for p in plan.partitions for s in p.segments):
-                elapsed = max(project(plan, heads, self.columns, links, cache_tiles=160).end_us)
-                if _faster(elapsed, selected, dynamic, self.column_margin):
-                    return DirectChoice(False, False, elapsed, columns=True)
+            links = dict.fromkeys(zip(ranks, ranks[1:]), self.costs[2][1])
+            elapsed = max(project(plan, heads, self.columns, links, cache_tiles=160).end_us)
+            if _faster(elapsed, selected, dynamic, self.column_margin):
+                return DirectChoice(False, False, elapsed, columns=True)
         return selected
 
     def _resident(self, plan, heads):

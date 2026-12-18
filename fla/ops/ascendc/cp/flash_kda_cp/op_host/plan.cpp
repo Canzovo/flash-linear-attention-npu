@@ -16,9 +16,6 @@ constexpr int Helpers = 8;
 constexpr int MainTiles = 128;
 constexpr int SpareTiles = 32;
 constexpr int DirectTiles = MainTiles + SpareTiles;
-constexpr int StreamTiles = 64;
-constexpr int StreamDepth = 4;
-constexpr int StreamHeads = 8;
 constexpr int BankRows = 7232;
 
 // A3 E4a effective us, measured in the shared-head wave (not single-core
@@ -36,9 +33,6 @@ struct A3 {
     static constexpr double summary = 4.329141687406488;
     static constexpr double compose = 30.3741180697668;
     static constexpr double bank = 73.70136018189883;
-    // Median ratio of observed to modeled Stream/Direct runtimes at the
-    // reference split. This accounts for queue and producer handoffs.
-    static constexpr double streamScale = 1.04807606;
     // Uncovered part of a state shift. Summary sends two matrices.
     static constexpr double shift = 3.7342356565134294e-6;
 };
@@ -113,63 +107,43 @@ const Piece &Ordered(const Pieces &parts, int rank, int i, int route, bool local
 
 struct Progress {
     double end = 0;
-    double producer[2]{};
-    double released[StreamDepth]{};
-    int seq = 0;
     int cursor = 0;
     bool pending = false;
 };
 
 void DirectPiece(Progress &r, Progress *prev, int length, int heads, int route)
 {
-    const bool stream = route == FLASH_KDA_CP_STREAM;
     const bool pair = route == FLASH_KDA_CP_PAIRED;
     const bool columns = route == FLASH_KDA_CP_COLUMNS;
-    const int width = (stream ? StreamTiles : DirectTiles) * Chunk;
+    constexpr int width = DirectTiles * Chunk;
     const double lanes = route == FLASH_KDA_CP_DIRECT ? 1.0 : 2.0;
     for (int pos = 0; pos < length; pos += width) {
         const int span = std::min(width, length - pos);
         const int blocks = Tiles(span);
-        double ready = r.end;
-        const int slot = r.seq % StreamDepth;
-        if (stream) {
-            auto &producer = r.producer[slot % 2];
-            producer = std::max(producer, r.released[slot]) + lanes * A3::segment + blocks * A3::prepare;
-            if (pos == 0 && r.cursor != 0) r.end += lanes * A3::segment;
-            ready = producer;
-        } else {
-            double prepare = blocks * (columns ? A3::columnPrepare : pair ? A3::pairPrepare : A3::prepare);
-            if (pair) {
-                // The paired fit prices both heads at the quarter-tail reference.
-                // Correct the one head exposed at the shared helper join.
-                const int ref = (blocks / 8) * 2;
-                const int tail = SplitPrepare(span, heads, Workers, Helpers, PrepUse::Pair,
-                                              false, Chunk, SpareTiles).tail / Chunk;
-                prepare -= (tail - ref) * prepare / (2 * (blocks - ref));
-            }
-            r.end += lanes * A3::segment + prepare;
+        double prepare = blocks * (columns ? A3::columnPrepare : pair ? A3::pairPrepare : A3::prepare);
+        if (pair) {
+            // The paired fit prices both heads at the quarter-tail reference.
+            // Correct the one head exposed at the shared helper join.
+            const int ref = (blocks / 8) * 2;
+            const int tail = SplitPrepare(span, heads, Workers, Helpers, PrepUse::Pair,
+                                          false, Chunk, SpareTiles).tail / Chunk;
+            prepare -= (tail - ref) * prepare / (2 * (blocks - ref));
         }
+        r.end += lanes * A3::segment + prepare;
         if (pos == 0 && prev) {
             // A blocking send leases the sender through receiver acquisition.
             r.end = std::max(r.end, prev->end) + lanes * A3::handoff;
             prev->end = r.end;
             prev->pending = false;
         }
-        if (stream) {
-            r.end = std::max(ready, r.end) + blocks * A3::pairFinish;
-            r.released[slot] = r.end;
-            ++r.seq;
-        } else {
-            r.end += blocks * (columns ? A3::columnFinish : pair ? A3::pairFinish : A3::finish);
-        }
+        r.end += blocks * (columns ? A3::columnFinish : pair ? A3::pairFinish : A3::finish);
     }
 }
 
 double Direct(const Partition &p, int heads, int route, bool localFirst)
 {
     const int world = static_cast<int>(p.parts.size());
-    const int stride = route == FLASH_KDA_CP_STREAM ? StreamHeads :
-                       route == FLASH_KDA_CP_PAIRED ? 2 * Workers : Workers;
+    const int stride = route == FLASH_KDA_CP_PAIRED ? 2 * Workers : Workers;
     std::vector<Progress> clocks(world);
     for (int h = 0; h < heads; h += stride) {
         int left = 0;
@@ -278,7 +252,6 @@ bool SupportsPrimary(int route, int heads, int primary)
 {
     if (route == FLASH_KDA_CP_PAIRED) return primary == 24 || heads % (2 * primary) == 0;
     if (route == FLASH_KDA_CP_COLUMNS) return primary == 24 || (primary == Workers && heads % Workers == 0);
-    if (route == FLASH_KDA_CP_STREAM) return primary == Workers;
     return true;
 }
 
@@ -321,8 +294,7 @@ void Select(const Partition &p, const FlashKdaCpShape &shape, bool singleHost, P
         }
     };
     auto direct = [&](int route, bool local) {
-        const double scale = route == FLASH_KDA_CP_STREAM ? A3::streamScale : 1;
-        offer(route, local, scale * Direct(p, heads, route, local));
+        offer(route, local, Direct(p, heads, route, local));
     };
     if (singleHost) {
         direct(FLASH_KDA_CP_DIRECT, false);
@@ -331,7 +303,6 @@ void Select(const Partition &p, const FlashKdaCpShape &shape, bool singleHost, P
             direct(FLASH_KDA_CP_PAIRED, false);
             direct(FLASH_KDA_CP_PAIRED, true);
         }
-        direct(FLASH_KDA_CP_STREAM, false);
         if (p.columns) direct(FLASH_KDA_CP_COLUMNS, false);
     }
     offer(FLASH_KDA_CP_SCAN, false, Scan(p, heads, tokens));

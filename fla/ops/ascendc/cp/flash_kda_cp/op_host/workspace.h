@@ -8,7 +8,7 @@ constexpr size_t PrepBytes = KdaPrepare::Arch22::GroupBytes;
 constexpr size_t SeedOffset = ArenaGroups * sizeof(ScanGroup);
 constexpr size_t HelperOffset = SeedOffset + sizeof(Summary);
 constexpr size_t EyeOffset = HelperOffset + HELPERS * sizeof(PrepHelper);
-constexpr size_t TreeOffset = EyeOffset + STREAM_BYTES;
+constexpr size_t TreeOffset = EyeOffset + COLUMN_EYE_BYTES;
 constexpr size_t RoundUp(size_t n, size_t a) { return (n + a - 1) / a * a; }
 constexpr int Route(int scan) { return scan < 3 ? (1 << (scan - 1)) : 4; }
 struct SessionPlan {
@@ -85,14 +85,13 @@ size_t BindRegions(uint8_t* base, int primary, int main, int capacity, int helpe
 }
 
 // Called with the stream drained, after the CPU plan is known. A window
-// may contain two heads, two halves of a streamed head pair, or a main
-// segment and one concurrently live prefetch prefix.
+// may contain two heads or a main segment with a live prefetch prefix.
 extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int longest, int single,
                                 int summary, uint64_t* result)
 {
 #ifdef FLA_CP_MIX
     if ((primary != 16 && primary != 20 && primary != 24) || heads < primary ||
-        heads > 128 || heads % 8 || (scan == 5 && primary != 16) ||
+        heads > 128 || heads % 8 ||
         (scan == 6 && (primary == 20 || (primary == 16 && heads % 16))) ||
         (scan == 4 && primary != 24 && heads % (2 * primary))) return -1;
     const int configured = ArenaGroups - primary;
@@ -100,7 +99,7 @@ extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int
     if (primary != TEST_GROUPS || (heads != 32 && heads != 64 && heads != 96)) return -1;
     const int configured = HELPERS;
 #endif
-    if (!arena || scan < 1 || scan > 6 || !(session.mask & Route(scan)) || !result ||
+    if (!arena || scan < 1 || scan == 5 || scan > 6 || !(session.mask & Route(scan)) || !result ||
         tokens < 1 || tokens > 16384 ||
         longest < 1 || longest > tokens || (single != (tokens == longest))) return -1;
     int tiles = (longest + FlashKdaCp::BT - 1) / FlashKdaCp::BT;
@@ -110,9 +109,6 @@ extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int
     if (scan == 4) {
         if (longest % (2 * FlashKdaCp::BT) || 2 * tiles > DIRECT_TOKENS / FlashKdaCp::BT) return -1;
         capacity = 2 * tiles;
-    } else if (scan == 5) {
-        capacity = 64 + (tiles < 64 ? tiles : 64);
-        helpers = 0;
     } else if (scan >= 3) {
         if (capacity > DIRECT_TOKENS / FlashKdaCp::BT) capacity = DIRECT_TOKENS / FlashKdaCp::BT;
     } else if (tiles > CACHE_TILES) {

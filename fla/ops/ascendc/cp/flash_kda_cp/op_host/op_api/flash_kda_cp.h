@@ -28,7 +28,7 @@ typedef enum {
     FLASH_KDA_CP_SCAN = 1,
     FLASH_KDA_CP_DIRECT = 3,
     FLASH_KDA_CP_PAIRED = 4,
-    FLASH_KDA_CP_STREAM = 5,
+    // Value 5 is retired. Keep the remaining route IDs stable.
     FLASH_KDA_CP_COLUMNS = 6
 } FlashKdaCpRoute;
 

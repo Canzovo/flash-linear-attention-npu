@@ -85,7 +85,7 @@ int FlashKdaCpPrepare(const FlashKdaCpShape *shape, FlashKdaCpInfo *info)
     if (rc) return rc;
     session.heads = shape->heads;
     session.route = plan.route;
-    *info = {plan.route, plan.localFirst, plan.route == FLASH_KDA_CP_STREAM ? 20 : 24,
+    *info = {plan.route, plan.localFirst, 24,
              static_cast<int32_t>(sizes[5]), sizes[0], sizes[1]};
     return 0;
 }

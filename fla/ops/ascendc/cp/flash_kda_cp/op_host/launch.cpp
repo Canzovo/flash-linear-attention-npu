@@ -18,13 +18,13 @@ constexpr size_t BYTES_PER_GROUP = TEST_SCAN ? sizeof(ScanGroup) +
 static_assert(TEST_GROUPS > 0 && TEST_GROUPS <= MAX_GROUPS);
 constexpr int HELPERS = TEST_PREP_HELPERS;
 static_assert(HELPERS == 0 || ((HELPERS == 4 || HELPERS == 8) && TEST_SCAN != 0 && TEST_GROUPS == HELPERS * FANOUT));
-#ifdef FLA_CP_STREAM
-constexpr size_t STREAM_BYTES = FlashKdaCp::BT * FlashKdaCp::BT * sizeof(uint16_t);
+#ifdef FLA_CP_COLUMNS
+constexpr size_t COLUMN_EYE_BYTES = FlashKdaCp::BT * FlashKdaCp::BT * sizeof(uint16_t);
 #else
-constexpr size_t STREAM_BYTES = 0;
+constexpr size_t COLUMN_EYE_BYTES = 0;
 #endif
 #ifndef FLA_CP_DYNAMIC
-constexpr size_t ALLOCATION = STREAM_BYTES + TEST_GROUPS * BYTES_PER_GROUP + HELPERS * sizeof(PrepHelper) +
+constexpr size_t ALLOCATION = COLUMN_EYE_BYTES + TEST_GROUPS * BYTES_PER_GROUP + HELPERS * sizeof(PrepHelper) +
                               (TEST_SCAN ? sizeof(Summary) : 0);
 static_assert(ALLOCATION < HEAP_BYTES);
 #endif
@@ -67,13 +67,6 @@ extern "C" int kda_whole_cut()
 extern "C" int kda_pair_tiles()
 {
     return DIRECT_TOKENS / FlashKdaCp::BT;
-}
-#endif
-
-#ifdef FLA_CP_STREAM
-extern "C" int kda_stream_tiles()
-{
-    return 64;
 }
 #endif
 
@@ -135,7 +128,7 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
         }
         auto* seed = reinterpret_cast<Summary*>(arena + ArenaGroups * sizeof(ScanGroup));
         rc = aclrtMemcpy(seed->a, sizeof(eye), eye, sizeof(eye), ACL_MEMCPY_HOST_TO_DEVICE);
-#ifdef FLA_CP_STREAM
+#ifdef FLA_CP_COLUMNS
         if (!rc) {
             constexpr int rows = FlashKdaCp::BT;
             uint16_t identity[rows * rows] = {};
@@ -145,9 +138,9 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
 #ifdef FLA_CP_DYNAMIC
             constexpr auto eyeOffset = EyeOffset;
 #else
-            constexpr auto eyeOffset = ALLOCATION - STREAM_BYTES;
+            constexpr auto eyeOffset = ALLOCATION - COLUMN_EYE_BYTES;
 #endif
-            rc = aclrtMemcpy(arena + eyeOffset, STREAM_BYTES, identity, STREAM_BYTES,
+            rc = aclrtMemcpy(arena + eyeOffset, COLUMN_EYE_BYTES, identity, COLUMN_EYE_BYTES,
                              ACL_MEMCPY_HOST_TO_DEVICE);
         }
 #endif
@@ -202,13 +195,6 @@ static int LaunchMix(aclrtStream stream, uint32_t gate, uint32_t scan,
             return 0;
         }
     }
-    if constexpr (Primary == 16) {
-        if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_STREAM, aux)) {
-            KdaCpStream<TEST_GATE><<<4 * 5, nullptr, stream>>>(
-                ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch++);
-            return 0;
-        }
-    }
     return -1;
 }
 #endif
@@ -222,7 +208,7 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
 #endif
     if (!arena || !stream || !q || !k || !v || !g || !beta || !aLog || !out || !meta ||
         heads <= 0 || heads > 128 || nextEpoch > 0xffffff || gate > 2 ||
-        scan > 6) {
+        scan == 5 || scan > 6) {
         return -1;
     }
 #ifdef FLA_CP_MIX
@@ -237,18 +223,6 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
             return -1;
         }
         KdaCpColumns<TEST_GATE><<<TEST_GROUPS + HELPERS, nullptr, stream>>>(
-            ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch++);
-        return 0;
-    }
-#endif
-#ifdef FLA_CP_STREAM
-    if (scan == 5 && gate == TEST_GATE && (heads == 32 || heads == 64 || heads == 96)) {
-        const auto key = GET_TPL_TILING_KEY(gate, scan, HELPERS);
-        if (key != GET_TPL_TILING_KEY(TEST_GATE, 5, HELPERS)) {
-            return -1;
-        }
-        // Four independent teams of four producers and one consumer.
-        KdaCpStream<TEST_GATE><<<4 * 5, nullptr, stream>>>(
             ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch++);
         return 0;
     }

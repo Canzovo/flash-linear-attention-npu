@@ -50,7 +50,6 @@ class Operator:
         self.last_send_first = info.route != 1
         self.last_local = bool(info.local)
         self.last_pair = info.route == 4
-        self.last_stream = info.route == 5
         self.last_columns = info.route == 6
         self.allocation = dict(local_bytes=info.local_bytes, symmetric_bytes=info.symmetric_bytes,
                                helpers=info.helpers, groups=info.groups)

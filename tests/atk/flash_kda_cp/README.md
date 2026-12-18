@@ -4,11 +4,10 @@
 
 ## 单机自适应对照
 
-在共享构建的单机连续分区上，使用 `paired.py` 的 `--native --cut 0 --send-first` 和实际的 `--hosts-by-pe`。将下列四个参数传给所有 Rank，表文件相对于脚本目录。前三项建立直接递推对照，第四项启用 C3 比较。保持原调用可以复测对照。
+在共享构建的单机连续分区上，使用 `paired.py` 的 `--native --cut 0 --send-first` 和实际的 `--hosts-by-pe`。将下列三个参数传给所有 Rank，表文件相对于脚本目录。前两项建立直接递推对照，第三项启用 C3 比较。保持原调用可以复测对照。
 
 ```text
 --direct-table calibration/a3_direct.csv
---stream-table calibration/a3_stream.csv
 --column-table calibration/a3_columns.csv
 --scan-comparison calibration/a3_scan.csv
 ```
@@ -17,7 +16,7 @@
 
 ### A3 单机按工作量分配准备任务
 
-测试共享桥时同时设置 `TEST_CP_FAMILY=1`、`TEST_CP_PAIR=1`、`TEST_CP_STREAM=1`、`TEST_CP_COLUMNS=1`。保留 16 个主组、128 块主缓存、流水级 2 和原有重叠选项。选择 `TEST_PREP_HELPERS=8` 启用按任务量计算的分工。设备至少需要 24 个 Cube 核和 48 个 Vector 核，桥接库在初始化前检查。所有 Rank 使用相同构建，重新启动进程。原四组对照保持 `TEST_PREP_HELPERS=4`。
+测试共享桥时同时设置 `TEST_CP_FAMILY=1`、`TEST_CP_PAIR=1`、`TEST_CP_COLUMNS=1`。保留 16 个主组、128 块主缓存、流水级 2 和原有重叠选项。选择 `TEST_PREP_HELPERS=8` 启用按任务量计算的分工。设备至少需要 24 个 Cube 核和 48 个 Vector 核，桥接库在初始化前检查。所有 Rank 使用相同构建，重新启动进程。原四组对照保持 `TEST_PREP_HELPERS=4`。
 
 主测试按每卡 2K、4K、8K，G0 和 G3 分表。16K 单列回归。每次先记录首轮，热轮逐次在各自路径上取最慢 Rank，按形状取中位数。Kernel 加速比等于同批三段式含 CP 任务总耗时除以融合任务耗时。同步区间和设备任务分开统计。分工实现和约束见[设计](../../../fla/ops/ascendc/cp/flash_kda_cp/docs/design.md)。
 

@@ -56,7 +56,7 @@ case "${TEST_CP_BF16_SUMMARY:-0}" in
     *) exit 2 ;;
 esac
 if [[ "${TEST_CP_DYNAMIC:-0}" == 1 ]]; then
-    [[ "$family" == 1 && "$helpers" == 8 && "${TEST_CP_STREAM:-0}" == 1 ]] || exit 2
+    [[ "$family" == 1 && "$helpers" == 8 ]] || exit 2
     compile+=(-DFLA_CP_DYNAMIC)
 fi
 # Isolated benchmark variants. Keep all default and non-CP builds unchanged.
@@ -80,12 +80,6 @@ case "${TEST_CP_PAIR:-0}" in
        compile+=(-DFLA_CP_PAIR) ;;
     *) exit 2 ;;
 esac
-case "${TEST_CP_STREAM:-0}" in
-    0) ;;
-    1) [[ "${TEST_CP_PAIR:-0}" == 1 ]] || exit 2
-       compile+=(-DFLA_CP_STREAM) ;;
-    *) exit 2 ;;
-esac
 link=()
 target=$name
 source_file="$here/$name.cpp"
@@ -97,7 +91,7 @@ if [[ $name == bridge ]]; then
 fi
 case "${TEST_CP_COLUMNS:-0}" in
     0) ;;
-    1) [[ ${TEST_CP_STREAM:-0} == 1 ]] || exit 2
+    1) [[ ${TEST_CP_PAIR:-0} == 1 ]] || exit 2
        compile+=(-DFLA_CP_COLUMNS) ;;
     *) exit 2 ;;
 esac

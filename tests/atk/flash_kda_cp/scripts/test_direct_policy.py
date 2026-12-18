@@ -7,7 +7,7 @@ import pytest
 
 from _kda_cp_plan import build_plan
 from direct_policy import DirectChoice, DirectPolicy, ScanComparison
-from direct_wave import StreamCost, WaveCost, pair_eligible, project
+from direct_wave import WaveCost, pair_eligible, project
 from schedule import project_scan
 from suite_report import strategy
 
@@ -97,65 +97,7 @@ def test_frozen_table_matches_median_of_folds():
     assert policy.costs[2][0].finish == pytest.approx(3.3771491964843805)
 
 
-@pytest.mark.parametrize("tokens", [1, 63, 64])
-def test_stream_first_receive_overlaps_prepare(tokens):
-    plan = build_plan((0, 2 * tokens), (1, 0), hosts_by_pe=(0, 0))
-    timing = project(plan, 32, WaveCost(0, 0, 1, 1, 0), {(1, 0): 1}, stream=StreamCost(0, 3, 0, 2))
-    # Both ranks prepare until 3. Rank zero finishes at 5, then hands
-    # off at 6, 9, 12 and 15. The receiver needs two more units.
-    assert timing.first_wait_us == (0, 3)
-    assert timing.wait_us == (0, 6)
-    assert timing.end_us == (15, 17)
-
-
-def test_four_slot_reuse_preserves_both_rank_orders():
-    costs = WaveCost(0, 0, 1, 1, 0)
-    for ranks in ((0, 1), (1, 0)):
-        plan = build_plan((0, 32768), ranks, hosts_by_pe=(0, 0))
-        timing = project(plan, 32, costs, {ranks: 1}, stream=StreamCost(0, 3, 0, 2))
-        # Four 64-block windows per wave. The first producer takes 192,
-        # then the consumer runs for 512 per wave, plus one per handoff.
-        assert timing.end_us == (2244, 2756)
-        assert timing.first_wait_us == (0, 513)
-        assert timing.slow_rank == 1
-
-
-def test_stream_calibration_can_be_omitted():
-    parent = Path(__file__).with_name("calibration")
-    old = DirectPolicy(parent / "a3_direct.csv")
-    new = DirectPolicy(parent / "a3_direct.csv", parent / "a3_stream.csv")
-    assert new.stream == StreamCost(34.75, 4.940625, 2.0, 3.3421875)
-    for n in (4096, 4097, 16384):
-        plan = build_plan((0, 2 * n), (1, 0), hosts_by_pe=(0, 0))
-        original = old.choose(plan, 32)
-        selected = new.choose(plan, 32)
-        assert not original.stream
-        if n < 16384:
-            assert selected == original
-        else:
-            assert selected.stream and not selected.paired and not selected.local_first
-            assert selected.end_us <= 0.95 * original.end_us
-
-
-@pytest.mark.parametrize("key,bad", [
-    ("delay", 1), ("setup", 2), ("excluded_hv", 64), ("prepare_block", 0),
-    ("finish_block", float("nan")), ("prepare_setup", -1), ("finish_setup", float("inf")),
-])
-def test_invalid_producer_calibration(tmp_path, key, bad):
-    make_policy(tmp_path)
-    table = tmp_path / "stream.csv"
-    with table.open("w", newline="") as f:
-        rows = [dict(excluded_hv=h, delay=2, setup=0, prepare_setup=2, prepare_block=3,
-                     finish_setup=0, finish_block=1) for h in (32, 64, 96)]
-        rows[0][key] = bad
-        writer = csv.DictWriter(f, list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
-    with pytest.raises(ValueError):
-        DirectPolicy(tmp_path / "fit.csv", table)
-
-
-def test_stream_strategy_is_exclusive():
+def test_archived_stream_strategy_is_exclusive():
     row = dict(scan=3, cut=0, send_first=True, stream_heads=True)
     assert strategy(row) == "C1-0/4-send-first-stream"
     for change in (dict(pair_heads=True), dict(local_first=True), dict(cut=1), dict(scan=2),
@@ -168,8 +110,8 @@ def test_stream_strategy_is_exclusive():
 @pytest.mark.parametrize("cp", [2, 4, 8])
 def test_column_choice_is_global_and_preserves_unaligned_segments(cp, heads):
     parent = Path(__file__).with_name("calibration")
-    previous = DirectPolicy(parent / "a3_direct.csv", parent / "a3_stream.csv")
-    current = DirectPolicy(parent / "a3_direct.csv", parent / "a3_stream.csv", parent / "a3_columns.csv")
+    previous = DirectPolicy(parent / "a3_direct.csv")
+    current = DirectPolicy(parent / "a3_direct.csv", parent / "a3_columns.csv")
     for tokens in (2048, 3072, 4096, 5120, 5248, 8192, 10240, 10368, 16384):
         for edges in ((0, tokens * cp), (0, 37, cp * tokens - 43, cp * tokens)):
             decisions = []
@@ -180,7 +122,7 @@ def test_column_choice_is_global_and_preserves_unaligned_segments(cp, heads):
                 decisions.append(new)
                 if new.columns:
                     assert len(edges) == 2
-                    assert not (new.paired or new.stream or new.local_first)
+                    assert not (new.paired or new.local_first)
                     assert new.end_us * current.column_margin <= 0.95 * old.end_us
                 else:
                     assert new == old
@@ -202,9 +144,7 @@ def test_invalid_column_calibration(tmp_path, field, bad):
         writer.writeheader()
         writer.writerows(rows)
     with pytest.raises(ValueError):
-        DirectPolicy(parent / "a3_direct.csv", parent / "a3_stream.csv", table)
-    with pytest.raises(ValueError):
-        DirectPolicy(parent / "a3_direct.csv", None, parent / "a3_columns.csv")
+        DirectPolicy(parent / "a3_direct.csv", table)
 
 
 def test_column_strategy_is_exclusive():
@@ -222,7 +162,7 @@ def test_column_strategy_is_exclusive():
 def test_one_host_scan_routing(cp, heads, table):
     parent = Path(__file__).with_name("calibration")
     compare = ScanComparison(parent / table)
-    policy = DirectPolicy(parent / "a3_direct.csv", parent / "a3_stream.csv", parent / "a3_columns.csv")
+    policy = DirectPolicy(parent / "a3_direct.csv", parent / "a3_columns.csv")
     for n in (2048, 4096, 8192, 16384):
         total = n * cp
         for edges in ((0, total), (0, total // 16, 3 * total // 16, 13 * total // 16, total)):
@@ -264,22 +204,6 @@ def test_invalid_scan_calibration(tmp_path, field, bad):
         ScanComparison(path)
 
 
-def test_stream_segment_cost_only_on_descriptor_change():
-    cost = WaveCost(0, 5, 1, 1, 0)
-    stream = StreamCost(0, 1, 0, 4)
-
-    def elapsed(edges, helpers):
-        plan = build_plan(edges, (1, 0), hosts_by_pe=(0, 0))
-        return project(plan, 32, cost, {}, stream=stream, helpers=helpers).end_us
-
-    # Same total length. Each rank either has a single two-window
-    # sequence or two independent sequences and one restart per wave.
-    whole = (0, 8192, 16384)
-    split = (0, 4096, 8192, 12288, 16384)
-    assert elapsed(whole, 8) == elapsed(whole, 4)
-    assert elapsed(split, 8) == tuple(x + 4 * cost.segment for x in elapsed(split, 4))
-
-
 def test_paired_prices_only_additional_helper_tiles():
     cost = WaveCost(0, 0, 12, 1, 0)
 
@@ -313,7 +237,7 @@ def test_paired_prices_only_additional_helper_tiles():
 ])
 def test_dynamic_g0_paired_measurements(cp, heads, tokens, packed, winner):
     parent = Path(__file__).with_name("calibration")
-    policy = DirectPolicy(parent / "a3_direct.csv", parent / "a3_stream.csv", parent / "a3_columns.csv")
+    policy = DirectPolicy(parent / "a3_direct.csv", parent / "a3_columns.csv")
     scan = ScanComparison(parent / "a3_scan_e4a.csv")
     total = cp * tokens
     edges = (0, total // 16, 3 * total // 16, 13 * total // 16, total) if packed else (0, total)
@@ -323,6 +247,6 @@ def test_dynamic_g0_paired_measurements(cp, heads, tokens, packed, winner):
         if scan.use_scan(plan, heads, choice, dynamic=True):
             assert winner == "scan"
         else:
-            flags = ("paired", "local_first", "stream", "columns")
+            flags = ("paired", "local_first", "columns")
             active = [flag.split("_")[0] for flag in flags if getattr(choice, flag)]
             assert "_".join(active) == winner

@@ -64,7 +64,7 @@ extern "C" int compute(int size, int rank, int *pe, int *nodes, int heads, int t
 @pytest.fixture(scope="module")
 def reference():
     # The previous Python policy and calibration are a test oracle only.
-    policy = DirectPolicy(CAL / "a3_direct.csv", CAL / "a3_stream.csv", CAL / "a3_columns.csv")
+    policy = DirectPolicy(CAL / "a3_direct.csv", CAL / "a3_columns.csv")
     scan = ScanComparison(CAL / "a3_scan_e4a.csv")
 
     def select(plan, heads, nodes, tokens):
@@ -79,10 +79,7 @@ def reference():
         if len(set(nodes)) == 1:
             for route in policy.options(plan, heads, dynamic=True):
                 offer(4 if route.paired else 3, route.local_first, route.end_us)
-            cost, delay = policy.costs[2]
-            links = dict.fromkeys(zip(ranks, ranks[1:]), delay)
-            streamed = project(plan, heads, cost, links, stream=policy.stream, helpers=8)
-            offer(5, False, 1.04807606 * max(streamed.end_us))
+            links = dict.fromkeys(zip(ranks, ranks[1:]), policy.costs[2][1])
             if all((seg.stop - seg.start) % 128 == 0 for p in plan.partitions for seg in p.segments):
                 offer(6, False, max(project(plan, heads, policy.columns, links, cache_tiles=160).end_us))
 
@@ -131,7 +128,7 @@ def test_permuted_pe_partial_chunks(planner, nodes):
     chosen = set()
     for rank in range(3):
         mode, local, _, _, data = planner(pe, nodes, 32, 1025, edges, rank)
-        assert mode in ((1,) if len(set(nodes)) > 1 else (1, 3, 5))
+        assert mode in ((1,) if len(set(nodes)) > 1 else (1, 3))
         assert data == descriptor(plan, rank, 32, 1025, mode, local)
         chosen.add((mode, local))
     assert len(chosen) == 1
@@ -160,7 +157,7 @@ def relative_costs(cp, heads, tokens, mode):
         (20, 0.150231260399, 0.81372222337, -0.006975316017, 0.083725709136),
         (24, 0.287935410862, 0.906756196747, -0.002978632104, -2.54372585515),
     ):
-        if mode == 5 or (main == 20 and (mode == 6 or (pair and heads % 40))):
+        if main == 20 and (mode == 6 or (pair and heads % 40)):
             continue
         change = math.ceil(heads / (width * main)) / math.ceil(heads / (width * 16)) - 1
         costs[main] = bias + wave * change + depth * math.log2(cp) + block * 64 / tokens
@@ -189,8 +186,7 @@ def test_mix_waves(planner, heads):
                 assert main == 24 or heads % (2 * main) == 0
             if mode == 6:
                 assert main == 24 or (main == 16 and heads % 16 == 0)
-            if mode == 5:
-                assert main == 16
+            assert mode in (1, 3, 4, 6)
             if cp > 16:
                 assert mode == 1
             if mode in (4, 6):
@@ -208,7 +204,7 @@ def test_mix_waves(planner, heads):
     (2, 96, 2048, 4, 24),   # three waves become two
     (8, 96, 2048, 6, 24),   # short Columns retains the wave-count advantage
     (8, 96, 8192, 6, 16),   # longer Columns benefits from assisted Prepare
-    (2, 56, 2048, 3, 20),   # direct after calibrating Stream handoffs
+    (2, 56, 2048, 3, 20),   # partial five-worker team
     (2, 40, 2048, 4, 20),   # a complete assisted pair wave
     (4, 64, 2048, 4, 16),
     (16, 96, 2048, 1, 24),  # compare actual relative costs across algorithms
@@ -231,3 +227,16 @@ def test_multi_host_scan_links(planner, pe, ends):
         mode, local, _, _, data = planner(pe, hosts, 32, n, edges, rank)
         assert (mode, local) == (1, False)
         assert data == descriptor(plan, rank, 32, n, mode, local)
+
+
+@pytest.mark.parametrize("cp,heads,tokens,packed,expected", [
+    (2, 48, 5120, True, (4, False, 24)),
+    (2, 48, 6144, False, (6, False, 16)),
+    (4, 128, 5120, True, (4, True, 16)),
+    (2, 128, 6144, False, (6, False, 16)),
+])
+def test_intermediate_lengths(planner, cp, heads, tokens, packed, expected):
+    total = cp * tokens
+    edges = [0, total // 16, 3 * total // 16, 13 * total // 16, total] if packed else [0, total]
+    for rank in range(cp):
+        assert planner(list(range(cp)), [0] * cp, heads, tokens, edges, rank)[:3] == expected
