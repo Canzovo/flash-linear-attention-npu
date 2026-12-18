@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
 #pragma once
+#include "prepare_policy.h"
 
 #ifndef FLA_CP_HOST_DEVICE
 #define FLA_CP_HOST_DEVICE
@@ -39,32 +40,41 @@ constexpr int Summary = Max(4 * H, 2 * State * 2); // read and write A,B
 constexpr int Compose = Max(2 * H * D, (4 + 2) * State);
 } // namespace TileWork
 
+// One job covers a pair of chunks. A helper produces the suffix
+// serially for all owners in its fan. The producer loads cross at
+// jobs/(fan+1). At a tie release the main group earlier, unless doing
+// so would introduce the first handshake for this window.
+FLA_CP_HOST_DEVICE inline int BalancedSuffix(int jobs, int fan, PrepPolicy mode)
+{
+    if (mode == PrepPolicy::None || jobs < 2 || fan <= 0) return 0;
+    const int lo = jobs / (fan + 1);
+    const int hi = (jobs + fan) / (fan + 1);
+    if (mode == PrepPolicy::Floor) return lo;
+    if (mode == PrepPolicy::Ceil) return hi;
+    const int main = jobs - lo;
+    const int helper = hi * fan;
+    return helper < main || (helper == main && lo) ? hi : lo;
+}
+
 FLA_CP_HOST_DEVICE inline PrepSplit SplitPrepare(int len, int heads, int workers, int helpers, PrepUse use,
-                                                bool bank, int chunk, int spareTiles)
+                                                bool bank, int chunk, int spareTiles,
+                                                PrepPolicy mode = PrepPolicy::Mixed)
 {
     const int unit = 2 * chunk;
     if (len % unit || len < 2 * unit || !helpers || !workers) return {0, 0};
     const int jobs = len / unit;
-    const int perWave = use == PrepUse::Pair ? 2 * workers : workers;
-    const int waves = (heads + perWave - 1) / perWave;
-    const int active = heads < workers ? heads : workers;
-    const int fan = (active + helpers - 1) / helpers;
-    const int prep = use == PrepUse::Pair ? 2 * TileWork::Prepare : TileWork::Prepare;
-    const int consume = use == PrepUse::Summary ? TileWork::Summary : (use == PrepUse::Entry ? 0 :
-                        (use == PrepUse::Pair ? TileWork::Pair :
-                         (use == PrepUse::Columns ? TileWork::Columns : TileWork::Direct)));
-    // Count two chunks per job. Summary fetches one chunk before the join.
-    const int budget = 2 * jobs * (prep + consume) - (use == PrepUse::Summary ? consume : 0);
-    const int denom = 2 * (prep + consume + fan * prep);
-    int suffix = budget / denom;
+    // The last partial wave uses the same split as its predecessor.
+    // Both producer and consumer must address the same prefetch bank.
+    const int fan = (workers + helpers - 1) / helpers;
+    const int suffix = BalancedSuffix(jobs, fan, mode);
     int front = 0;
-    if (bank && waves > 1 && suffix > 0) {
-        const int available = jobs * TileWork::Direct + suffix * consume;
-        const int capacity = available / (fan * prep);
-        front = capacity < spareTiles / 2 ? capacity : spareTiles / 2;
-        if (front > jobs - suffix - 1) front = jobs - suffix - 1;
-        suffix = (budget - 2 * prep * front * (waves - 1) / waves) / denom;
-        if (suffix <= 0) return {0, 0};
+    if (bank && heads > workers && suffix && (use == PrepUse::Summary || use == PrepUse::Entry)) {
+        const int spare = jobs - suffix - fan * suffix;
+        if (spare > 0) {
+            const int capacity = spare / fan;
+            front = capacity < spareTiles / 2 ? capacity : spareTiles / 2;
+            if (front > jobs - suffix - 1) front = jobs - suffix - 1;
+        }
     }
     return {suffix * unit, front * unit};
 }

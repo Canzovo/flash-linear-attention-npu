@@ -2,6 +2,7 @@
 #pragma once
 
 #include "op_api/flash_kda_cp.h"
+#include "../op_kernel/prepare_policy.h"
 
 namespace FlashKdaCp::Host {
 constexpr int MaxRanks = 128;
@@ -17,6 +18,7 @@ struct Plan {
     int32_t words;
     int32_t meta[MaxWords];
     int32_t primary;
+    PrepPolicy split = PrepPolicy::None;
 };
 
 bool ValidTopology(const FlashKdaCpTopology &topology, bool &singleHost);

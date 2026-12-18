@@ -1713,19 +1713,19 @@ __aicore__ inline void RunCut(__gm__ ScanGroup& group, __gm__ Summary& seed, con
 // independent and never alias an active summary or partial-tile output.
 // The worker and helper use the same integer tile budget as the Host.
 __host__ __aicore__ inline PrepSplit PlanPrepare(int len, int heads, int workers, int helpers, PrepUse use,
-                                                 bool bank = false)
+                                                 bool bank = false, PrepPolicy policy = PrepPolicy::Mixed)
 {
     return SplitPrepare(len, heads, workers, helpers, use, bank, BT,
-                        TileCache<CACHE_TILES>::Capacity - CACHE_TILES);
+                        TileCache<CACHE_TILES>::Capacity - CACHE_TILES, policy);
 }
 
-template<int Primary = TEST_GROUPS, int Aux = TEST_PREP_HELPERS>
+template<int Primary = TEST_GROUPS, int Aux = TEST_PREP_HELPERS, PrepPolicy Policy = PrepPolicy::Mixed>
 __aicore__ inline int LocalTail(int len, bool direct, int heads, PrepUse mode = PrepUse::Direct)
 {
     if (len > (direct ? DIRECT_TOKENS : CACHE_TILES * BT) || len % (2 * BT)) return 0;
     if constexpr (Aux == 0) return 0;
     if constexpr (Aux == 8 || Primary == 20) {
-        return PlanPrepare(len, heads, Primary, Aux, mode).tail;
+        return PlanPrepare(len, heads, Primary, Aux, mode, false, Policy).tail;
     }
     return len / (8 * BT) * (2 * BT);
 }
@@ -1849,7 +1849,7 @@ struct ColumnJoin {
     }
 };
 
-template<uint32_t Gate, int Primary = TEST_GROUPS>
+template<uint32_t Gate, int Primary = TEST_GROUPS, PrepPolicy Policy = PrepPolicy::Mixed>
 __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k,
                                           GM_ADDR v, GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog,
                                           GM_ADDR output, GM_ADDR meta, int epoch)
@@ -1891,7 +1891,7 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
             Segment part{vpart.start, vpart.stop, vpart.from, vpart.to, vpart.part};
             for (int pos = part.start; pos < part.stop; pos += window * BT, ++seq) {
                 const int live = part.stop - pos < window * BT ? part.stop - pos : window * BT;
-                const int tail = assisted ? LocalTail(live, true, heads, PrepUse::Columns) : 0;
+                const int tail = assisted ? LocalTail<Primary, TEST_PREP_HELPERS, Policy>(live, true, heads, PrepUse::Columns) : 0;
                 const int front = live - tail;
                 if (assist) {
                     if (!tail) continue;
@@ -2045,7 +2045,7 @@ __aicore__ inline void PrepareSuffix(__gm__ ScanGroup* workers, __gm__ PrepHelpe
 // One local ready/done handshake per eligible segment. A peer cannot
 // advance twice without the other peer observing the intermediate sign.
 // The independent remote H channel always uses the positive head ticket.
-template<uint32_t Gate, int Primary, int Helpers, int Fan>
+template<uint32_t Gate, int Primary, int Helpers, int Fan, PrepPolicy Policy = PrepPolicy::Mixed>
 __aicore__ inline void AssistParts(__gm__ ScanGroup* workers, __gm__ PrepHelper& helper,
                                     const Inputs& inputs, int base, int groups, int epoch,
                                     const __gm__ View& view, const __gm__ int32_t* cuts)
@@ -2059,7 +2059,7 @@ __aicore__ inline void AssistParts(__gm__ ScanGroup* workers, __gm__ PrepHelper&
             const int width = direct ? DIRECT_TOKENS : part.stop - part.start;
             for (int pos = part.start; pos < part.stop; pos += width) {
                 const int len = part.stop - pos < width ? part.stop - pos : width;
-                const int suffix = LocalTail<Primary, Helpers>(len, direct, heads);
+                const int suffix = LocalTail<Primary, Helpers, Policy>(len, direct, heads);
                 if (!suffix) {
                     continue;
                 }
@@ -2119,7 +2119,7 @@ __aicore__ inline void PreparePrefix(__gm__ ScanGroup& group, __gm__ PrepHelper&
     }
 }
 
-template<uint32_t Gate, int TreeGroups = 0, bool Cut = false, int Helpers = 0, bool Pair = false, int Primary = TEST_GROUPS>
+template<uint32_t Gate, int TreeGroups = 0, bool Cut = false, int Helpers = 0, bool Pair = false, int Primary = TEST_GROUPS, PrepPolicy Policy = PrepPolicy::Mixed>
 __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k,
                                    GM_ADDR v, GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output,
                                    GM_ADDR meta, int epoch, int groups)
@@ -2174,7 +2174,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                     for (int pos = v.start; pos < v.stop; pos += width) {
                         const int span = v.stop - pos < width ? v.stop - pos : width;
                         const bool last = pos + span == v.stop;
-                        const int tail = LocalTail<Primary, Helpers>(span, true, heads, PrepUse::Pair), front = span - tail;
+                        const int tail = LocalTail<Primary, Helpers, Policy>(span, true, heads, PrepUse::Pair), front = span - tail;
                         if (assist) {
                             if (!tail) continue;
                             for (int side = 0; side < 2; ++side) {
@@ -2241,7 +2241,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
         static_assert(Helpers * Fan == Primary);
         if (groups == Primary && view.segments == 1 && view.parts[0].start == 0 &&
             view.parts[0].stop == n && n <= CACHE_TILES * BT && n % (2 * BT) == 0) {
-            suffix = Cut ? LocalTail<Primary, Helpers>(n, true, heads) : n / (2 * BT * 4) * (2 * BT);
+            suffix = Cut ? LocalTail<Primary, Helpers, Policy>(n, true, heads) : n / (2 * BT * 4) * (2 * BT);
             if constexpr (OVERLAP_SCAN) {
                 front = Cut ? 0 : n * 3 / (2 * BT * 16) * (2 * BT);
             } else {
@@ -2250,7 +2250,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             if constexpr (!Cut && (Helpers == 8 || Primary == 20) && OVERLAP_SCAN) {
                 const bool summary = TreeGroups || view.parts[0].to >= 0;
                 const auto split = PlanPrepare(n, heads, groups, Helpers,
-                                               summary ? PrepUse::Summary : PrepUse::Entry, true);
+                                               summary ? PrepUse::Summary : PrepUse::Entry, true, Policy);
                 suffix = split.tail;
                 front = split.front;
             }
@@ -2278,7 +2278,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                 if constexpr ((Helpers == 8 || Primary == 20)) {
                     const bool summary = TreeGroups || view.parts[0].to >= 0;
                     suffix = PlanPrepare(extent, heads, groups, Helpers,
-                                         summary ? PrepUse::Summary : PrepUse::Entry).tail;
+                                         summary ? PrepUse::Summary : PrepUse::Entry, false, Policy).tail;
                 } else {
                     suffix = 48 * BT;
                 }
@@ -2288,7 +2288,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
         if (worker >= groups) {
             if (splitParts) {
                 const int index = worker - groups;
-                AssistParts<Gate, Primary, Helpers, Fan>(workers, helpers[index], inputs, index * Fan, groups, epoch, view,
+                AssistParts<Gate, Primary, Helpers, Fan, Policy>(workers, helpers[index], inputs, index * Fan, groups, epoch, view,
                                   reinterpret_cast<__gm__ int32_t*>(meta + sizeof(View)));
             } else if (suffix) {
                 const int index = worker - groups;
@@ -2313,7 +2313,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                 const int width = direct ? DIRECT_TOKENS : len;
                 for (int pos = seg.start; pos < seg.stop; pos += width) {
                     const int span = seg.stop - pos < width ? seg.stop - pos : width;
-                    const int tail = splitParts ? LocalTail<Primary, Helpers>(span, direct, heads) : suffix;
+                    const int tail = splitParts ? LocalTail<Primary, Helpers, Policy>(span, direct, heads) : suffix;
                     const int stamp = sign * ticket;
                     PrepareJoin join{tail ? helpers + worker / Fan : nullptr,
                                      worker % Fan, stamp, (span - tail) / BT};

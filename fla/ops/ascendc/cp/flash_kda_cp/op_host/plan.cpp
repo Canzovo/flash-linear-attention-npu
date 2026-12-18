@@ -241,6 +241,40 @@ Work Scan(const Partition &p, int heads, int tokens, int primary)
     return *std::max_element(end.begin(), end.end());
 }
 
+// The mixed rule minimizes the largest serialized producer load for
+// every window. Collapse it to a uniform template when all non-exact
+// divisions require the same rounding. Inspect the global partition so
+// every rank chooses the same policy, including ranks without a suffix.
+PrepPolicy Rounding(const Partition &p, int route, int main)
+{
+    if (main == Groups) return PrepPolicy::None;
+    const int fan = main / (Groups - main);
+    const int width = DirectTiles * Chunk / (route == FLASH_KDA_CP_PAIRED ? 2 : 1);
+    bool lower = false, upper = false;
+    auto record = [&](int n) {
+        if (n % (2 * Chunk) || n < 4 * Chunk) return;
+        const int jobs = n / (2 * Chunk);
+        if (jobs % (fan + 1) == 0) return;
+        const int tail = BalancedSuffix(jobs, fan, PrepPolicy::Mixed);
+        if (tail == jobs / (fan + 1)) lower = true;
+        else upper = true;
+    };
+    for (const auto &pieces : p.parts) {
+        if (route == FLASH_KDA_CP_SCAN) {
+            if (pieces.size() != 1) continue;
+            const int n = pieces.front().Length();
+            if (n <= MainTiles * Chunk) record(n);
+            else if (n >= width) record(width);
+        } else {
+            for (const auto &piece : pieces) {
+                for (int n = piece.Length(); n > 0; n -= width) record(std::min(n, width));
+            }
+        }
+        if (lower && upper) return PrepPolicy::Mixed;
+    }
+    return upper ? PrepPolicy::Ceil : PrepPolicy::Floor;
+}
+
 bool SupportsPrimary(int route, int heads, int primary)
 {
     if (route == FLASH_KDA_CP_PAIRED) return primary == 24 || heads % (2 * primary) == 0;
@@ -273,6 +307,7 @@ void Select(const Partition &p, const FlashKdaCpShape &shape, bool singleHost, P
         }
     }
     offer(FLASH_KDA_CP_SCAN, false);
+    out.split = Rounding(p, out.route, out.primary);
 }
 } // namespace
 

@@ -1,0 +1,36 @@
+// Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
+#pragma once
+
+#include "op_api/flash_kda_cp.h"
+#include "../op_kernel/prepare_policy.h"
+
+namespace FlashKdaCp {
+struct ForwardArgs {
+    aclrtStream stream;
+    uint64_t ffts;
+    uint8_t *arena, *q, *k, *v, *g, *beta, *aLog, *out, *meta;
+    int epoch;
+};
+
+template<int RouteId, int Primary, PrepPolicy Policy>
+void LaunchVariant(const ForwardArgs &a)
+#ifndef FLA_CP_SEPARATE_VARIANTS
+{
+    constexpr int aux = ArenaGroups - Primary;
+    if constexpr (RouteId == FLASH_KDA_CP_COLUMNS) {
+        static_assert(Primary != 20);
+        KdaCpColumns<TEST_GATE, Primary, Policy>
+            <<<ArenaGroups, nullptr, a.stream>>>(a.ffts, a.arena, a.q, a.k, a.v, a.g, a.beta, a.aLog,
+                                                a.out, a.meta, a.epoch);
+    } else {
+        constexpr bool cut = RouteId != FLASH_KDA_CP_SCAN;
+        constexpr bool pair = RouteId == FLASH_KDA_CP_PAIRED;
+        KdaCpScan<TEST_GATE, 0, cut, aux, pair, Primary, Policy>
+            <<<ArenaGroups, nullptr, a.stream>>>(a.ffts, a.arena, a.q, a.k, a.v, a.g, a.beta, a.aLog,
+                                                a.out, a.meta, a.epoch, Primary);
+    }
+}
+#else
+;
+#endif
+} // namespace FlashKdaCp

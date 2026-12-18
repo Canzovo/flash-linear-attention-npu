@@ -14,17 +14,40 @@ defs=(-DTEST_GATE=2 -DTEST_GROUPS=16 -DTEST_PREP_HELPERS=8 -DTEST_CACHE_TILES=12
       -DFLA_CP_SESSION -DFLA_CP_MIX -DFLA_CP_DYNAMIC -DFLA_CP_BF16_SUMMARY -DFLA_CP_OVERLAP -DFLA_CP_OVERLAP_SCAN
       -DFLA_CP_FAMILY -DFLA_CP_PAIR -DFLA_CP_COLUMNS)
 flags=(-std=c++17 -O2 -fPIC)
-bisheng "${defs[@]}" "${flags[@]}" -I"$prepare" -xasc --npu-arch=dav-2201 \
+compile_variant() {
+    bisheng "${defs[@]}" "${flags[@]}" -I"$prepare" -xasc --npu-arch=dav-2201 \
     --cce-auto-infer-kernel-type=false -Wno-macro-redefined -Wno-ignored-attributes \
     -I"$shmem/include" -I"$shmem/src" -I"$shmem/src/device" -I"$sdk/include" \
     -I"$sdk/aarch64-linux/tikcpp/tikcfw" -I"$sdk/aarch64-linux/tikcpp/tikcfw/impl" \
     -I"$sdk/aarch64-linux/tikcpp/tikcfw/interface" -DFFTS_CONFIG=1 \
-    -c "$here/launch.cpp" -o launch.o
+    -c "$@"
+}
+objects=()
+pids=()
+for primary in 16 20 24; do
+    splits=(Floor Ceil Mixed)
+    if ((primary == 24)); then splits=(None); fi
+    for route in SCAN DIRECT PAIRED COLUMNS; do
+        if ((primary == 20)) && [[ $route == COLUMNS ]]; then continue; fi
+        for split in "${splits[@]}"; do
+            obj="variant_${primary}_${route}_${split}.o"
+            compile_variant -DFLASH_KDA_CP_PRIMARY="$primary" -DFLASH_KDA_CP_VARIANT="FLASH_KDA_CP_$route" \
+                -DFLASH_KDA_CP_SPLIT="$split" "$here/launch_variant.cpp" -o "$obj" &
+            pids+=("$!")
+            objects+=("$obj")
+        done
+    done
+done
+compile_variant -DFLA_CP_SEPARATE_VARIANTS "$here/launch.cpp" -o launch.o &
+pids+=("$!")
+failed=0
+for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+if ((failed)); then exit 1; fi
 for unit in plan op_api/flash_kda_cp; do
     "${CXX:-g++}" "${flags[@]}" -ffp-contract=off -I"$sdk/include" -I"$here" \
         -c "$here/$unit.cpp" -o "${unit##*/}.o"
 done
-bisheng -shared --cce-fatobj-link --npu-arch=dav-2201 launch.o plan.o flash_kda_cp.o \
+bisheng -shared --cce-fatobj-link --npu-arch=dav-2201 launch.o "${objects[@]}" plan.o flash_kda_cp.o \
     -L"$shmem/build/lib" -L"$sdk/lib64" -lshmem -lshmem_utils -lascendcl -lruntime \
     -lstdc++ -lm -ldl -lpthread -Wl,--version-script="$here/exports.map" \
     -o lib/libflash_kda_cp.so

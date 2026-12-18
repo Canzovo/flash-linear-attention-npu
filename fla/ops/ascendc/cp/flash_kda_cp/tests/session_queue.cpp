@@ -2,6 +2,7 @@
 // Compile with the real Host API and planner, without linking the NPU runtime.
 // Model a deferred stream: DMA reads source memory only at event retirement.
 #include "op_api/flash_kda_cp.h"
+#include "../op_kernel/prepare_policy.h"
 #include "acl/acl.h"
 #include <cassert>
 #include <cstdlib>
@@ -67,7 +68,11 @@ aclError aclrtMemcpyAsync(void *dst, size_t cap, const void *src, size_t size, a
 int kda_open(int, int, const char *, int) { poison[0] = 0; return 0; }
 int kda_close() { return 0; }
 void *kda_error_line() { return poison; }
-int kda_reserve_mix(int, int, int, int, int, int, int, uint64_t *) { return 0; }
+int kda_reserve_mix(int primary, int, int, int, int, int, int, uint64_t *, FlashKdaCp::PrepPolicy policy)
+{
+    assert((primary == 24) == (policy == FlashKdaCp::PrepPolicy::None));
+    return 0;
+}
 int kda_forward(aclrtStream, int, uint32_t, uint32_t, uint8_t *, uint8_t *, uint8_t *,
                 uint8_t *, uint8_t *, uint8_t *, uint8_t *, uint8_t *meta)
 {

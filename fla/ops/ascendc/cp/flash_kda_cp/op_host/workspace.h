@@ -19,6 +19,7 @@ SessionPlan session{};
 uint8_t* local = nullptr;
 size_t localBytes = 0;
 int currentPrimary = TEST_GROUPS;
+PrepPolicy currentSplit = PrepPolicy::None;
 int currentScan = 0, currentHeads = 0, currentTokens = 0;
 
 SessionPlan Symmetric(int world, int mask)
@@ -130,13 +131,14 @@ static int InitSessionBanks()
 // Formal session prepares only update host dispatch state. The standalone
 // transport benchmark retains its own dynamic allocation mode.
 extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int longest, int single,
-                                int summary, uint64_t* result)
+                                int summary, uint64_t* result, PrepPolicy policy)
 {
 #ifdef FLA_CP_MIX
     if ((primary != 16 && primary != 20 && primary != 24) || heads < primary ||
         heads > 128 || heads % 8 ||
         (scan == 6 && (primary == 20 || (primary == 16 && heads % 16))) ||
         (scan == 4 && primary != 24 && heads % (2 * primary))) return -1;
+    if ((primary == ArenaGroups) != (policy == PrepPolicy::None)) return -1;
     const int configured = ArenaGroups - primary;
 #else
     if (primary != TEST_GROUPS || (heads != 32 && heads != 64 && heads != 96)) return -1;
@@ -160,7 +162,7 @@ extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int
         if (!single || tokens < DIRECT_TOKENS) helpers = 0;
     } else if (single) {
         auto use = (scan == 2 || summary) ? PrepUse::Summary : PrepUse::Entry;
-        auto split = PlanPrepare(tokens, heads, primary, configured, use, true);
+        auto split = PlanPrepare(tokens, heads, primary, configured, use, true, policy);
         capacity += split.front / FlashKdaCp::BT;
         if (!split.tail) helpers = 0;
     } else {
@@ -207,6 +209,7 @@ extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int
     result[6] = session.levels;
     result[7] = session.stride;
     currentPrimary = primary;
+    currentSplit = policy;
     currentHeads = heads;
     currentTokens = tokens;
     currentScan = scan;
@@ -216,5 +219,5 @@ extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int
 extern "C" int kda_reserve(int scan, int heads, int tokens, int longest, int single, int summary,
                             uint64_t* result)
 {
-    return kda_reserve_mix(TEST_GROUPS, scan, heads, tokens, longest, single, summary, result);
+    return kda_reserve_mix(TEST_GROUPS, scan, heads, tokens, longest, single, summary, result, PrepPolicy::Mixed);
 }

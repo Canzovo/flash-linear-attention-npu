@@ -33,6 +33,7 @@ extern "C" int compute(int size, int rank, int *pe, int *nodes, int heads, int t
     out[2] = plan.longest;
     out[3] = plan.words;
     std::copy_n(plan.meta, plan.words, out + 4);
+    out[4 + plan.words] = static_cast<int>(plan.split);
     return plan.primary;
 }
 """, encoding="utf-8")
@@ -46,12 +47,13 @@ extern "C" int compute(int size, int rank, int *pe, int *nodes, int heads, int t
 
     def invoke(pe, nodes, heads, tokens, edges, rank=0):
         world = len(pe)
-        out = (i32 * (4 + 323 + 64 * 14))()
+        out = (i32 * (5 + 323 + 64 * 14))()
         primary = compute(world, rank, (i32 * world)(*pe), (i32 * world)(*nodes), heads, tokens,
                           len(edges), (ct.c_int64 * len(edges))(*edges), out)
         if not primary:
             return None
         assert primary in legal(out[0], heads)
+        assert out[4 + out[3]] == policy_for(edges, world, tokens, heads, out[0], primary)
         return out[0], bool(out[1]), primary, out[2], out[4:4 + out[3]]
 
     return invoke
@@ -73,7 +75,7 @@ def tile_work(mode):
     return prep * (2 if mode == "pair" else 1), cost[mode]
 
 
-def prepare_split(tokens, heads, workers, helpers, mode, *, bank=False):
+def prepare_split(tokens, heads, workers, helpers, mode, *, bank=False, policy=3):
     """Reference tile counts for the integer Host and device split."""
     if not (0 < tokens <= 10240 and 24 <= heads <= 128 and heads % 8 == 0
             and (workers, helpers) in ((16, 8), (20, 4), (24, 0))):
@@ -85,22 +87,39 @@ def prepare_split(tokens, heads, workers, helpers, mode, *, bank=False):
     if not helpers or tokens % 128 or tokens < 256:
         return 0, 0
     jobs = tokens // 128
-    width = workers * (2 if mode == "pair" else 1)
-    waves = (heads + width - 1) // width
-    active = min(heads, workers)
-    fan = (active + helpers - 1) // helpers
-    prep, consume = tile_work(mode)
-    budget = jobs * 2 * (prep + consume) - (consume if mode == "summary" else 0)
-    denom = 2 * (prep + consume + fan * prep)
-    suffix = budget // denom
+    fan = workers // helpers
+    if policy == 3:
+        # Exhaustively minimize the two serialized loads independently of the C++ shortcut.
+        suffix = min(range(jobs), key=lambda n: (max(jobs - n, fan * n), n != 0, -n))
+    elif policy:
+        suffix = (jobs + (fan if policy == 2 else 0)) // (fan + 1)
+    else:
+        suffix = 0
     front = 0
-    if bank and waves > 1 and suffix:
-        available = jobs * tile_work("direct")[1] + suffix * consume
-        front = min(16, available // (fan * prep), jobs - suffix - 1)
-        suffix = (budget - 2 * prep * front * (waves - 1) // waves) // denom
-        if suffix <= 0:
-            return 0, 0
+    if bank and heads > workers and suffix:
+        front = min(16, jobs - suffix - 1, max(0, jobs - suffix - fan * suffix) // fan)
     return suffix * 128, front * 128
+
+
+def policy_for(edges, world, tokens, heads, route, main):
+    if main == 24:
+        return 0
+    width = 5120 if route == 4 else 10240
+    required = set()
+    for r in range(world):
+        points = [0] + [e - r * tokens for e in edges if r * tokens < e < (r + 1) * tokens] + [tokens]
+        if route == 1 and (len(points) > 2 or 8192 < tokens < width):
+            continue
+        for a, b in zip(points, points[1:]):
+            for start in range(a, b, width):
+                n = min(b - start, width)
+                lo, hi, best = [prepare_split(n, heads, main, 24 - main, "direct", policy=i)[0]
+                                for i in (1, 2, 3)]
+                if lo != hi:
+                    required.add(1 if best == lo else 2)
+                if route == 1:
+                    break
+    return 3 if len(required) > 1 else next(iter(required), 1)
 
 
 def legal(mode, heads):
@@ -339,7 +358,7 @@ def test_multi_host_scan_links(planner, pe, ends):
     (2, 48, 6144, False, (6, False, 24)),
     (4, 128, 5120, True, (4, True, 24)),
     (2, 128, 6144, False, (4, False, 24)),
-    (4, 64, 8192, True, (4, True, 16)),
+    (4, 64, 8192, True, (3, True, 24)),
     (4, 96, 8192, True, (4, True, 24)),
 ])
 def test_intermediate_lengths(planner, reference, cp, heads, tokens, packed, expected):
@@ -374,9 +393,10 @@ def test_integer_split(tmp_path):
     src.write_text("""
 #include "prepare_split.h"
 using namespace FlashKdaCp;
-extern "C" int split(int n, int h, int m, int use, int bank)
+extern "C" int split(int n, int h, int m, int use, int bank, int policy)
 {
-    const auto p = SplitPrepare(n, h, m, 24 - m, static_cast<PrepUse>(use), bank, 64, 32);
+    const auto p = SplitPrepare(n, h, m, 24 - m, static_cast<PrepUse>(use), bank, 64, 32,
+                                static_cast<PrepPolicy>(policy));
     return p.tail * 65536 + p.front;
 }
 """, encoding="utf-8")
@@ -384,16 +404,17 @@ extern "C" int split(int n, int h, int m, int use, int bank)
     subprocess.run(["g++", "-std=c++17", "-O2", "-shared", "-fPIC", "-I", HOST.parent / "op_kernel",
                     src, "-o", lib], check=True)
     split = ct.CDLL(str(lib)).split
-    split.argtypes = [ct.c_int] * 5
+    split.argtypes = [ct.c_int] * 6
     for h in range(24, 129, 8):
         for m in (16, 20, 24):
             for use, kind in enumerate(("direct", "pair", "columns", "summary", "entry")):
                 for n in [1, 63, 127, 129, 255, 8191, 8193, 10239, *range(128, 10241, 128)]:
                     bank = kind in ("summary", "entry") and n <= 8192
-                    tail, front = divmod(split(n, h, m, use, bank), 65536)
-                    assert (tail, front) == prepare_split(n, h, m, 24 - m, kind, bank=bank)
-                    assert tail + front < n and front <= 2048 and tail % 128 == front % 128 == 0
-                    if not bank or h <= m:
-                        assert front == 0
-                    if not tail or m == 24:
-                        assert (tail, front) == (0, 0)
+                    for policy in ((0,) if m == 24 else (1, 2, 3)):
+                        tail, front = divmod(split(n, h, m, use, bank, policy), 65536)
+                        assert (tail, front) == prepare_split(n, h, m, 24 - m, kind, bank=bank, policy=policy)
+                        assert tail + front < n and front <= 2048 and tail % 128 == front % 128 == 0
+                        if not bank or h <= m:
+                            assert front == 0
+                        if not tail or m == 24:
+                            assert (tail, front) == (0, 0)

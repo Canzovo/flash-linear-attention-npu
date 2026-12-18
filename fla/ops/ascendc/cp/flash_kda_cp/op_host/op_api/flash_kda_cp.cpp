@@ -9,7 +9,7 @@
 extern "C" {
 int kda_open(int rank, int world, const char *endpoint, int routes);
 int kda_reserve_mix(int primary, int scan, int heads, int tokens, int longest, int single,
-                    int summary, uint64_t *result);
+                    int summary, uint64_t *result, FlashKdaCp::PrepPolicy policy);
 int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_t scan,
                 uint8_t *q, uint8_t *k, uint8_t *v, uint8_t *g, uint8_t *beta, uint8_t *aLog,
                 uint8_t *out, uint8_t *meta);
@@ -131,13 +131,13 @@ int FlashKdaCpPrepare(const FlashKdaCpShape *shape, FlashKdaCpInfo *info)
         return -2;
     }
     const bool same = session.plan.words == plan.words &&
-        session.plan.primary == plan.primary && session.plan.route == plan.route &&
+        session.plan.split == plan.split && session.plan.primary == plan.primary && session.plan.route == plan.route &&
         session.plan.localFirst == plan.localFirst &&
         std::memcmp(session.plan.meta, plan.meta, plan.words * sizeof(int32_t)) == 0;
     if (!same) {
         uint64_t sizes[8]{};
         int rc = kda_reserve_mix(plan.primary, plan.route, shape->heads, shape->tokens, plan.longest,
-                                 plan.meta[2] == 1, plan.meta[6] >= 0, sizes);
+                                 plan.meta[2] == 1, plan.meta[6] >= 0, sizes, plan.split);
         if (rc) return rc;
         session.plan = plan;
         session.dirty = true;

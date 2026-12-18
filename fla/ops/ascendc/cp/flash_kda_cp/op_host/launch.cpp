@@ -4,6 +4,9 @@
 #include "acl/acl.h"
 #include "../op_kernel/flash_kda_cp_tiling_key.h"
 #include "../op_kernel/c3.h"
+#ifdef FLA_CP_MIX
+#include "launch_variant.h"
+#endif
 
 using namespace FlashKdaCp;
 namespace {
@@ -176,38 +179,36 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
 #endif
 
 #ifdef FLA_CP_MIX
-// All three templates share the same arena. Each owns a different
-// set of head residues. The SHMEM ticket sequence never restarts.
-template<int Primary>
-static int LaunchMix(aclrtStream stream, uint32_t gate, uint32_t scan,
-                     uint8_t* q, uint8_t* k, uint8_t* v, uint8_t* g, uint8_t* beta,
-                     uint8_t* aLog, uint8_t* out, uint8_t* meta)
+template<int Primary, PrepPolicy Policy>
+static int LaunchMix(uint64_t key, const ForwardArgs &args)
 {
-    constexpr int aux = ArenaGroups - Primary;
-    const auto key = GET_TPL_TILING_KEY(gate, scan, aux);
-    if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_SCAN, aux)) {
-        KdaCpScan<TEST_GATE, 0, false, aux, false, Primary>
-            <<<ArenaGroups, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch++, Primary);
-        return 0;
+    constexpr unsigned aux = ArenaGroups - Primary;
+    constexpr unsigned split = static_cast<unsigned>(Policy);
+    if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_SCAN, aux, split)) {
+        LaunchVariant<FLASH_KDA_CP_SCAN, Primary, Policy>(args);
+    } else if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_DIRECT, aux, split)) {
+        LaunchVariant<FLASH_KDA_CP_DIRECT, Primary, Policy>(args);
+    } else if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_PAIRED, aux, split)) {
+        LaunchVariant<FLASH_KDA_CP_PAIRED, Primary, Policy>(args);
+    } else if constexpr (Primary != 20) {
+        if (key != GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_COLUMNS, aux, split)) return -1;
+        LaunchVariant<FLASH_KDA_CP_COLUMNS, Primary, Policy>(args);
+    } else {
+        return -1;
     }
-    if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_DIRECT, aux)) {
-        KdaCpScan<TEST_GATE, 0, true, aux, false, Primary>
-            <<<ArenaGroups, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch++, Primary);
-        return 0;
+    ++nextEpoch;
+    return 0;
+}
+
+template<int Primary>
+static int LaunchAssisted(uint64_t key, const ForwardArgs &args)
+{
+    switch (currentSplit) {
+        case PrepPolicy::Floor: return LaunchMix<Primary, PrepPolicy::Floor>(key, args);
+        case PrepPolicy::Ceil: return LaunchMix<Primary, PrepPolicy::Ceil>(key, args);
+        case PrepPolicy::Mixed: return LaunchMix<Primary, PrepPolicy::Mixed>(key, args);
+        default: return -1;
     }
-    if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_PAIRED, aux)) {
-        KdaCpScan<TEST_GATE, 0, true, aux, true, Primary>
-            <<<ArenaGroups, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch++, Primary);
-        return 0;
-    }
-    if constexpr (Primary != 20) {
-        if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_COLUMNS, aux)) {
-            KdaCpColumns<TEST_GATE, Primary>
-                <<<ArenaGroups, nullptr, stream>>>(ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch++);
-            return 0;
-        }
-    }
-    return -1;
 }
 #endif
 
@@ -224,9 +225,12 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
         return -1;
     }
 #ifdef FLA_CP_MIX
-    if (currentPrimary == 24) return LaunchMix<24>(stream, gate, scan, q, k, v, g, beta, aLog, out, meta);
-    if (currentPrimary == 20) return LaunchMix<20>(stream, gate, scan, q, k, v, g, beta, aLog, out, meta);
-    return LaunchMix<16>(stream, gate, scan, q, k, v, g, beta, aLog, out, meta);
+    const ForwardArgs args{stream, ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch};
+    const auto key = GET_TPL_TILING_KEY(gate, scan, static_cast<unsigned>(ArenaGroups - currentPrimary),
+                                        static_cast<unsigned>(currentSplit));
+    if (currentPrimary == 24) return LaunchMix<24, PrepPolicy::None>(key, args);
+    if (currentPrimary == 20) return LaunchAssisted<20>(key, args);
+    return LaunchAssisted<16>(key, args);
 #else
 #ifdef FLA_CP_COLUMNS
     if (scan == 6 && gate == TEST_GATE && (heads == 32 || heads == 64 || heads == 96)) {
