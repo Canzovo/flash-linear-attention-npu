@@ -14,7 +14,7 @@ case "$gate" in
     0|1|2) ;;
     *) exit 2 ;;
 esac
-prepare="$here/../../../kda/chunk_kda_fwd_prepare/op_kernel"
+prepare="$here/../op_kernel/prepare"
 groups=${TEST_GROUPS:-20}
 [[ "$groups" =~ ^([1-9]|1[0-9]|20)$ ]] || exit 2
 scan=${TEST_SCAN:-0}

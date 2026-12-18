@@ -36,7 +36,7 @@ typedef struct {
     int32_t route;
     int32_t localFirst;
     int32_t groups;
-    int32_t helpers;              // allocated auxiliary workspaces on this PE
+    int32_t helpers;              // active auxiliary workspaces on this PE
     uint64_t localBytes;
     uint64_t symmetricBytes;
 } FlashKdaCpInfo;
@@ -50,6 +50,9 @@ int FlashKdaCpPrepare(const FlashKdaCpShape *shape, FlashKdaCpInfo *info);
 // [1,H,T], FP32 aLog [H], BF16 output [1,T,H,128]. Safe Gate, QK norm.
 int FlashKdaCpForward(const void *q, const void *k, const void *v, const void *g,
                       const void *beta, const void *aLog, void *output);
+// Poll completed submissions. After synchronizing the bound stream, check
+// before using any outputs. A nonzero asynchronous error requires Close.
+int FlashKdaCpCheck(void);
 int FlashKdaCpClose(void);
 
 #ifdef __cplusplus

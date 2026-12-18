@@ -9,6 +9,34 @@ constexpr uint32_t STATE_BYTES = 128 * 128 * sizeof(float);
 constexpr uint32_t LINE_BYTES = 64;
 constexpr uint64_t WAIT_CYCLES = 8000000000ULL;
 
+// For the formal session this points to a dedicated, initially-zero
+// symmetric cache line. It is never reset during the session. Regular
+// tickets (including negative local tickets) keep their exact semantics.
+__aicore__ inline bool WaitTicket(__gm__ int32_t* word, int32_t ticket, __gm__ int32_t* poison)
+{
+    const auto start = AscendC::GetSystemCycle();
+    while (!aclshmem_int32_test(word, ACLSHMEM_CMP_EQ, ticket)) {
+#ifdef FLA_CP_SESSION
+        if (poison && !aclshmem_int32_test(poison, ACLSHMEM_CMP_EQ, 0)) return false;
+#endif
+        if (AscendC::GetSystemCycle() - start <= WAIT_CYCLES) continue;
+#ifdef FLA_CP_SESSION
+        // Only the timeout path fans out. Concurrent timeouts publish the
+        // same value. No receiver or missing launch owes a reply.
+        if (poison) {
+            const int me = aclshmem_my_pe();
+            aclshmemx_signal_op(poison, 1, ACLSHMEM_SIGNAL_SET, me);
+            for (int pe = 0; pe < aclshmem_n_pes(); ++pe) {
+                if (pe != me) aclshmemx_signal_op(poison, 1, ACLSHMEM_SIGNAL_SET, pe);
+            }
+            aclshmem_quiet();
+        }
+#endif
+        return false;
+    }
+    return true;
+}
+
 // One writer per slot. The two signals live on different cache lines.
 // allocate zeroed symmetric memory once, before the first kernel.
 struct StateChannel {
@@ -20,15 +48,9 @@ struct StateChannel {
         : data(slot), ready(reinterpret_cast<__gm__ int32_t*>(slot + bytes)),
           ack(reinterpret_cast<__gm__ int32_t*>(slot + bytes + LINE_BYTES)) {}
 
-    __aicore__ inline bool Wait(__gm__ int32_t* word, int32_t ticket) const
+    __aicore__ inline bool Wait(__gm__ int32_t* word, int32_t ticket, __gm__ int32_t* poison = nullptr) const
     {
-        const auto start = AscendC::GetSystemCycle();
-        while (!aclshmem_int32_test(word, ACLSHMEM_CMP_EQ, ticket)) {
-            if (AscendC::GetSystemCycle() - start > WAIT_CYCLES) {
-                return false;
-            }
-        }
-        return true;
+        return WaitTicket(word, ticket, poison);
     }
 
     // MTE put_signal completes the payload before publishing ready.

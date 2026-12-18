@@ -62,7 +62,11 @@ size_t BindRegions(uint8_t* base, int primary, int main, int capacity, int helpe
     for (int i = 0; i < primary; ++i) {
         auto& v = desc[i];
         auto* c = arena + session.channels + i * session.stride;
+#ifdef FLA_CP_SESSION
+        v.poison = reinterpret_cast<int32_t*>(arena + offsetof(ScanGroup, pad));
+#else
         v.mainTiles = main;
+#endif
         v.slots = reinterpret_cast<decltype(v.slots)>(reinterpret_cast<uintptr_t>(c));
         v.shift = reinterpret_cast<decltype(v.shift)>(reinterpret_cast<uintptr_t>(c + session.slots));
         v.cutChannel = reinterpret_cast<decltype(v.cutChannel)>(reinterpret_cast<uintptr_t>(c + session.slots + session.shift));
@@ -84,8 +88,47 @@ size_t BindRegions(uint8_t* base, int primary, int main, int capacity, int helpe
 }
 }
 
-// Called with the stream drained, after the CPU plan is known. A window
-// may contain two heads or a main segment with a live prefetch prefix.
+#ifdef FLA_CP_SESSION
+// The first line of group zero's unused padding is sticky until Close.
+// It is never copied over by a descriptor update.
+static_assert(offsetof(ScanGroup, pad) % LINE_BYTES == 0);
+extern "C" void* kda_error_line()
+{
+    return arena + offsetof(ScanGroup, pad);
+}
+
+// Fix all 24 private banks and all helper descriptors before any launch.
+// The prefix bank starts at CACHE_TILES even for a short shape, just as
+// for statically sized TileCache. Only actual active groups access it.
+static int InitSessionBanks()
+{
+    constexpr int capacity = DIRECT_TOKENS / FlashKdaCp::BT;
+    ScanCache views[ArenaGroups]{};
+    uint8_t* aux[HELPERS]{};
+    auto bytes = BindRegions(nullptr, ArenaGroups, CACHE_TILES, capacity, HELPERS, views, aux);
+    if (!bytes || local) return -2;
+    void* allocation = nullptr;
+    int rc = aclrtMalloc(&allocation, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    if (rc) return rc;
+    local = static_cast<uint8_t*>(allocation);
+    localBytes = bytes;
+    if (BindRegions(local, ArenaGroups, CACHE_TILES, capacity, HELPERS, views, aux) != bytes) return -4;
+    for (int i = 0; i < ArenaGroups; ++i) {
+        rc = aclrtMemcpy(arena + i * sizeof(ScanGroup), sizeof(ScanCache), views + i,
+                         sizeof(ScanCache), ACL_MEMCPY_HOST_TO_DEVICE);
+        if (rc) return rc;
+    }
+    for (int i = 0; i < HELPERS; ++i) {
+        rc = aclrtMemcpy(arena + HelperOffset + i * sizeof(PrepHelper), sizeof(uint8_t*),
+                         aux + i, sizeof(uint8_t*), ACL_MEMCPY_HOST_TO_DEVICE);
+        if (rc) return rc;
+    }
+    return 0;
+}
+#endif
+
+// Formal session prepares only update host dispatch state. The standalone
+// transport benchmark retains its own dynamic allocation mode.
 extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int longest, int single,
                                 int summary, uint64_t* result)
 {
@@ -124,6 +167,10 @@ extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int
         helpers = 0;
     }
     if (capacity <= 0 || capacity > DIRECT_TOKENS / FlashKdaCp::BT) return -1;
+#ifdef FLA_CP_SESSION
+    if (!local) return -2;
+    const auto bytes = localBytes;
+#else
     ScanCache views[ArenaGroups]{};
     uint8_t* aux[HELPERS ? HELPERS : 1]{};
     const auto bytes = BindRegions(nullptr, primary, main, capacity, helpers, views, aux);
@@ -150,6 +197,7 @@ extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int
                              aux + i, sizeof(uint8_t*), ACL_MEMCPY_HOST_TO_DEVICE);
         if (rc) return rc;
     }
+#endif
     result[0] = bytes;
     result[1] = session.bytes;
     result[2] = session.heap;

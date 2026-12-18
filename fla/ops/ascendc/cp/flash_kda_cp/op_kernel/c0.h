@@ -2,8 +2,8 @@
 #pragma once
 
 #include "state_channel.h"
-#include "arch22/chunk_kda_fwd_prepare_vector.h"
-#include "arch22/chunk_kda_fwd_prepare_cube.h"
+#include "prepare/arch22/chunk_kda_fwd_prepare_vector.h"
+#include "prepare/arch22/chunk_kda_fwd_prepare_cube.h"
 
 namespace FlashKdaCp {
 using namespace AscendC;

@@ -8,10 +8,10 @@ shmem=${SHMEM_ROOT:?set SHMEM_ROOT to the SHMEM v1.7.0 build}
 out=${1:?provide an output directory}
 mkdir -p "$out/include" "$out/lib"
 cd "$out"
-prepare="$here/../../../kda/chunk_kda_fwd_prepare/op_kernel"
+prepare="$here/../op_kernel/prepare"
 defs=(-DTEST_GATE=2 -DTEST_GROUPS=16 -DTEST_PREP_HELPERS=8 -DTEST_CACHE_TILES=128
       -DTEST_SCAN=2 -DTEST_CUT_PARTS=2 -DTEST_SCAN_PIPELINE=2 -DTEST_LOCAL_X=1
-      -DFLA_CP_MIX -DFLA_CP_DYNAMIC -DFLA_CP_BF16_SUMMARY -DFLA_CP_OVERLAP -DFLA_CP_OVERLAP_SCAN
+      -DFLA_CP_SESSION -DFLA_CP_MIX -DFLA_CP_DYNAMIC -DFLA_CP_BF16_SUMMARY -DFLA_CP_OVERLAP -DFLA_CP_OVERLAP_SCAN
       -DFLA_CP_FAMILY -DFLA_CP_PAIR -DFLA_CP_COLUMNS)
 flags=(-std=c++17 -O2 -fPIC)
 bisheng "${defs[@]}" "${flags[@]}" -I"$prepare" -xasc --npu-arch=dav-2201 \

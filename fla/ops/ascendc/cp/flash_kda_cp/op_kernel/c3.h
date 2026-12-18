@@ -75,7 +75,11 @@ struct ScanCache {
     __gm__ uint8_t (*shift)[LANE_BYTES];
     __gm__ uint8_t (*cutChannel)[2][LANE_BYTES];
     GM_ADDR turn;
+#ifdef FLA_CP_SESSION
+    __gm__ int32_t* poison;
+#else
     int mainTiles;
+#endif
 };
 static_assert(sizeof(ScanCache) <= 2 * LINE_BYTES);
 struct ScanGroup {
@@ -117,7 +121,7 @@ __aicore__ inline __gm__ ScanGroup& Channels(__gm__ ScanGroup& g) { return g; }
 #endif
 __aicore__ inline int MainTiles(const __gm__ ScanCache& s)
 {
-#ifdef FLA_CP_DYNAMIC
+#if defined(FLA_CP_DYNAMIC) && !defined(FLA_CP_SESSION)
     return s.mainTiles;
 #else
     return CACHE_TILES;
@@ -185,22 +189,31 @@ __aicore__ inline void MatFp32(TPipe& pipe, GM_ADDR lhs, GM_ADDR rhs, GM_ADDR ou
 // Send before waiting, including the final exclusive shift. Copy the incoming
 // half out of its symmetric slot before releasing the producer. No receiver
 // waits for its own outgoing acknowledgement while still owing one upstream.
+__aicore__ inline __gm__ int32_t* SessionFailure(__gm__ ScanGroup& group)
+{
+#ifdef FLA_CP_SESSION
+    return group.cache.poison;
+#else
+    return nullptr;
+#endif
+}
+
 __aicore__ inline void Exchange(GM_ADDR slot, GM_ADDR src, GM_ADDR dst, int left, int right,
-                                int ticket, __gm__ int32_t* error, int controlOffset = STATE_BYTES / 2, int bytes = STATE_BYTES / 2)
+                                int ticket, __gm__ int32_t* error, __gm__ int32_t* poison, int controlOffset = STATE_BYTES / 2, int bytes = STATE_BYTES / 2)
 {
     StateChannel link(slot, controlOffset);
     if (right >= 0) {
         link.Send(src, bytes, right, ticket);
     }
     if (left >= 0) {
-        if (link.Wait(link.ready, ticket)) {
+        if (link.Wait(link.ready, ticket, poison)) {
             CopyState(dst, link.data, bytes);
             link.Release(left, ticket);
         } else {
             aclshmemx_signal_op(error, 3, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
         }
     }
-    if (right >= 0 && !link.Wait(link.ack, ticket)) {
+    if (right >= 0 && !link.Wait(link.ack, ticket, poison)) {
         aclshmemx_signal_op(error, 4, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
     }
 }
@@ -270,14 +283,14 @@ __aicore__ inline void MergeLevel(__gm__ ScanGroup& group, __gm__ Summary& incom
             auto slot = Bytes(Channels(group).slots[d]);
             const int control = sizeof(Summary) + lane * 2 * LINE_BYTES;
             Exchange(slot + offset, Bytes(group.right.b) + offset, Bytes(incoming.b) + offset,
-                     left, right, ticket, error, control - offset);
+                     left, right, ticket, error, SessionFailure(group), control - offset);
             Exchange(slot + STATE_BYTES + offset, Bytes(group.right.a) + offset, Bytes(incoming.a) + offset,
-                     left, right, ticket, error, control + 4 * LINE_BYTES - STATE_BYTES - offset);
+                     left, right, ticket, error, SessionFailure(group), control + 4 * LINE_BYTES - STATE_BYTES - offset);
         } else {
             Exchange(Channels(group).slots[d][lane][0], Bytes(group.right.b) + offset, Bytes(incoming.b) + offset,
-                     left, right, ticket, error);
+                     left, right, ticket, error, SessionFailure(group));
             Exchange(Channels(group).slots[d][lane][1], Bytes(group.right.a) + offset, Bytes(incoming.a) + offset,
-                     left, right, ticket, error);
+                     left, right, ticket, error, SessionFailure(group));
         }
     }
     if (left >= 0) {
@@ -291,7 +304,7 @@ __aicore__ inline void Shift(__gm__ ScanGroup& group, GM_ADDR zero, int previous
         const int lane = GetSubBlockIdx();
         int offset = lane * STATE_BYTES / 2;
         Exchange(Channels(group).shift[lane], Bytes(group.right.b) + offset, Bytes(group.left.b) + offset,
-                 previous, next, ticket, group.error[lane]);
+                 previous, next, ticket, group.error[lane], SessionFailure(group));
         if (previous < 0) {
             CopyHalf(Bytes(group.left.b) + offset, zero + offset);
         }
@@ -330,7 +343,7 @@ __aicore__ inline void MatrixPrefix(__gm__ ScanGroup& group, GM_ADDR zero, const
             }
         }
         if ASCEND_IS_AIV {
-            if (left >= 0 && !channel.Wait(channel.ready, ticket)) {
+            if (left >= 0 && !channel.Wait(channel.ready, ticket, SessionFailure(group))) {
                 aclshmemx_signal_op(group.error[lane], 3, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
             }
         }
@@ -351,7 +364,7 @@ __aicore__ inline void MatrixPrefix(__gm__ ScanGroup& group, GM_ADDR zero, const
         for (int d = 0; d < LEVELS; ++d) {
             if (links.right[d] >= 0) {
                 StateChannel channel(Bytes(Channels(group).slots[d]), sizeof(Summary) + lane * 2 * LINE_BYTES);
-                if (!channel.Wait(channel.ack, ticket)) {
+                if (!channel.Wait(channel.ack, ticket, SessionFailure(group))) {
                     aclshmemx_signal_op(group.error[lane], 4, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
                 }
             }
@@ -394,7 +407,7 @@ __aicore__ inline void TreePrefix(__gm__ ScanGroup& group, GM_ADDR zero, __gm__ 
         if ASCEND_IS_AIV {
             const int lane = GetSubBlockIdx();
             auto entry = Bytes(group.left.b) + lane * STATE_BYTES / 2;
-            Exchange(tree.down[d][lane], entry, entry, parent, child, ticket, group.error[lane]);
+            Exchange(tree.down[d][lane], entry, entry, parent, child, ticket, group.error[lane], SessionFailure(group));
         }
         if (child >= 0) {
             Combine<true>(group, tree.saved[d], group.left);
@@ -1014,12 +1027,10 @@ __aicore__ inline void LocalSignal(__gm__ int32_t* word, int ticket)
 
 __aicore__ inline void LocalWait(__gm__ int32_t* word, int ticket, __gm__ ScanGroup& group)
 {
-    const auto begin = GetSystemCycle();
-    while (!aclshmem_int32_test(word, ACLSHMEM_CMP_EQ, ticket)) {
-        if (GetSystemCycle() - begin > WAIT_CYCLES) {
-            LocalSignal(group.error[GetSubBlockIdx()], 4);
-            return;
-        }
+    // Even on failure execute the matching MIX flag sequence. Returning
+    // from just one AIV could strand the Cube or the other lane.
+    if (!WaitTicket(word, ticket, SessionFailure(group))) {
+        LocalSignal(group.error[GetSubBlockIdx()], 4);
     }
 }
 
@@ -1596,7 +1607,7 @@ __aicore__ inline void CutTransfer(__gm__ ScanGroup& group, GM_ADDR zero, Segmen
         auto channel = seg.part ? Channels(group).slots[0][lane][0] : Channels(group).shift[lane];
 #endif
         Exchange(channel, state, state, receive ? peer : -1, receive ? -1 : peer,
-                 ticket, group.error[lane], STATE_BYTES / 2, bytes);
+                 ticket, group.error[lane], SessionFailure(group), STATE_BYTES / 2, bytes);
     }
 }
 

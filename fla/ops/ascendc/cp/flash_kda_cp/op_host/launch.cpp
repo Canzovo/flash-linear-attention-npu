@@ -152,6 +152,18 @@ extern "C" int kda_init(int rank, int world, const char* endpoint)
         }
     }
     ffts = util_get_ffts_config();
+#ifdef FLA_CP_SESSION
+    rc = InitSessionBanks();
+    if (rc) {
+        if (local) aclrtFree(local);
+        local = nullptr;
+        localBytes = 0;
+        aclshmem_free(arena);
+        arena = nullptr;
+        aclshmem_finalize();
+        return rc;
+    }
+#endif
     nextEpoch = 1;
     return 0;
 }
@@ -283,6 +295,12 @@ extern "C" int kda_close()
         return -1;
     }
     int errors = 0;
+#ifdef FLA_CP_SESSION
+    int32_t poison = 0;
+    errors |= aclrtMemcpy(&poison, sizeof(poison), kda_error_line(), sizeof(poison),
+                          ACL_MEMCPY_DEVICE_TO_HOST);
+    if (poison) errors |= 1;
+#endif
     for (int group = 0; group < ArenaGroups; ++group) {
         for (int lane = 0; lane < 2; ++lane) {
             int code = 0;

@@ -263,3 +263,11 @@ python "$scripts/zigzag_report.py" . 4
 ## 未完成的正式验收
 
 还需接入公开入口和原生 ATK 精度标准，固化精度、性能、内存和 TilingKey 覆盖用例，补充反向拦截、长期交替形状和异常会话重建。真实模型样本须保留实际参数、激活和边界。
+
+## G0 单流计划切换
+
+使用测试代码中的 `switch_batch.cpp` 作为独立共享库，用 C++17、-O2、-fPIC、-shared 编译，包含算子 op_host 与 CANN 头文件，链接 ascendcl 和 dl。分别指定两个版本的 FLASH_KDA_CP_LIB。每个 Rank 运行 `switch_session.py --driver <测试共享库>`，提供与 host_g0 相同的引导地址、设备和分布式环境，所有 Rank 使用同一节点。输出目录按版本和 CP 隔离。
+
+每种输入预分配缓冲区，预热一轮。常规计时用 5 个热轮，每轮重复完整模式 6 次。每个计时区间只在开始之前对齐各 Rank，结束时同步一次绑定流。记录 C++ 侧每步耗时，包含 Prepare、Forward、队尾等待和错误检查，不含输入生成、建连、输出分配和校验。reuse 对照在热轮跳过 Prepare。每轮先取 Rank 最大值，再取中位数。
+
+另用 msprof 加上 `--rounds 1 --loops 3` 采集 Kernel，保留逐 Rank 的 op_summary。使用 `switch_report.py CP 旧版目录 新版目录 旧版采集目录 新版采集目录 输出.csv`。按每步最慢 Rank 的 Task Duration 汇总每个交替周期，取三个热周期的中位数。两类时间来自不同进程，不能直接相减作为 Host 开销。
