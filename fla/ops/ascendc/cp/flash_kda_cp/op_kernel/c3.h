@@ -1618,6 +1618,46 @@ __aicore__ inline void CutTransfer(__gm__ ScanGroup& group, GM_ADDR zero, Segmen
     }
 }
 
+// In a contiguous session Paired only accepts part 0 and a zero cut.
+// The other slot can carry head two without touching either control line.
+// FinishPair publishes both states together. Keep a single ticket per lane
+// until the receiver has copied BOTH payloads out of symmetric memory.
+__aicore__ inline void PairTransfer(__gm__ ScanGroup& group, GM_ADDR zero, Segment seg,
+                                    int ticket, int step, bool receive)
+{
+#if defined(FLA_CP_SESSION) && defined(FLA_CP_FAMILY)
+    const int peer = receive ? seg.from : seg.to;
+    if (peer >= 0 && peer != aclshmem_my_pe()) {
+        constexpr int bytes = STATE_BYTES / 2;
+        const int lane = GetSubBlockIdx();
+        auto first = Bytes(group.right.b) + lane * bytes;
+        auto second = Bytes(group.left.b) + lane * bytes;
+        auto extra = Channels(group).cutChannel[1][lane];
+        StateChannel link(Channels(group).cutChannel[0][lane], bytes);
+        auto poison = SessionFailure(group);
+        if (receive) {
+            if (link.Wait(link.ready, ticket, poison)) {
+                CopyState(first, link.data, bytes);
+                CopyState(second, extra, bytes);
+                link.Release(peer, ticket);
+            } else {
+                aclshmemx_signal_op(group.error[lane], 3, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
+            }
+        } else {
+            aclshmem_putmem_nbi(extra, second, bytes, peer);
+            aclshmem_quiet();
+            link.Send(first, bytes, peer, ticket);
+            if (!link.Wait(link.ack, ticket, poison)) {
+                aclshmemx_signal_op(group.error[lane], 4, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
+            }
+        }
+        return;
+    }
+#endif
+    CutTransfer(group, zero, seg, ticket, receive, true);
+    CutTransfer(group, zero, seg, ticket + step, receive);
+}
+
 // A zero cut never replays the prefix. Its batches can therefore use
 // the full physical cache, including the normally reserved prefix bank.
 #ifdef FLA_CP_FAMILY
@@ -2225,16 +2265,14 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                             PrepareJoin join{&peer, slot, sign * ticket, front / BT};
                             if ASCEND_IS_AIV {
                                 if (pos == v.start) {
-                                    CutTransfer(g, Bytes(seed.b), segment, ticket, true, true);
-                                    CutTransfer(g, Bytes(seed.b), segment, ticket + step, true);
+                                    PairTransfer(g, Bytes(seed.b), segment, ticket, step, true);
                                 }
                             }
                             FinishPair(g, g, output + (pos * heads + wave) * K * 2, heads, span / BT,
                                        !last || segment.to >= 0, span / BT, tail ? &join : nullptr, nullptr, 0, nullptr, step);
                             if ASCEND_IS_AIV {
                                 if (last) {
-                                    CutTransfer(g, Bytes(seed.b), segment, ticket, false, true);
-                                    CutTransfer(g, Bytes(seed.b), segment, ticket + step, false);
+                                    PairTransfer(g, Bytes(seed.b), segment, ticket, step, false);
                                 }
                             }
                         }

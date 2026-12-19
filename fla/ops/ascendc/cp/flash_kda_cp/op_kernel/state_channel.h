@@ -14,8 +14,8 @@ constexpr uint64_t WAIT_CYCLES = 8000000000ULL;
 // tickets (including negative local tickets) keep their exact semantics.
 __aicore__ inline bool WaitTicket(__gm__ int32_t* word, int32_t ticket, __gm__ int32_t* poison)
 {
-#if defined(FLA_CP_SESSION) && defined(FLA_CP_COLUMN_POLL)
-    // Each Columns group polls several local and remote tickets. All of
+#if defined(FLA_CP_SESSION) && defined(FLA_CP_GROUP_POLL)
+    // Each MIX group polls several local and remote tickets. All of
     // them share one sticky error line. Bound aggregate probe traffic to
     // one check per group rotation after checking the first miss.
     unsigned remaining = 0;
@@ -23,7 +23,7 @@ __aicore__ inline bool WaitTicket(__gm__ int32_t* word, int32_t ticket, __gm__ i
     const auto start = AscendC::GetSystemCycle();
     while (!aclshmem_int32_test(word, ACLSHMEM_CMP_EQ, ticket)) {
 #ifdef FLA_CP_SESSION
-#ifdef FLA_CP_COLUMN_POLL
+#ifdef FLA_CP_GROUP_POLL
         if (!remaining) {
             if (poison && !aclshmem_int32_test(poison, ACLSHMEM_CMP_EQ, 0)) return false;
             remaining = TEST_GROUPS + TEST_PREP_HELPERS;
