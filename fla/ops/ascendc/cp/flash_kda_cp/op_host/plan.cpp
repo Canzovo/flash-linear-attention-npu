@@ -144,7 +144,7 @@ void DirectPiece(Progress &r, Progress *prev, int length, const Wave &wave, int 
         constexpr int dependent = reads + W::State / 2;
         const int columnStep = live <= l2Tiles ? std::max(W::SharedColumns, dependent) : W::Columns;
         const int paired = live <= l2Tiles ? 2 * pairStep : W::Pair;
-        const int finish = columns ? columnStep : pair ? paired : W::Direct;
+        int finish = columns ? columnStep : pair ? paired : W::Direct;
         const int tail = wave.Split(span, use).tail / Chunk;
         const int prefix = Tiles(span) - tail;
         // State load and final store. Two subblocks on each Columns
@@ -153,6 +153,14 @@ void DirectPiece(Progress &r, Progress *prev, int length, const Wave &wave, int 
         const Work ready = r.end + HelperReady(wave, tail, unit);
         r.end += prefix * unit;
         if (pos == 0 && prev) {
+            // A late incoming pair leaves the suffix producer running
+            // independently. For a resident assisted pipeline, the two
+            // half-width heads arrive together. Charge the slower of the
+            // read stream and the two interleaved contractions, including
+            // the identity times U. Keep the helper deadline below.
+            if (columns && tail && live <= l2Tiles && prev->end > r.end) {
+                finish = std::max(W::Products + W::D, reads);
+            }
             r.end = std::max(r.end, prev->end) + lanes * W::State;
             prev->end = r.end;
             prev->pending = false;

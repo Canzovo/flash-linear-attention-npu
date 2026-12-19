@@ -238,6 +238,9 @@ def recurrence(plan, heads, main, mode, local, policy):
                     issue = clock[r] + lanes * STATE + (4 if mode == 6 else 0)
                     end = issue + prefix * unit
                     if start == seg.start and receive:
+                        if mode == 6 and tail and size <= 192 * 1024 * 1024 and clock[r - 1] > end:
+                            paired_reads = 2 * (3 * d + 1) + d + d * d
+                            finish = max(3 * d * d + 2 * d, paired_reads)
                         end = max(end, clock[r - 1]) + STATE * lanes
                         clock[r - 1] = end
                         pending.remove(r - 1)
@@ -408,11 +411,14 @@ def test_mix_waves(planner, reference, heads):
     (2, 64, 2048, 4, 16),
     (2, 96, 2048, 4, 24),
     (8, 96, 2048, 6, 24),
-    (8, 96, 8192, 1, 24),
+    (8, 96, 8192, 6, 16),
     (2, 56, 2048, 6, 24),
     (2, 40, 2048, 4, 20),
-    (4, 64, 2048, 4, 16),
-    (8, 96, 4096, 6, 24),
+    (4, 64, 2048, 6, 16),
+    (8, 64, 2048, 6, 16),
+    (8, 64, 4096, 6, 16),
+    (8, 64, 8192, 6, 16),
+    (8, 96, 4096, 6, 16),
     (16, 96, 2048, 1, 24),  # compare critical paths across algorithms
     (64, 96, 8192, 1, 24),  # multi-host scan
 ])

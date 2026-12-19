@@ -1805,8 +1805,14 @@ __aicore__ inline void FinishPair(__gm__ ScanGroup& group, __gm__ ScanGroup& own
         LocalTensor<float> b(TPosition::VECCALC, 32768, (K / 2 * Width));
         LocalTensor<bfloat16_t> tmp0(TPosition::VECCALC, 65536, (K / 2 * Width));
         LocalTensor<bfloat16_t> tmp1(TPosition::VECCALC, 81920, (K / 2 * Width));
-        auto h0 = Gm<float>(Bytes(owner.right.b))[row];
-        auto h1 = Gm<float>(Bytes(owner.left.b))[row];
+        // A Columns lane owns two half-width heads. Keep them contiguous
+        // in the existing full-width state so one ticket covers both.
+        constexpr bool columns = Width != K;
+        constexpr int half = (K / 2) * Width;
+        static_assert(!columns || Width * 2 == K);
+        auto h0 = Gm<float>(Bytes(owner.right.b))[columns ? 2 * row : row];
+        auto h1 = columns ? Gm<float>(Bytes(owner.right.b))[2 * row + half]
+                          : Gm<float>(Bytes(owner.left.b))[row];
         DataCopy(a, h0, (K / 2 * Width));
         DataCopy(b, h1, (K / 2 * Width));
         Fence<HardEvent::MTE2_V>(pipe);
@@ -1872,7 +1878,7 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
                ;
     const Inputs src{q, k, v, gate, beta, aLog, output, view.tokens, view.heads};
     constexpr int width = K / 2, window = DIRECT_TOKENS / BT;
-    constexpr int bytes = K / 2 * width * sizeof(float);
+    static_assert(2 * (K / 2) * width * sizeof(float) == STATE_BYTES / 2);
     static_assert(window == 160 && (FANOUT == 4 || FANOUT == 2));
     static_assert(TEST_GROUPS == 16 && LOCAL_X && OVERLAP_SCAN);
     int worker = GetBlockIdx();
@@ -1950,8 +1956,7 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
                     if ASCEND_IS_AIV {
                         LocalSignal(words+line*step,stamp);
                         if (pos == part.start) {
-                            CutTransfer(owner, Bytes(seed->b), part, tag, true, true, bytes);
-                            CutTransfer(owner, Bytes(seed->b), part, tag+stepHeads, true, false, bytes);
+                            CutTransfer(owner, Bytes(seed->b), part, tag, true, true);
                         }
                         for (int l = 0; l < 4; ++l) LocalWait(words+l*step,stamp,owner);
                         CrossCoreSetFlag<2, PIPE_MTE3>(6);
@@ -1971,8 +1976,7 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
                         CrossCoreWaitFlag<2, PIPE_MTE3>(7);
                         LocalSignal(words+(line+4)*step,stamp);
                         if (last) {
-                            CutTransfer(owner, Bytes(seed->b), part, tag, false, true, bytes);
-                            CutTransfer(owner, Bytes(seed->b), part, tag+stepHeads, false, false, bytes);
+                            CutTransfer(owner, Bytes(seed->b), part, tag, false, true);
                         }
                     }
                 }

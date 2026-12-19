@@ -38,6 +38,9 @@ for primary in 16 20 24; do
             if [[ $route == DIRECT && $split == Pipeline ]]; then
                 extra+=(-DFLA_CP_OUTLINE_PREPARE)
             fi
+            if [[ $route == COLUMNS ]]; then
+                extra+=(-DFLA_CP_COLUMN_POLL)
+            fi
             compile_variant "${extra[@]}" -DFLASH_KDA_CP_PRIMARY="$primary" -DFLASH_KDA_CP_VARIANT="FLASH_KDA_CP_$route" \
                 -DFLASH_KDA_CP_SPLIT="$split" "$here/launch_variant.cpp" -o "$obj" &
             pids+=("$!")
