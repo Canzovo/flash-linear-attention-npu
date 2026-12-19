@@ -1,22 +1,14 @@
 # C3 固定 8 根消融实验
 
-本分支在 `cd208eb7` 上验证跨组和回传改动，只用于 A3 的 G0 配对基准测试。保留原调度和默认倍增。小规模试跑中曾观察到停滞，不能作为生产实现。
+本实验在原版 8 根实现的基础上验证跨组和回传改动，只用于 A3 的 G0 配对基准测试。保留原调度和默认倍增。小规模试跑中曾观察到停滞，不能作为生产实现。
 
 ## 构建
 
-先按父提交的 C3_experiment.md 构建倍增和原版 8 根目标文件。将父提交的配对目录命名为 `v2`，与 `build` 和新实验目录同级。以下命令使用已配置好的 CANN、SHMEM_ROOT 和全新的 OUT 目录。BASE 指向父提交工作树。
-
-```bash
-op=fla/ops/ascendc/cp/flash_kda_cp/op_host
-bash "$BASE/$op/build.sh" "$OUT/build"
-bash "$BASE/$op/build_mr.sh" "$OUT/v2"
-bash "$op/build_mr.sh" "$OUT/review"
-export FLASH_KDA_CP_LIB="$OUT/review/lib/libflash_kda_cp.so"
-```
+沿用 [原配对实验](C3_experiment.md) 的构建步骤。先构建倍增，再由同一个脚本编译原版 8 根和四个增量版本，不需要切换提交。
 
 ## 运行
 
-沿用父提交的启动方式和每 16 个 rank 同机的映射。各 rank 的运行目录一致，测试脚本所在目录加入 PYTHONPATH。每组 8 个 rank。编号 0 为倍增，1 为原 8 根，2 为两阶段四叉，3 按需省略 A，4 进一步将 ACK 等待移到本地放行后，5 进一步合并同一 head 两条 lane 的分发与回传。后四个版本逐项累加。
+沿用原配对实验的启动方式和每 16 个 rank 同机的映射。各 rank 的运行目录一致，测试脚本所在目录加入 PYTHONPATH。每组 8 个 rank。编号 0 为倍增，1 为原 8 根，2 为两阶段四叉，3 按需省略 A，4 进一步将 ACK 等待移到本地放行后，5 进一步合并同一 head 两条 lane 的分发与回传。后四个版本逐项累加。
 
 ```bash
 python sym8.py
