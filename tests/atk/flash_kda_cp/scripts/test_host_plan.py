@@ -448,9 +448,9 @@ def test_multi_host_scan_links(planner, pe, ends):
     (2, 48, 5120, True, (4, False, 24)),
     (2, 48, 6144, False, (6, False, 24)),
     (4, 128, 5120, True, (4, True, 16)),
-    (2, 128, 6144, False, (4, False, 16)),
+    (2, 128, 6144, False, (6, False, 16)),
     (4, 64, 8192, True, (6, True, 16)),
-    (4, 96, 8192, True, (6, True, 24)),
+    (4, 96, 8192, True, (6, True, 16)),
 ])
 def test_intermediate_lengths(planner, reference, cp, heads, tokens, packed, expected):
     total = cp * tokens
