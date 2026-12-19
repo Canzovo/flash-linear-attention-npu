@@ -2130,6 +2130,10 @@ __aicore__ inline void PreparePrefix(__gm__ ScanGroup& group, __gm__ PrepHelper&
     }
 }
 
+#ifdef FLA_CP_MR_EXPERIMENT
+#include "c3_multiroot.h"
+#endif
+
 template<uint32_t Gate, int TreeGroups = 0, bool Cut = false, int Helpers = 0, bool Pair = false, int Primary = TEST_GROUPS, PrepPolicy Policy = PrepPolicy::Mixed>
 __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k,
                                    GM_ADDR v, GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output,
@@ -2439,7 +2443,11 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                             auto* nodes = reinterpret_cast<__gm__ TreeLinks*>(meta + sizeof(View));
                             TreePrefix(group, Bytes(seed.b), extra[worker], nodes[i], ticket);
                         } else {
+#ifdef FLA_CP_MR_EXPERIMENT
+                            MultiRoot(workers, worker, Bytes(seed.b), view, ticket);
+#else
                             Prefix(group, Bytes(seed.b), links[i], seg, ticket);
+#endif
                         }
                     }
                     PrepareJoin join{suffix ? helpers + worker / Fan : nullptr,
