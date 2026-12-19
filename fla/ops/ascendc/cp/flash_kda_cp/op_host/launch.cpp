@@ -12,9 +12,18 @@
 namespace FlashKdaCp {
 template<int RouteId, int Primary, PrepPolicy Policy>
 void LaunchMr(const ForwardArgs &a);
+template<int RouteId, int Primary, PrepPolicy Policy>
+void LaunchRev2(const ForwardArgs &a);
+template<int RouteId, int Primary, PrepPolicy Policy>
+void LaunchRev3(const ForwardArgs &a);
+template<int RouteId, int Primary, PrepPolicy Policy>
+void LaunchRev4(const ForwardArgs &a);
+template<int RouteId, int Primary, PrepPolicy Policy>
+void LaunchRev5(const ForwardArgs &a);
 }
-static bool useMr = false;
-extern "C" void FlashKdaCpTestSelect(int mr) { useMr = mr != 0; }
+int mrChoice=0;
+#define useMr (mrChoice==1)
+extern "C" void FlashKdaCpTestSelect(int mr) { mrChoice=mr; }
 #endif
 
 using namespace FlashKdaCp;
@@ -266,6 +275,45 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
     const ForwardArgs args{stream, ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch};
     const auto key = GET_TPL_TILING_KEY(gate, scan, static_cast<unsigned>(ArenaGroups - currentPrimary),
                                         static_cast<unsigned>(currentSplit));
+#ifdef FLA_CP_MR_EXPERIMENT
+    if (mrChoice>=2) {
+        if (scan!=FLASH_KDA_CP_SCAN) return -1;
+        ++nextEpoch;
+        if (mrChoice==2 && currentPrimary==16 && currentSplit==PrepPolicy::Lookahead) {
+            LaunchRev2<FLASH_KDA_CP_SCAN,16,PrepPolicy::Lookahead>(args);
+            return 0;
+        }
+        if (mrChoice==2 && currentPrimary==24 && currentSplit==PrepPolicy::None) {
+            LaunchRev2<FLASH_KDA_CP_SCAN,24,PrepPolicy::None>(args);
+            return 0;
+        }
+        if (mrChoice==3 && currentPrimary==16 && currentSplit==PrepPolicy::Lookahead) {
+            LaunchRev3<FLASH_KDA_CP_SCAN,16,PrepPolicy::Lookahead>(args);
+            return 0;
+        }
+        if (mrChoice==3 && currentPrimary==24 && currentSplit==PrepPolicy::None) {
+            LaunchRev3<FLASH_KDA_CP_SCAN,24,PrepPolicy::None>(args);
+            return 0;
+        }
+        if (mrChoice==4 && currentPrimary==16 && currentSplit==PrepPolicy::Lookahead) {
+            LaunchRev4<FLASH_KDA_CP_SCAN,16,PrepPolicy::Lookahead>(args);
+            return 0;
+        }
+        if (mrChoice==4 && currentPrimary==24 && currentSplit==PrepPolicy::None) {
+            LaunchRev4<FLASH_KDA_CP_SCAN,24,PrepPolicy::None>(args);
+            return 0;
+        }
+        if (mrChoice==5 && currentPrimary==16 && currentSplit==PrepPolicy::Lookahead) {
+            LaunchRev5<FLASH_KDA_CP_SCAN,16,PrepPolicy::Lookahead>(args);
+            return 0;
+        }
+        if (mrChoice==5 && currentPrimary==24 && currentSplit==PrepPolicy::None) {
+            LaunchRev5<FLASH_KDA_CP_SCAN,24,PrepPolicy::None>(args);
+            return 0;
+        }
+        return -1;
+    }
+#endif
     if (currentPrimary == 24) return LaunchMix<24, PrepPolicy::None>(key, args);
     if (currentPrimary == 20) return LaunchAssisted<20>(key, args);
     return LaunchAssisted<16>(key, args);

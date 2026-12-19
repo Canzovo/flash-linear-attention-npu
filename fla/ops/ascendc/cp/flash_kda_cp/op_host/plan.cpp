@@ -431,6 +431,24 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
         int target = base + (8 << d);
         m[12 + d] = base && target < t.world && p.parts[target][0].first < base;
     }
+    {
+        constexpr int w=8;
+        for (int j=24;j<28;++j) m[j]=0;
+        // Phase one sends a local summary, phase two an exclusive four-group window.
+        for(int i=0;i<7;++i) {
+            const int dist=w*(i<4 ? i+1 : (i-3)*4);
+            const int end=base+(i<4?w:0);
+            const int start=base-(i<4?0:4*w);
+            if(base+dist<t.world && p.parts[base+dist][0].first<end) {
+                m[24]|=1<<i;
+                if(p.parts[base+dist][0].first>=start) m[26]|=1<<i;
+            }
+            if(base>=dist && p.parts[base][0].first<end-dist) {
+                m[25]|=1<<i;
+                if(p.parts[base][0].first>=start-dist) m[27]|=1<<i;
+            }
+        }
+    }
 #endif
     return true;
 }

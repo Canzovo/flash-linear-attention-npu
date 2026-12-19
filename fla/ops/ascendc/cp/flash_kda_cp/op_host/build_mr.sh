@@ -23,19 +23,26 @@ compile_variant() {
     -c "$@"
 }
 pids=()
-for primary in 16 24; do
-    split=Lookahead
-    if ((primary == 24)); then split=None; fi
-    compile_variant -DFLA_CP_MR_EXPERIMENT -DLaunchVariant=LaunchMr -DKdaCpScan=KdaCpScanMR \
-        -DFLASH_KDA_CP_PRIMARY="$primary" -DFLASH_KDA_CP_VARIANT=FLASH_KDA_CP_SCAN \
-        -DFLASH_KDA_CP_SPLIT="$split" "$here/launch_variant.cpp" -o "mr_$primary.o" &
-    pids+=("$!")
+for rev in 2 3 4 5; do
+    state=1; late=0; whole=0
+    if ((rev==2)); then state=0; fi
+    if ((rev>=4)); then late=1; fi
+    if ((rev==5)); then whole=1; fi
+    for primary in 16 24; do
+        split=Lookahead
+        if ((primary==24)); then split=None; fi
+        compile_variant -DMR_E=$state -DMR_LATE=$late -DMR_WHOLE=$whole \
+            -DFLA_CP_MR_EXPERIMENT -DLaunchVariant=LaunchRev$rev -DKdaCpScan=KdaCpScanRev$rev \
+            -DFLASH_KDA_CP_PRIMARY="$primary" -DFLASH_KDA_CP_VARIANT=FLASH_KDA_CP_SCAN \
+            -DFLASH_KDA_CP_SPLIT="$split" "$here/launch_variant.cpp" -o "rev${rev}_$primary.o" &
+        pids+=("$!")
+    done
 done
-compile_variant -DFLA_CP_MR_EXPERIMENT -DFLA_CP_SEPARATE_VARIANTS "$here/launch.cpp" -o launch.o &
+compile_variant -DMR_E=0 -DMR_LATE=0 -DMR_WHOLE=0 -DFLA_CP_MR_EXPERIMENT -DFLA_CP_SEPARATE_VARIANTS "$here/launch.cpp" -o launch.o &
 pids+=("$!")
 g++ -std=c++17 -fPIC -O2 -ffp-contract=off -DFLA_CP_MR_EXPERIMENT -I"$sdk/include" -I"$here" -c "$here/plan.cpp" -o plan.o
 for pid in "${pids[@]}"; do wait "$pid"; done
-bisheng -shared --cce-fatobj-link --npu-arch=dav-2201 launch.o mr_*.o ../build/variant_*.o plan.o ../build/flash_kda_cp.o \
+bisheng -shared --cce-fatobj-link --npu-arch=dav-2201 launch.o rev*.o ../v2/mr_*.o ../build/variant_*.o plan.o ../build/flash_kda_cp.o \
     -L"$shmem/build/lib" -L"$sdk/lib64" -lshmem -lshmem_utils -lascendcl -lruntime \
     -lstdc++ -lm -ldl -lpthread -Wl,--version-script="$here/exports.map" \
     -o lib/libflash_kda_cp.so
