@@ -408,6 +408,30 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
             meta[out.words++] = 0; // direct recurrence, no summary prefix
         }
     }
+#ifdef FLA_CP_MR_EXPERIMENT
+    // Only the paired C3 benchmark uses spare segment words. Fail closed
+    // on nonidentity PEs, partial stripes and intra-rank sequence breaks.
+    if (out.route != FLASH_KDA_CP_SCAN || out.primary % 8 || t.world % 8) return false;
+    for (int j = 0; j < t.world; ++j) {
+        if (p.parts[j].size() != 1 || t.rankToPe[j] != j ||
+            t.hostByPe[j] != t.hostByPe[j / 8 * 8]) return false;
+    }
+    auto *m = meta + 8;
+    int base = rank / 8 * 8;
+    m[0] = rank;
+    m[1] = t.world / 8;
+    m[11] = 0;
+    for (int j = 0; j < 8; ++j) {
+        const auto &piece = p.parts[base + j][0];
+        m[2 + j] = piece.first - base;
+        if (piece.last > base + j) m[11] |= 1 << j;
+    }
+    m[10] = base ? p.parts[base - 1][0].first : 0;
+    for (int d = 0; d < 4; ++d) {
+        int target = base + (8 << d);
+        m[12 + d] = base && target < t.world && p.parts[target][0].first < base;
+    }
+#endif
     return true;
 }
 } // namespace FlashKdaCp::Host

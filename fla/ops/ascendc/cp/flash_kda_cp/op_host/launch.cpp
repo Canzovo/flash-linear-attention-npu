@@ -8,6 +8,15 @@
 #include "launch_variant.h"
 #endif
 
+#ifdef FLA_CP_MR_EXPERIMENT
+namespace FlashKdaCp {
+template<int RouteId, int Primary, PrepPolicy Policy>
+void LaunchMr(const ForwardArgs &a);
+}
+static bool useMr = false;
+extern "C" void FlashKdaCpTestSelect(int mr) { useMr = mr != 0; }
+#endif
+
 using namespace FlashKdaCp;
 namespace {
 uint8_t* arena = nullptr;
@@ -185,7 +194,14 @@ static int LaunchMix(uint64_t key, const ForwardArgs &args)
     constexpr unsigned aux = ArenaGroups - Primary;
     constexpr unsigned split = static_cast<unsigned>(Policy);
     if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_SCAN, aux, split)) {
-        LaunchVariant<FLASH_KDA_CP_SCAN, Primary, Policy>(args);
+#ifdef FLA_CP_MR_EXPERIMENT
+        if (useMr) {
+            if constexpr ((Primary == 16 && Policy == PrepPolicy::Lookahead) || (Primary == 24 && Policy == PrepPolicy::None)) {
+                LaunchMr<FLASH_KDA_CP_SCAN, Primary, Policy>(args);
+            } else return -1;
+        } else
+#endif
+        { LaunchVariant<FLASH_KDA_CP_SCAN, Primary, Policy>(args); }
     } else if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_DIRECT, aux, split)) {
         LaunchVariant<FLASH_KDA_CP_DIRECT, Primary, Policy>(args);
     } else if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_PAIRED, aux, split)) {
@@ -207,7 +223,12 @@ static int LaunchAssisted(uint64_t key, const ForwardArgs &args)
         if (currentSplit == PrepPolicy::Lookahead) {
             constexpr unsigned split = static_cast<unsigned>(PrepPolicy::Lookahead);
             if (key != GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_SCAN, ArenaGroups - Primary, split)) return -1;
-            LaunchVariant<FLASH_KDA_CP_SCAN, Primary, PrepPolicy::Lookahead>(args);
+#ifdef FLA_CP_MR_EXPERIMENT
+            if (useMr) {
+                LaunchMr<FLASH_KDA_CP_SCAN, Primary, PrepPolicy::Lookahead>(args);
+            } else
+#endif
+            { LaunchVariant<FLASH_KDA_CP_SCAN, Primary, PrepPolicy::Lookahead>(args); }
             ++nextEpoch;
             return 0;
         }
