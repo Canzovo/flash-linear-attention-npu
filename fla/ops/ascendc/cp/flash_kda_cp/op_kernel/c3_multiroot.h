@@ -227,6 +227,14 @@ __aicore__ inline void MultiRoot(__gm__ ScanGroup* workers, int worker, GM_ADDR 
         if ASCEND_IS_AIV { LocalWait(MrFlag(last, 3), token, g); }
         MrState(g, local, MrData(stripe[resultIndex], 3), g.right);
     }
+    // B is sent by lane 0 but consumed by both lanes. Join the two
+    // retirement lists before returning any scatter or doubling credit.
+    if ASCEND_IS_AIC {
+        if (k == 7) {
+            CrossCoreWaitFlag<2, PIPE_MTE2>(6);
+            CrossCoreSetFlag<2, PIPE_MTE2>(7);
+        }
+    }
     if ASCEND_IS_AIV {
         // Gather just B, shifted by one leaf. Slot reuse requires both
         // the remote copy acknowledgement and retirement of local readers.
@@ -242,16 +250,24 @@ __aicore__ inline void MultiRoot(__gm__ ScanGroup* workers, int worker, GM_ADDR 
         if (receive) {
             LocalWait(in.ready, token, g);
             CopyHalf(Bytes(g.left.b) + off, in.data);
-            in.Release(root, token);
+            // Data is indexed by source r at the receiver. Credits must
+            // instead be indexed by destination r at the sender. A root
+            // has up to eight live sends with the same token per lane.
+            out.Release(root, token);
         } else {
             CopyHalf(Bytes(g.left.b) + off, zero + off);
         }
-        if (publish) LocalWait(out.ack, token, g);
+        if (publish) {
+            StateChannel credit(MrShift(stripe[dst], lane), STATE_BYTES / 2);
+            LocalWait(credit.ack, token, g);
+        }
         if (k != 7) {
             LocalSignal(MrFlag(g, 4), token);
             LocalWait(MrFlag(last, 5), token, g);
         } else {
             for (int j = 0; j < 7; ++j) LocalWait(MrFlag(stripe[j], 4), token, g);
+            CrossCoreSetFlag<2, PIPE_MTE3>(6);
+            CrossCoreWaitFlag<2, PIPE_MTE2>(7);
             if (carry) {
                 MrWire(MrSlot(last, 3)).Release(rank - 8, token);
                 for (int d = 0; (1 << d) < nodes - 1; ++d) {
@@ -264,7 +280,9 @@ __aicore__ inline void MultiRoot(__gm__ ScanGroup* workers, int worker, GM_ADDR 
             if (active) LocalWait(MrWire(MrSlot(last, 3)).ack, token, g);
             LocalSignal(MrFlag(last, 5), token);
         }
-        if (active) MrWire(MrSlot(g, 0)).Release(root, token);
-        if (send) LocalWait(MrWire(MrSlot(stripe[r], 0)).ack, token, g);
+        // Transpose the scatter credit as well. Releasing the received
+        // slot would let the fastest root acknowledge all eight copies.
+        if (active) MrWire(MrSlot(stripe[r], 0)).Release(root, token);
+        if (send) LocalWait(MrWire(MrSlot(g, 0)).ack, token, g);
     }
 }
