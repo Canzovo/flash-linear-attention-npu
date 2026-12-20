@@ -524,3 +524,39 @@ extern "C" int split(int n, int h, int m, int use, int bank, int policy)
                             assert front == 0
                         if not tail or m == 24:
                             assert (tail, front) == (0, 0)
+
+
+@pytest.mark.parametrize("tokens", [
+    1, 17, 63, 64, 65, 127, 128, 129, 5119, 5120, 5121, 8191, 8192, 8193,
+    16383, 16384, 16385, 32768, 49152, 65535, 65536, 65537, 98304, 131072, 262144,
+])
+def test_window_boundaries(planner, reference, tokens):
+    for world in (2, 16, 32):
+        pe = list(range(world))
+        nodes = [r // 16 for r in pe]
+        total = world * tokens
+        for edges in ([0, total], [0, 1, total]):
+            plan = build_plan(edges, pe, hosts_by_pe=nodes)
+            expected = reference(plan, 128, nodes, tokens)
+            for rank in (0, world - 1):
+                mode, local, main, _, meta = planner(pe, nodes, 128, tokens, edges, rank)
+                assert (mode, local, main) == expected
+                assert meta[:2] == [tokens, 128]
+
+
+@pytest.mark.parametrize("tokens", [(1 << 31) - 1, (1 << 31) - 128])
+def test_wide_global_edges(planner, tokens):
+    world = 128
+    pe = list(range(world))
+    nodes = [r // 16 for r in pe]
+    total = world * tokens
+    edges = [0, tokens + 7, total - 33, total]
+    for rank, boundary in ((1, 7), (world - 1, tokens - 33)):
+        mode, _, _, longest, meta = planner(pe, nodes, 128, tokens, edges, rank)
+        assert mode == 1
+        assert meta[:5] == [tokens, 128, 2, 0, boundary]
+        assert meta[8:10] == [boundary, tokens]
+        assert longest == max(boundary, tokens - boundary)
+    assert planner(pe, nodes, 128, tokens, [0, total - 1]) is None
+    assert planner(pe, nodes, 128, tokens, [0, total + 1]) is None
+    assert planner(pe, nodes, 128, 0, [0, 0]) is None

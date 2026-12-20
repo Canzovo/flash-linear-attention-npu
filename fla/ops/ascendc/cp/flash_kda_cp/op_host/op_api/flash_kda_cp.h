@@ -19,7 +19,7 @@ typedef struct {
 
 typedef struct {
     int32_t heads;
-    int32_t tokens;               // local length
+    int32_t tokens;               // positive local length; compute world * tokens in int64
     int32_t boundaryCount;
     const int64_t *cuSeqlens;     // global, strictly increasing from zero
 } FlashKdaCpShape;

@@ -145,9 +145,9 @@ extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int
     const int configured = HELPERS;
 #endif
     if (!arena || scan < 1 || scan == 5 || scan > 6 || !(session.mask & Route(scan)) || !result ||
-        tokens < 1 || tokens > 16384 ||
+        tokens < 1 ||
         longest < 1 || longest > tokens || (single != (tokens == longest))) return -1;
-    int tiles = (longest + FlashKdaCp::BT - 1) / FlashKdaCp::BT;
+    int tiles = 1 + (longest - 1) / FlashKdaCp::BT;
     int main = tiles < CACHE_TILES ? tiles : CACHE_TILES;
     int capacity = tiles;
     int helpers = configured;

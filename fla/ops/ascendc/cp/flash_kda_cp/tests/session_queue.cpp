@@ -86,7 +86,7 @@ int main()
     FlashKdaCpTopology top{2, 0, pe, host};
     FlashKdaCpInfo info{};
     auto prepare = [&](int n) {
-        int64_t cu[] = {0, n * 2};
+        int64_t cu[] = {0, int64_t(n) * 2};
         FlashKdaCpShape shape{32, n, 2, cu};
         return FlashKdaCpPrepare(&shape, &info);
     };
@@ -94,14 +94,14 @@ int main()
     assert(!FlashKdaCpOpen(&top, "test", pe));
     assert(prepare(0) && send());
     for (int i = 0; i < 150; ++i) {
-        int n = i % 2 ? 1 : 16384;
+        int n = i % 2 ? 1 : (i % 4 ? 16384 : INT32_MAX);
         assert(!prepare(n) && !prepare(n) && !send());
     }
     assert(!prepare(1) && !send());
     assert(waits > 0 && drains == 0 && uploads == 150 && observed.size() < 150);
     while (!queue.empty()) Step();
     assert(!FlashKdaCpCheck() && observed.size() == 151);
-    for (int i = 0; i < 150; ++i) assert(observed[i] == (i % 2 ? 1 : 16384));
+    for (int i = 0; i < 150; ++i) assert(observed[i] == (i % 2 ? 1 : (i % 4 ? 16384 : INT32_MAX)));
     assert(observed.back() == 1);
     poison[0] = 1;
     assert(!send());

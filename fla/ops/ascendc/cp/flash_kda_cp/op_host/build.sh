@@ -35,7 +35,7 @@ for primary in 16 20 24; do
         for split in "${policies[@]}"; do
             obj="variant_${primary}_${route}_${split}.o"
             extra=()
-            if [[ $route == DIRECT && $split == Pipeline ]]; then
+            if [[ $route == DIRECT && $split == Pipeline ]] || [[ $route == PAIRED && $primary == 24 ]]; then
                 extra+=(-DFLA_CP_OUTLINE_PREPARE)
             fi
             if [[ $route != DIRECT ]]; then

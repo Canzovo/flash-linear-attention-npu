@@ -22,7 +22,7 @@ namespace W = TileWork;
 static_assert(Chunk == W::Chunk);
 constexpr int BankWork = 3 * W::D + 1 + 1; // W,U,Kg,Aqk,decay (rounded)
 
-int Tiles(int length) { return (length + Chunk - 1) / Chunk; }
+int Tiles(int length) { return length / Chunk + (length % Chunk != 0); }
 
 struct Piece {
     int begin;
@@ -48,23 +48,26 @@ bool PartitionSequences(int world, const FlashKdaCpShape &shape, Partition &p)
     const int n = shape.tokens;
     const auto *edges = shape.cuSeqlens;
     const int count = shape.boundaryCount;
-    if (!edges || n < 1 || n > 16384 || count < 2 || count > world * MaxSegments + 1 ||
+    const int64_t total = int64_t(world) * n;
+    if (!edges || n < 1 || count < 2 || count > world * MaxSegments + 1 ||
         (shape.heads < 24 || shape.heads > 128 || shape.heads % 8 != 0) ||
-        edges[0] != 0 || edges[count - 1] != world * n) {
+        edges[0] != 0 || edges[count - 1] != total) {
         return false;
     }
     p.parts.resize(world);
     for (int i = 1; i < count; ++i) {
-        if (edges[i] <= edges[i - 1] || edges[i] > world * n) return false;
-        const int lo = static_cast<int>(edges[i - 1]);
-        const int hi = static_cast<int>(edges[i]);
-        const int first = lo / n;
-        const int last = (hi - 1) / n;
+        if (edges[i] <= edges[i - 1] || edges[i] > total) return false;
+        const int64_t lo = edges[i - 1];
+        const int64_t hi = edges[i];
+        const int first = static_cast<int>(lo / n);
+        const int last = static_cast<int>((hi - 1) / n);
         p.chains.push_back({first, last, static_cast<int>(p.parts[first].size())});
         for (int r = first; r <= last; ++r) {
             if (p.parts[r].size() >= MaxSegments) return false;
-            const int begin = std::max(0, lo - r * n);
-            const int end = std::min(n, hi - r * n);
+            // Narrow only after intersecting with this rank's [base, base + n).
+            const int64_t base = int64_t(r) * n;
+            const int begin = static_cast<int>(std::max(lo, base) - base);
+            const int end = static_cast<int>(std::min(hi, base + n) - base);
             p.parts[r].push_back({begin, end, first, last});
             p.aligned &= (end - begin) % (2 * Chunk) == 0;
         }
@@ -130,8 +133,12 @@ void DirectPiece(Progress &r, Progress *prev, int length, const Wave &wave, int 
     constexpr int pairStep = std::max({W::Products + W::D, W::Shared + W::D + W::H,
                                        W::State + W::D, W::Update});
     const auto use = pair ? PrepUse::Pair : columns ? PrepUse::Columns : PrepUse::Direct;
-    for (int pos = 0; pos < length; pos += width) {
+    // Only the first window waits for the predecessor. Every subsequent
+    // full window has the same incremental cost, including the helper join.
+    for (int pos = 0; pos < length;) {
+        const Work before = r.end;
         const int span = std::min(width, length - pos);
+        const int repeats = pos && span == width ? (length - pos) / width : 1;
         // Lower bound on the reusable set (W, Kg, Qg, Aqk and U).
         // CANN's 24-core A3 platform descriptors report 192 MiB L2.
         // Beyond capacity charge both columns for shared reads and use
@@ -166,6 +173,8 @@ void DirectPiece(Progress &r, Progress *prev, int length, const Wave &wave, int 
             prev->pending = false;
         }
         r.end = std::max(r.end + prefix * finish, ready) + tail * finish + lanes * W::State;
+        r.end += (repeats - 1) * (r.end - before);
+        pos += repeats * span;
     }
 }
 
@@ -255,8 +264,8 @@ Work Scan(const Partition &p, int heads, int tokens, int primary, PrepPolicy pol
                 const Work work = (prefix - front) * unit + (summary ? prefix * summaryWork : 0);
                 const int remaining = blocks - Tiles(extent);
                 end[i] += W::State + std::max(work, ready) +
-                          (remaining + (evicted - banks) * SpareTiles) * unit +
-                          (summary ? (remaining + tail) * summaryWork : 0) + banks * SpareTiles * BankWork;
+                          (Work(remaining) + (evicted - banks) * SpareTiles) * unit +
+                          (summary ? (Work(remaining) + tail) * summaryWork : 0) + Work(banks) * SpareTiles * BankWork;
             }
             // Last rank consumes the exclusive entry only.
             for (int step = 1; step < last - first; step *= 2) {
@@ -264,7 +273,7 @@ Work Scan(const Partition &p, int heads, int tokens, int primary, PrepPolicy pol
             }
             Exchange(end, drain, first, last, 1, W::State / 2, 0);
             for (int i = first; i <= last; ++i) {
-                end[i] = std::max(end[i], drain[i]) + Tiles(count(i)) * W::Direct + W::State;
+                end[i] = std::max(end[i], drain[i]) + Work(Tiles(count(i))) * W::Direct + W::State;
             }
         }
     }
@@ -297,7 +306,8 @@ PrepPolicy Rounding(const Partition &p, int route, int main)
             else if (n >= width) record(width);
         } else {
             for (const auto &piece : pieces) {
-                for (int n = piece.Length(); n > 0; n -= width) record(std::min(n, width));
+                if (piece.Length() >= width) record(width);
+                record(piece.Length() % width);
             }
         }
         if (lower && upper) return PrepPolicy::Mixed;
