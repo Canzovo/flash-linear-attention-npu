@@ -450,10 +450,22 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             DataCopyPad(work_[offset],raw[s*2048],p,pad);
         }
     }
+    // A full session tile has no dtBias. Keep -beta in its retired
+    // bias slice through LowerAndAqk, and restore +beta for RHS V.
+#ifdef FLA_CP_ALIGNED_PREPARE
+    static constexpr bool SignedBeta = OnePhysicalHead && Gate == 2 && NegateRhsK;
+#else
+    static constexpr bool SignedBeta = false;
+#endif
     template<bool Exp2> __aicore__ inline void RhsAndOutputs(uint32_t slot) {
         const auto &t=a_.tiling;uint32_t count=w_.rows*128,h=w_.head[lane_];
         auto factor=work_,values=work_[8192];auto rhs=q_[8192],qg=k_[8192];
-        Brcb(blocks_,beta_,8,{1,8});VBarrier();
+        if constexpr (SignedBeta) {
+            Muls(small_[256],beta_,-1.0F,64);VBarrier();
+            Brcb(blocks_,small_[256],8,{1,8});VBarrier();
+        } else {
+            Brcb(blocks_,beta_,8,{1,8});VBarrier();
+        }
         Adds(factor,g_,0.0F,count);VBarrier();Factor<Exp2>(factor,count,-80,80);
 #ifdef FLA_CP_OVERLAP
         // ScorePayload keeps FP32 K in the upper half of work_. Only the lower
@@ -465,7 +477,11 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         Cast(rhs,values,RoundMode::CAST_RINT,count);VBarrier();Cast(values,rhs,RoundMode::CAST_NONE,count);VBarrier();
         RowMultiply(values,values,blocks_,w_.rows,128);
         // Private CP buffer stores -W. All CP consumers add its products.
-        if constexpr(NegateRhsK) {Muls(values,values,-1.0F,count);VBarrier();}
+        if constexpr (SignedBeta) {
+            Brcb(blocks_,beta_,8,{1,8});VBarrier();
+        } else if constexpr (NegateRhsK) {
+            Muls(values,values,-1.0F,count);VBarrier();
+        }
         if(w_.rows<64) {Duplicate(rhs,bfloat16_t(0),8192);VBarrier();}
         Cast(rhs,values,RoundMode::CAST_RINT,count);VBarrier();
         Write(a_.workspace+base_+RhsK,0,rhs,8192,false);
@@ -677,7 +693,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         if constexpr(Norm!=0 && Gate!=0)Duplicate(small_,0.0F,64);
         VBarrier();
         // Four independent 16-row bands replace the scalar row/beta dispatch.
-        Muls(small_[256],beta_,-1.0F,64);VBarrier();
+        if constexpr(!SignedBeta) {Muls(small_[256],beta_,-1.0F,64);VBarrier();}
         Brcb(blocks_,small_[256],8,{1,8});VBarrier();
         SetCmpMask(triangle_[ZeroSelectMask].template ReinterpretCast<uint16_t>());VBarrier();
         for(uint32_t band=0;band<bands;++band) {
@@ -833,6 +849,21 @@ public:
         BindTensor(beta_,bytes,UbSmall+512,256);BindTensor(bias_,bytes,UbSmall+1024,512);
         BindTensor(blocks_,bytes,UbSmall+4096,2048);
         if(core_<a_.tiling.usedCoreNum){
+#if defined(FLA_CP_ALIGNED_PREPARE) && defined(FLA_CP_SESSION)
+            // DMA reads only immutable session ranges. Both destinations are
+            // disjoint from beta and A_log. No buffer is shared with the next job.
+            if constexpr (Norm == 1 && Gate == 2 && OnePhysicalHead) {
+                static_assert(InverseStepMask + 15 * 32 <= MaskBytes);
+                static_assert(MaskBytes <= UbBytes - UbMask);
+                auto table = a_.workspace + GroupBytes;
+                DataCopy(triangle_, Gm<uint8_t>(table), MaskBytes);
+                DataCopy(small_[InverseGatherIndexSmall].template ReinterpretCast<uint32_t>(),
+                         Gm<uint32_t>(table + MaskBytes), IndexCount);
+                Mte2ToV();
+                InitALogCache();
+                return;
+            }
+#endif
             {
                 auto offsets=small_[InverseGatherIndexSmall].template ReinterpretCast<uint32_t>();
                 if constexpr(Norm!=0 && Gate!=0) {
@@ -857,22 +888,37 @@ public:
             InitALogCache();TriangleOnce();IdentityOnce();
         }
     }
-    __aicore__ inline void Process() {
+    template<bool Full = false> __aicore__ inline void Process() {
         if(core_>=a_.tiling.usedCoreNum)return;
         uint32_t generation=0;
-        for(uint64_t job=core_;job<WorkCount(a_.tiling);job+=a_.tiling.usedCoreNum,++generation) {
-            uint64_t workJob=job;
-            if constexpr(Norm!=0 && Gate!=0)workJob=RotateWork(a_.tiling,job,core_,generation);
-            uint32_t slot=generation&1;w_=Describe(a_,workJob);base_=GmLane(core_,slot,lane_);
+        const uint64_t jobs = Full ? a_.tiling.totalChunks : WorkCount(a_.tiling);
+        for(uint64_t job=core_;job<jobs;job+=a_.tiling.usedCoreNum,++generation) {
+            if constexpr (Full) {
+                w_ = PairedWork(generation);
+            } else {
+                uint64_t workJob=job;
+                if constexpr(Norm!=0 && Gate!=0)workJob=RotateWork(a_.tiling,job,core_,generation);
+                w_=Describe(a_,workJob);
+            }
+            uint32_t slot=generation&1;base_=GmLane(core_,slot,lane_);
             CrossCoreWaitFlag<0x2,PIPE_MTE3>(6+slot);
             if(w_.active[lane_]&&w_.rows) {
-                Prepare();
-                if(a_.tiling.useExp2)ScorePayload<true>(slot);else ScorePayload<false>(slot);
+#ifdef FLA_CP_OVERLAP
+                if constexpr (Full) {
+                    PrepareFull();
+                    ScorePayload<false>(slot);
+                } else
+#endif
+                {
+                    Prepare();
+                    if(a_.tiling.useExp2)ScorePayload<true>(slot);else ScorePayload<false>(slot);
+                }
             }
             PublishCache(Gm<uint8_t>(a_.workspace+base_));
             CrossCoreSetFlag<0x2,PIPE_MTE3>(slot);
             if(w_.active[lane_]&&w_.rows) {
-                if(a_.tiling.useExp2)RhsAndOutputs<true>(slot);else RhsAndOutputs<false>(slot);
+                if constexpr (Full) RhsAndOutputs<false>(slot);
+                else if(a_.tiling.useExp2)RhsAndOutputs<true>(slot);else RhsAndOutputs<false>(slot);
             }
             CrossCoreSetFlag<0x2,PIPE_MTE3>(RhsReadyBase+slot);
             if(w_.active[lane_]&&w_.rows) {

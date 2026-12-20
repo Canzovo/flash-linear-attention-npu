@@ -403,14 +403,20 @@ public:
         }
         SetFlag<HardEvent::FIX_M>(cFree_);
     }
-    __aicore__ inline void Process() {
+    template<bool Full = false> __aicore__ inline void Process() {
         if(core_>=a_.tiling.usedCoreNum)return;
         CrossCoreSetFlag<0x2,PIPE_FIX>(6);CrossCoreSetFlag<0x2,PIPE_FIX>(7);
         uint32_t generation=0;
-        for(uint64_t job=core_;job<WorkCount(a_.tiling);job+=a_.tiling.usedCoreNum,++generation) {
-            uint64_t workJob=job;
-            if constexpr(Norm!=0 && Gate!=0)workJob=RotateWork(a_.tiling,job,core_,generation);
-            slot_=generation&1;w_=Describe(a_,workJob);
+        const uint64_t jobs = Full ? a_.tiling.totalChunks : WorkCount(a_.tiling);
+        for(uint64_t job=core_;job<jobs;job+=a_.tiling.usedCoreNum,++generation) {
+            if constexpr (Full) {
+                w_ = PairedWork(generation);
+            } else {
+                uint64_t workJob=job;
+                if constexpr(Norm!=0 && Gate!=0)workJob=RotateWork(a_.tiling,job,core_,generation);
+                w_=Describe(a_,workJob);
+            }
+            slot_=generation&1;
             const uint32_t bands=(w_.rows+15)/16;
             bool early=false;
 #ifdef FLA_CP_OVERLAP

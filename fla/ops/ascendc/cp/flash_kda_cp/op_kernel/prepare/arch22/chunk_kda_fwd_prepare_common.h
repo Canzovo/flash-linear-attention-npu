@@ -31,6 +31,16 @@ __aicore__ inline uint64_t RotateWork(const PrepareRuntimeTiling &t,uint64_t cur
     // The same physical core/slot owns all buffers and flags as before.
     return begin+offset;
 }
+// In aligned direct variants a pair is the two halves of one BNSD head.
+__aicore__ inline Work PairedWork(uint32_t generation) {
+    Work w;
+    w.token = generation * Rows;
+    w.rows = Rows;
+    w.head[1] = w.qh[1] = 1;
+    w.active[0] = w.active[1] = true;
+    w.owner[0] = w.owner[1] = true;
+    return w;
+}
 __aicore__ inline Work Describe(const PrepareKernelArgs &a,uint64_t job) {
     const auto &t=a.tiling; Work w;
     uint32_t pairs=(t.valueHeadNum+1)/2, chunk=job/pairs, pair=job%pairs;

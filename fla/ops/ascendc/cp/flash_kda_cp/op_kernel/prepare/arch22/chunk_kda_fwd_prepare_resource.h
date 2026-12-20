@@ -25,6 +25,9 @@ static_assert(MergeFp32+32*32*sizeof(float)<=InverseChoice && InverseChoice+32<R
 static_assert(FinalCrossFp32+32*32*sizeof(float)<=InverseChoice);
 constexpr uint32_t RhsK=0x1E000, RhsV=0x22000, LaneBytes=0x26000;
 constexpr uint32_t SlotBytes=2*LaneBytes, GroupBytes=2*SlotBytes;
+// Session-only support tables follow the two mutable generations.
+constexpr uint32_t MaskBytes = 1536, IndexCount = 128;
+constexpr uint32_t TableBytes = MaskBytes + IndexCount * sizeof(uint32_t);
 // L1 lane changes meaning only after score has drained. Matrix offsets in bytes.
 constexpr uint32_t L1LaneBytes=0x18000, L1Bytes=2*L1LaneBytes;
 constexpr uint32_t P=0, X=0x2000, Tmp=0x4000, I=0x14000, Power=0x8000;

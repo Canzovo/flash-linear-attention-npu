@@ -36,6 +36,9 @@ for primary in 16 20 24; do
             obj="variant_${primary}_${route}_${split}.o"
             extra=()
             # Keep the direct and paired launch and outlined Prepare ABI unchanged.
+            # Host Plan admits only complete 128-token segments for these
+            # two variants. Their windows and helper tails preserve alignment.
+            if [[ $route == PAIRED || $route == COLUMNS ]]; then extra+=(-DFLA_CP_ALIGNED_PREPARE); fi
             if [[ $route == SCAN ]]; then extra+=(-DFLA_CP_SCAN_VARIANT); fi
             if [[ $route == DIRECT && $split == Pipeline ]] || [[ $route == PAIRED && $primary == 24 ]]; then
                 extra+=(-DFLA_CP_OUTLINE_PREPARE)

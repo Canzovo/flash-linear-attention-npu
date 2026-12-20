@@ -68,6 +68,11 @@ __aicore__ inline void Prepare(const KdaPrepare::PrepareKernelArgs& args)
 #endif
 {
     TPipe pipe;
+#ifdef FLA_CP_ALIGNED_PREPARE
+    constexpr bool aligned = OnePhysicalHead && Gate == 2;
+#else
+    constexpr bool aligned = false;
+#endif
     if ASCEND_IS_AIV {
         using PrepareVector = KdaPrepare::Arch22::Vector<1, Gate, bfloat16_t, bfloat16_t, OnePhysicalHead, NegateRhsK>;
 #ifdef FLA_CP_OVERLAP_SCAN
@@ -76,12 +81,12 @@ __aicore__ inline void Prepare(const KdaPrepare::PrepareKernelArgs& args)
         PrepareVector vector(args);
 #endif
         vector.Init(args, &pipe, true);
-        vector.Process();
+        vector.template Process<aligned>();
     }
     if ASCEND_IS_AIC {
         KdaPrepare::Arch22::Cube<1, Gate> cube(args);
         cube.Init(args, &pipe, true);
-        cube.Process();
+        cube.template Process<aligned>();
     }
 }
 

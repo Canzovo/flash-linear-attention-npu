@@ -4,7 +4,11 @@
 // One symmetric address space per collective session. The route mask is
 // derived from every plan in the session, never from rank-local tensor data.
 namespace {
+#ifdef FLA_CP_SESSION
+constexpr size_t PrepBytes = KdaPrepare::Arch22::GroupBytes + KdaPrepare::Arch22::TableBytes;
+#else
 constexpr size_t PrepBytes = KdaPrepare::Arch22::GroupBytes;
+#endif
 constexpr size_t SeedOffset = ArenaGroups * sizeof(ScanGroup);
 constexpr size_t HelperOffset = SeedOffset + sizeof(Summary);
 constexpr size_t EyeOffset = HelperOffset + HELPERS * sizeof(PrepHelper);
@@ -179,6 +183,54 @@ int ReleaseExtra()
 // Fix all 24 private banks and all helper descriptors before any launch.
 // The prefix bank starts at CACHE_TILES even for a short shape, just as
 // for statically sized TileCache. Only actual active groups access it.
+// Generate exactly the packed strict/inclusive masks and byte offsets
+// used by Vector::TriangleOnce and LeafInverse16. One table upload per workspace.
+struct PrepareTables {
+    uint16_t masks[320]{};
+    uint8_t pad[KdaPrepare::Arch22::InverseStepMask - sizeof(masks)]{};
+    uint32_t steps[128]{};
+    uint32_t gather[128]{};
+
+    PrepareTables()
+    {
+        for (int b = 0; b < 4; ++b) {
+            for (int row = 0; row < 16; ++row) {
+                for (int col = 0; col <= b; ++col) {
+                    const int pos = 8*b*(b+1) + row*(b+1) + col;
+                    const int n = 16*(b-col) + row;
+                    masks[pos] = n >= 16 ? 0xffff : (1U << n) - 1;
+                    masks[160+pos] = n >= 15 ? 0xffff : (1U << (n+1)) - 1;
+                }
+            }
+        }
+        for (int i = 0; i < 128; ++i) {
+            steps[i] = (i / 8) * sizeof(float);
+            const int leaf = i % 4;
+            gather[i] = ((16*leaf + i/8)*64 + leaf*16)*sizeof(float);
+        }
+    }
+};
+
+static_assert(sizeof(PrepareTables) == KdaPrepare::Arch22::TableBytes);
+static_assert(offsetof(PrepareTables, steps) == KdaPrepare::Arch22::InverseStepMask);
+static_assert(offsetof(PrepareTables, gather) == KdaPrepare::Arch22::MaskBytes);
+static_assert(offsetof(PrepareTables, pad) == KdaPrepare::Arch22::ZeroSelectMask);
+
+static int InitPrepareTables(uint8_t *workspace, const PrepareTables &tables, const uint16_t *identity)
+{
+    namespace A = KdaPrepare::Arch22;
+    int rc = aclrtMemcpy(workspace + A::GroupBytes, sizeof(tables), &tables,
+                         sizeof(tables), ACL_MEMCPY_HOST_TO_DEVICE);
+    constexpr size_t bytes = A::Rows * A::Rows * sizeof(uint16_t);
+    for (int slot = 0; !rc && slot < 2; ++slot) {
+        for (int lane = 0; !rc && lane < 2; ++lane) {
+            auto dst = workspace + slot * A::SlotBytes + lane * A::LaneBytes + A::Eye;
+            rc = aclrtMemcpy(dst, bytes, identity, bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+        }
+    }
+    return rc;
+}
+
 static int InitSessionBanks()
 {
     constexpr int capacity = DIRECT_TOKENS / FlashKdaCp::BT;
@@ -191,14 +243,21 @@ static int InitSessionBanks()
     if (rc) return rc;
     local = static_cast<uint8_t*>(allocation);
     localBytes = bytes;
+    const PrepareTables tables;
+    uint16_t identity[64*64]{};
+    for (int row = 0; row < 64; ++row) identity[row * 65] = 0x3f80;
     if (BindRegions(local, ArenaGroups, CACHE_TILES, capacity, HELPERS, views, aux) != bytes) return -4;
     for (int i = 0; i < ArenaGroups; ++i) {
+        rc = InitPrepareTables(views[i].prepare, tables, identity);
+        if (rc) return rc;
         fixedBanks[i] = views[i];
         rc = aclrtMemcpy(arena + i * sizeof(ScanGroup), sizeof(ScanCache), views + i,
                          sizeof(ScanCache), ACL_MEMCPY_HOST_TO_DEVICE);
         if (rc) return rc;
     }
     for (int i = 0; i < HELPERS; ++i) {
+        rc = InitPrepareTables(aux[i], tables, identity);
+        if (rc) return rc;
         rc = aclrtMemcpy(arena + HelperOffset + i * sizeof(PrepHelper), sizeof(uint8_t*),
                          aux + i, sizeof(uint8_t*), ACL_MEMCPY_HOST_TO_DEVICE);
         if (rc) return rc;
