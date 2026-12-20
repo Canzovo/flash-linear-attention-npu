@@ -337,89 +337,143 @@ bool SupportsPrimary(int route, int heads, int primary)
     return true;
 }
 
-void Select(const Partition &p, const FlashKdaCpShape &shape, bool singleHost, Plan &out)
+// Return zero when the stripe descriptor or the symmetric reservation is unavailable.
+int StripeSpan(const FlashKdaCpTopology &t, const Partition &p)
 {
+    namespace M = MultiRootLayout;
+    if (!M::EligibleWorld(t.world)) return 0;
+    // Scatter and gather need enough live leaves. Short fragments
+    // and plans with no long chain retain the ordinary scan protocol.
+    int longest = 0;
+    for (const auto &chain : p.chains) {
+        const int ranks = chain.last - chain.first + 1;
+        if (ranks < M::Width / 2) return 0;
+        longest = std::max(longest, ranks);
+    }
+    if (longest <= M::Width) return 0;
+    // Decide collectively. Split sequences are allowed at rank boundaries.
+    for (int j = 0; j < t.world; ++j) {
+        int base = j / M::Width * M::Width;
+        if (p.parts[j].size() != 1 || t.rankToPe[j] != j || t.hostByPe[j] != t.hostByPe[base]) return 0;
+    }
+    return longest;
+}
+
+// Cost in tile-work units. The stripe protocol replaces the longest
+// doubling chain, but the scatter/gather competes with the next wave.
+// A3 calibration: two compose intervals up to four stripes, then credit one
+// saved state transfer per stripe crossed at each further distance. Helpers and partial waves expose more of
+// the handoff. No rank-local timing or allocation enters the decision.
+Work StripeDelta(int longest, int heads, int primary, int blocks, bool partial)
+{
+    int credit = 2 * W::Compose;
+    for (int span = 4 * MultiRootLayout::Width; span < longest; span *= 2) {
+        credit += (span / MultiRootLayout::Width) * W::State;
+    }
+    const int waves = (heads + primary - 1) / primary;
+    // A short train of heads cannot hide the first remote composition.
+    if (longest > 2 * MultiRootLayout::Width && waves < 3) credit -= W::Compose;
+    const bool helpers = primary < Groups;
+    const bool tail = heads % primary != 0 && (partial || waves > 4);
+    const int pressure = 1 + helpers + tail + (helpers && waves > 4);
+    return waves * (Work(pressure) * blocks - credit);
+}
+
+bool Select(const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTopology &t,
+            bool singleHost, Plan &out)
+{
+    const int heads = shape.heads;
+    const int blocks = Tiles(shape.tokens);
+    const int longest = StripeSpan(t, p);
+    const bool partial = p.chains.size() > 1 || !p.aligned;
+    // At a terminal rank local-first can overlap a complete private piece
+    // with the inbound state. Require a real reordering opportunity.
+    const bool reorder = std::any_of(p.parts.begin(), p.parts.end(), [](const Pieces &v) {
+        return v.size() > 1 && v.front().first < v.front().last && v.back().first == v.back().last;
+    });
+    const bool fragmented = std::any_of(p.parts.begin(), p.parts.end(), [](const Pieces &v) {
+        return v.size() > 1;
+    });
+    const bool resident = shape.tokens <= MainTiles * Chunk && p.aligned && !fragmented &&
+        std::any_of(p.chains.begin(), p.chains.end(), [](const Chain &c) { return c.last - c.first >= 7; });
     Work best = std::numeric_limits<Work>::max();
-    auto offer = [&](int route, bool local) {
+    bool multi = false;
+    auto offer = [&](int route) {
+        const bool scan = route == FLASH_KDA_CP_SCAN;
         for (int main : {16, 20, 24}) {
-            if (!SupportsPrimary(route, shape.heads, main)) continue;
-            for (auto policy : {PrepPolicy::Mixed, PrepPolicy::Pipeline, PrepPolicy::Shared}) {
+            if (!SupportsPrimary(route, heads, main)) continue;
+            const int waves = (heads + main - 1) / main;
+            for (auto policy : {PrepPolicy::Mixed, PrepPolicy::Pipeline, PrepPolicy::Shared, PrepPolicy::Lookahead}) {
+                if (main == Groups && policy != PrepPolicy::Mixed) continue;
                 if (policy == PrepPolicy::Shared && (main != 16 || route != FLASH_KDA_CP_COLUMNS)) continue;
-                if (main == Groups && policy == PrepPolicy::Pipeline) continue;
-                const Work time = route == FLASH_KDA_CP_SCAN ?
-                    Scan(p, shape.heads, shape.tokens, main, policy) :
-                    Direct(p, shape.heads, route, local, main, policy);
-                if (time >= best) continue;
-                best = time;
-                out.route = route;
-                out.primary = main;
-                out.localFirst = local;
-                out.split = policy;
+                if (policy == PrepPolicy::Lookahead &&
+                    (!scan || main != 16 || heads % main || shape.tokens > MainTiles * Chunk)) continue;
+                bool local = false;
+                Work cost;
+                if (scan) {
+                    // Evaluate the serialized relay before choosing the split.
+                    // Remove its common traffic to keep the same units as C1.
+                    cost = Scan(p, heads, shape.tokens, main, policy, resident ? W::ScanRelay : W::Summary);
+                    if (resident) {
+                        cost -= waves * blocks * (W::ScanRelay - W::Summary);
+                        if (main < Groups) {
+                            // Beyond a stripe the helper join also competes
+                            // with the inter-stripe summary relay.
+                            const int relay = t.world > MultiRootLayout::Width ? blocks + 2 * W::State : 0;
+                            cost += waves * (4 * W::Compose + 4 * W::State + relay);
+                        }
+                    }
+                } else {
+                    cost = Direct(p, heads, route, local, main, policy);
+                    if (reorder) {
+                        Work early = Direct(p, heads, route, true, main, policy);
+                        local = early < cost;
+                        cost = std::min(cost, early);
+                    }
+                    if (cost == std::numeric_limits<Work>::max()) continue;
+                    if (route == FLASH_KDA_CP_PAIRED) {
+                        // Full teams avoid the helper join on a fragmented pair.
+                        if (local || (fragmented && main == Groups)) cost -= Work(blocks) * W::Update;
+                        // Credit state writes only after two complete windows.
+                        const int overlap = std::max(0, blocks - DirectTiles / 2);
+                        if ((p.chains.size() == 1 || local) && overlap >= DirectTiles / 2) {
+                            const int reuse = std::max(0, heads / (2 * main) - 1);
+                            cost -= Work(reuse) * overlap * W::Update;
+                        }
+                    }
+                }
+                auto consider = [&](Work time, bool tree) {
+                    if (time >= best) return;
+                    best = time;
+                    multi = tree;
+                    out.route = route;
+                    out.primary = main;
+                    out.localFirst = local;
+                    out.split = policy;
+                };
+                consider(cost, false);
+                if (scan && longest && main % MultiRootLayout::Width == 0) {
+                    consider(cost + StripeDelta(longest, heads, main, blocks, partial), true);
+                }
             }
         }
     };
     if (singleHost) {
-        offer(FLASH_KDA_CP_DIRECT, false);
-        offer(FLASH_KDA_CP_DIRECT, true);
+        offer(FLASH_KDA_CP_DIRECT);
         if (p.aligned) {
-            offer(FLASH_KDA_CP_PAIRED, false);
-            offer(FLASH_KDA_CP_PAIRED, true);
-            offer(FLASH_KDA_CP_COLUMNS, false);
-            offer(FLASH_KDA_CP_COLUMNS, true);
+            offer(FLASH_KDA_CP_PAIRED);
+            offer(FLASH_KDA_CP_COLUMNS);
         }
     }
-    offer(FLASH_KDA_CP_SCAN, false);
-    // The overlap of the GM relay with A/B update is uncertain. Compare
-    // layouts at the state-traffic bound, then resolve the prefetch
-    // distance at the serialized relay bound for this selected layout.
-    if (out.route == FLASH_KDA_CP_SCAN && out.primary == 16 && shape.heads % out.primary == 0 &&
-        shape.heads > out.primary && shape.tokens <= MainTiles * Chunk) {
-        const auto staged = [&](PrepPolicy policy) {
-            return Scan(p, shape.heads, shape.tokens, out.primary, policy, W::ScanRelay);
-        };
-        if (staged(PrepPolicy::Lookahead) < staged(out.split)) out.split = PrepPolicy::Lookahead;
-    }
+    offer(FLASH_KDA_CP_SCAN);
     if (out.split == PrepPolicy::Mixed) out.split = Rounding(p, out.route, out.primary);
-}
-
-// A single collective decision based only on the global partition and schedule.
-// For a short window scatter cost is amortized by shorter inter-host chains.
-// Longer windows favor the head overlap of doubling, especially with helpers.
-bool PreferMultiRoot(int world, int heads, int tokens, int primary, bool singleChain)
-{
-    namespace M = MultiRootLayout;
-    if (world > 8 * M::Width) return tokens <= MainTiles * Chunk;
-    const int waves = (heads + primary - 1) / primary;
-    const bool fullTeam = primary == Groups;
-    // Four stripes need two inter-stripe rounds. Only unbroken, wide scans
-    // amortize them consistently. Do not override the primary planner.
-    if (world == 4 * M::Width && (!singleChain || !fullTeam || heads < 64)) return false;
-    if (Tiles(tokens) <= MainTiles / 4) return true;
-    if (!fullTeam || waves < 3 || waves > 4 || Tiles(tokens) > MainTiles / 2) return false;
-    // A reset plus a partial head wave leaves too few useful scatter edges.
-    return singleChain || heads % primary == 0;
+    return multi;
 }
 
 void PlanMultiRoot(const FlashKdaCpTopology &t, const Partition &p, Plan &out)
 {
     namespace M = MultiRootLayout;
     static_assert(8 + M::Words <= HeaderWords && MaxRanks <= M::Width * (1 << M::Levels));
-    if (out.route != FLASH_KDA_CP_SCAN || out.primary % M::Width || !M::EligibleWorld(t.world) ||
-        !PreferMultiRoot(t.world, out.meta[1], out.meta[0], out.primary, p.chains.size() == 1)) return;
-    // Scatter and gather need enough live leaves. Short fragments
-    // and plans with no long chain retain the ordinary scan protocol.
-    int longest = 0;
-    for (const auto &chain : p.chains) {
-        const int ranks = chain.last - chain.first + 1;
-        if (ranks < M::Width / 2) return;
-        longest = std::max(longest, ranks);
-    }
-    if (longest <= M::Width) return;
-    // Decide collectively. Split sequences are allowed at rank boundaries.
-    for (int j = 0; j < t.world; ++j) {
-        int base = j / M::Width * M::Width;
-        if (p.parts[j].size() != 1 || t.rankToPe[j] != j || t.hostByPe[j] != t.hostByPe[base]) return;
-    }
     auto *m = out.meta + 8;
     const int base = t.rank / M::Width * M::Width;
     m[M::Rank] = t.rank;
@@ -458,7 +512,7 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
     Partition p;
     if (!ValidTopology(t, singleHost) || !PartitionSequences(t.world, shape, p)) return false;
     out = {};
-    Select(p, shape, singleHost, out);
+    const bool multi = Select(p, shape, t, singleHost, out);
     const int rank = t.rank;
     const auto &parts = p.parts[rank];
     auto *meta = out.meta;
@@ -487,7 +541,7 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
             meta[out.words++] = 0; // direct recurrence, no summary prefix
         }
     }
-    PlanMultiRoot(t, p, out);
+    if (multi) PlanMultiRoot(t, p, out);
     return true;
 }
 } // namespace FlashKdaCp::Host

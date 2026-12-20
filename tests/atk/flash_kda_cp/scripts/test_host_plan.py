@@ -302,26 +302,70 @@ def doubling(plan, heads, main, tokens, policy, staged=False):
     return max(clock)
 
 
+def stripe_span(plan, nodes):
+    world = len(nodes)
+    if world % 8 or (world < 64 and world not in (16, 32)):
+        return 0
+    if plan.rank_to_pe != tuple(range(world)) or any(len(p.segments) != 1 for p in plan.partitions):
+        return 0
+    if any(len(set(nodes[i:i+8])) != 1 for i in range(0, world, 8)):
+        return 0
+    lengths = list(map(len, plan.chains))
+    return max(lengths) if min(lengths) >= 4 and max(lengths) > 8 else 0
+
+
+def tree_delta(span, heads, main, tokens, chains):
+    distances = max(0, (span - 1).bit_length() - 5)
+    waves = (heads + main - 1) // main
+    blocks = (tokens + 63) // 64
+    tail = heads % main != 0 and (chains > 1 or tokens % 128 != 0 or waves > 4)
+    pressure = 1 + (main < 24) + tail + (main < 24 and waves > 4)
+    credit = (12 + 4 * ((1 << distances) - 1) - 6 * (span > 16 and waves < 3)) * STATE
+    return waves * (pressure * blocks - credit)
+
+
 @pytest.fixture(scope="module")
 def reference():
     def select(plan, heads, nodes, tokens):
         scores = {}
+        blocks = (tokens + 63) // 64
+        reorder = any(len(p.segments) > 1 and len(plan.chains[p.segments[0].seq]) > 1
+                      and len(plan.chains[p.segments[-1].seq]) == 1 for p in plan.partitions)
+        fragmented = any(len(p.segments) > 1 for p in plan.partitions)
         if len(set(nodes)) == 1:
             aligned = all((s.stop - s.start) % 128 == 0 for chain in plan.chains for s in chain)
             for mode in ([3, 4, 6] if aligned else [3]):
-                for local in (False, True):
-                    for main in legal(mode, heads):
-                        alternatives = [3, 4, 5] if (mode, main) == (6, 16) else [3, 4]
-                        for policy in ([0] if main == 24 else alternatives):
-                            scores[mode, local, main, policy] = recurrence(plan, heads, main, mode, local, policy)
+                for main in legal(mode, heads):
+                    alternatives = [3, 4, 5] if (mode, main) == (6, 16) else [3, 4]
+                    for policy in ([0] if main == 24 else alternatives):
+                        for local in (False, True):
+                            cost = recurrence(plan, heads, main, mode, local, policy)
+                            if local and (not reorder or cost >= recurrence(plan, heads, main, mode, False, policy)):
+                                continue
+                            if mode == 4 and (local or (fragmented and main == 24)):
+                                cost -= blocks * 12
+                            if mode == 4 and blocks >= 160 and (len(plan.chains) == 1 or local):
+                                cost -= max(0, heads // (2 * main) - 1) * max(0, blocks - 80) * 12
+                            scores[mode, local, main, policy, False] = cost
+        resident = (tokens <= 8192 and tokens % 128 == 0 and max(map(len, plan.chains)) >= 8
+                    and all(len(p.segments) == 1 for p in plan.partitions))
+        span = stripe_span(plan, nodes)
         for main in legal(1, heads):
-            for policy in ([0] if main == 24 else [3, 4]):
-                scores[1, False, main, policy] = doubling(plan, heads, main, tokens, policy)
+            policies = [0] if main == 24 else [3, 4]
+            if main == 16 and heads % 16 == 0 and tokens <= 8192:
+                policies.append(6)
+            waves = (heads + main - 1) // main
+            for policy in policies:
+                score = doubling(plan, heads, main, tokens, policy, staged=resident)
+                if resident:
+                    relay = blocks + 16 if len(nodes) > 8 else 0
+                    score += waves * ((224 + relay if main < 24 else 0) - blocks * 16)
+                scores[1, False, main, policy, False] = score
+                if span and main != 20:
+                    scores[1, False, main, policy, True] = score + tree_delta(span, heads, main, tokens, len(plan.chains))
         key = min(scores, key=scores.get)
-        policy = key[-1]
-        if key[:3] == (1, False, 16) and heads > 16 and heads % 16 == 0 and tokens <= 8192:
-            policy = min((policy, 6), key=lambda k: doubling(plan, heads, 16, tokens, k, staged=True))
-        select.policy = policy if policy >= 4 else None
+        select.policy = key[3] if key[3] >= 4 else None
+        select.multi = key[4]
         return key[:3]
 
     return select
@@ -341,15 +385,8 @@ def descriptor(plan, rank, heads, tokens, mode, local, primary=None, hosts=None)
                      int(i >= part.front_num_seqs)])
     data.extend([0] * (323 - len(data)))
     world = len(plan.partitions)
-    single = len(plan.chains) == 1
-    medium = primary == 24 and 48 < heads <= 96 and (single or heads % 24 == 0)
-    limit = 8192 if world > 64 else (4096 if medium else 2048)
-    scope = world == 16 or world >= 64 or (world == 32 and single and primary == 24 and heads >= 64)
-    if (mode == 1 and primary in (16, 24) and tokens <= limit and world % 8 == 0
-            and scope and plan.rank_to_pe == tuple(range(world))
-            and min(map(len, plan.chains)) >= 4 and max(map(len, plan.chains)) > 8
-            and all(len(p.segments) == 1 for p in plan.partitions)
-            and all(len(set(hosts[i:i+8])) == 1 for i in range(0, world, 8))):
+    span = stripe_span(plan, hosts) if hosts else 0
+    if mode == 1 and primary in (16, 24) and span and tree_delta(span, heads, primary, tokens, len(plan.chains)) < 0:
         # Derive all fields from independent sequence chains, including
         # the distance wires that cross a reset within an eight-rank stripe.
         base = rank - rank % 8
@@ -440,7 +477,7 @@ def test_mix_waves(planner, reference, heads):
     (4, 64, 2048, 6, 16),
     (8, 64, 2048, 6, 16),
     (8, 64, 4096, 6, 16),
-    (8, 64, 8192, 6, 16),
+    (8, 64, 8192, 1, 16),
     (8, 96, 4096, 6, 16),
     (16, 96, 2048, 1, 24),  # compare critical paths across algorithms
     (64, 96, 8192, 1, 24),  # multi-host scan
@@ -621,7 +658,7 @@ def test_stripe_descriptor(planner, world, variant):
     (64, 96, 4096, True, True),
     (64, 128, 8192, False, False),
     (64, 128, 8192, True, False),
-    (128, 128, 4096, True, True),
+    (128, 128, 4096, True, False),
 ])
 def test_scan_keys(planner, world, heads, n, packed, multi):
     ranks = list(range(world))
@@ -701,3 +738,22 @@ def test_scan_replay_boundaries(planner, reference, cp, tokens):
     expected = reference(plan, 128, hosts, tokens)
     for rank in pe:
         assert planner(pe, hosts, 128, tokens, edges, rank)[:3] == expected
+
+
+@pytest.mark.parametrize("cp", [2, 4, 8, 16, 32, 64, 128])
+@pytest.mark.parametrize("heads", [32, 64, 96, 128])
+@pytest.mark.parametrize("tokens", [2048, 4096, 8192, 16384, 32768])
+@pytest.mark.parametrize("packed", [False, True])
+def test_joint_candidates(planner, reference, cp, heads, tokens, packed):
+    pe = list(range(cp))
+    nodes = [r // 16 for r in pe]
+    total = cp * tokens
+    edges = [0, total // 16, 3 * total // 16, 13 * total // 16, total] if packed else [0, total]
+    plan = build_plan(edges, pe, hosts_by_pe=nodes)
+    expected = reference(plan, heads, nodes, tokens)
+    for rank in range(cp):
+        mode, local, main, _, data = planner(pe, nodes, heads, tokens, edges, rank)
+        assert (mode, local, main) == expected
+        assert (planner.policy if planner.policy >= 4 else None) == reference.policy
+        assert data == descriptor(plan, rank, heads, tokens, mode, local, main, nodes)
+        assert (mode == 1 and data[2] == 1 and data[9] > 0) == reference.multi
