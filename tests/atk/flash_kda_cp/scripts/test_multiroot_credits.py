@@ -86,10 +86,10 @@ void check(int world,bool packed) {
     int64_t edges[]={0,length/16,3*length/16,13*length/16,length};
     for (rank=0;rank<world;++rank) {
         Host::Plan plan{};
-        assert(Host::BuildPlan({world,rank,pe,host},{128,4096,packed?5:2,packed?edges:dense},plan));
+        assert(Host::BuildPlan({world,rank,pe,host},{96,4096,packed?5:2,packed?edges:dense},plan));
         View view{};
         std::memcpy(&view,plan.meta,sizeof(view));
-        assert(view.parts[1].stop==world/8);
+        assert(plan.UsesMultiRoot() && view.parts[1].stop==world/8);
         for (lane=0;lane<2;++lane)
             for (int k=0;k<8;++k) MultiRoot(groups,k,memory[0],view,1+k);
     }
@@ -103,7 +103,7 @@ int main() {
             lines.insert(StateChannel(MrShift(groups[i],lane),STATE_BYTES/2).ack);
         }
     }
-    for (int world: {16,64,128}) check(world,false);
+    for (int world: {16,32,64,128}) check(world,false);
     for (int world: {64,128}) check(world,true);
 }
 """, encoding="utf-8")

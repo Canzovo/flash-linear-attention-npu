@@ -2234,7 +2234,8 @@ __aicore__ inline void PreparePrefix(__gm__ ScanGroup& group, __gm__ PrepHelper&
 #include "c3_multiroot.h"
 #endif
 
-template<uint32_t Gate, int TreeGroups = 0, bool Cut = false, int Helpers = 0, bool Pair = false, int Primary = TEST_GROUPS, PrepPolicy Policy = PrepPolicy::Mixed>
+template<uint32_t Gate, int TreeGroups = 0, bool Cut = false, int Helpers = 0, bool Pair = false,
+         int Primary = TEST_GROUPS, PrepPolicy Policy = PrepPolicy::Mixed, bool UseMultiRoot = false>
 __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k,
                                    GM_ADDR v, GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output,
                                    GM_ADDR meta, int epoch, int groups
@@ -2553,9 +2554,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                             TreePrefix(group, Bytes(seed.b), extra[worker], nodes[i], ticket);
                         } else {
 #ifdef FLA_CP_SCAN_VARIANT
-                            // For one piece the spare header words hold the
-                            // multi-root plan. A zero stripe count disables it.
-                            if (view.segments == 1 && view.parts[1].stop > 0) {
+                            if constexpr (UseMultiRoot) {
                                 MultiRoot(workers, worker, Bytes(seed.b), view, ticket);
                             } else
 #endif

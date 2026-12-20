@@ -12,7 +12,7 @@ int kda_reserve_mix(int primary, int scan, int heads, int tokens, int longest, i
                     int outgoingTokens, uint64_t *result, FlashKdaCp::PrepPolicy policy);
 int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_t scan,
                 uint8_t *q, uint8_t *k, uint8_t *v, uint8_t *g, uint8_t *beta, uint8_t *aLog,
-                uint8_t *out, uint8_t *meta);
+                uint8_t *out, uint8_t *meta, bool multiRoot);
 int kda_close();
 void *kda_error_line();
 }
@@ -166,7 +166,7 @@ int FlashKdaCpForward(const void *q, const void *k, const void *v, const void *g
     }
     rc = kda_forward(session.stream, session.heads, SafeGate, session.route, DevicePtr(q),
                        DevicePtr(k), DevicePtr(v), DevicePtr(g), DevicePtr(beta), DevicePtr(aLog),
-                       DevicePtr(output), DevicePtr(session.meta));
+                       DevicePtr(output), DevicePtr(session.meta), session.plan.UsesMultiRoot());
     if (rc) return session.Fail(rc);
     rc = aclrtMemcpyAsync(slot + CopyBytes, StatusBytes, kda_error_line(), StatusBytes,
                           ACL_MEMCPY_DEVICE_TO_HOST, session.stream);

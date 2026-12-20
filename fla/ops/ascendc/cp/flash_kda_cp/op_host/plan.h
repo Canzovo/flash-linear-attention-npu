@@ -2,6 +2,7 @@
 #pragma once
 
 #include "op_api/flash_kda_cp.h"
+#include "../op_kernel/scan_layout.h"
 #include "../op_kernel/prepare_policy.h"
 
 namespace FlashKdaCp::Host {
@@ -19,6 +20,12 @@ struct Plan {
     int32_t meta[MaxWords];
     int32_t primary;
     PrepPolicy split = PrepPolicy::None;
+
+    // Only a single piece leaves the second descriptor available for the stripe plan.
+    bool UsesMultiRoot() const
+    {
+        return route == FLASH_KDA_CP_SCAN && meta[2] == 1 && meta[8 + MultiRootLayout::Stripes] > 0;
+    }
 
     // Only the last piece in a contiguous scan can have a successor.
     int OutgoingTokens() const

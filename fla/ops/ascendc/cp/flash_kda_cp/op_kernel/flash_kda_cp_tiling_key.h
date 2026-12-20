@@ -6,33 +6,49 @@
 namespace FlashKdaCp {
 #ifdef FLA_CP_MIX
 // G0: four unassisted routes, three balanced splits plus one pipeline split for each of seven
-// assisted variants, plus a shared-read split for Columns. Five-owner helper teams cannot pair Columns.
+// assisted variants, plus Shared and Lookahead. Six scan specializations also support eight-root prefixes.
 ASCENDC_TPL_ARGS_DECL(FlashKdaCp,
     ASCENDC_TPL_UINT_DECL(Gate, 2, ASCENDC_TPL_UI_LIST, 2),
     ASCENDC_TPL_UINT_DECL(Scan, 3, ASCENDC_TPL_UI_LIST, 1, 3, 4, 6),
     ASCENDC_TPL_UINT_DECL(PrepareHelpers, 4, ASCENDC_TPL_UI_LIST, 0, 4, 8),
-    ASCENDC_TPL_UINT_DECL(PrepareSplit, 3, ASCENDC_TPL_UI_LIST, 0, 1, 2, 3, 4, 5, 6));
+    ASCENDC_TPL_UINT_DECL(PrepareSplit, 3, ASCENDC_TPL_UI_LIST, 0, 1, 2, 3, 4, 5, 6),
+    ASCENDC_TPL_UINT_DECL(MultiRootScan, 1, ASCENDC_TPL_UI_LIST, 0, 1));
 ASCENDC_TPL_SEL(
     ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_UINT_SEL(Gate, ASCENDC_TPL_UI_LIST, 2),
                          ASCENDC_TPL_UINT_SEL(Scan, ASCENDC_TPL_UI_LIST, 1),
                          ASCENDC_TPL_UINT_SEL(PrepareHelpers, ASCENDC_TPL_UI_LIST, 8),
-                         ASCENDC_TPL_UINT_SEL(PrepareSplit, ASCENDC_TPL_UI_LIST, 6)),
+                         ASCENDC_TPL_UINT_SEL(PrepareSplit, ASCENDC_TPL_UI_LIST, 6),
+                         ASCENDC_TPL_UINT_SEL(MultiRootScan, ASCENDC_TPL_UI_LIST, 0, 1)),
     ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_UINT_SEL(Gate, ASCENDC_TPL_UI_LIST, 2),
                          ASCENDC_TPL_UINT_SEL(Scan, ASCENDC_TPL_UI_LIST, 6),
                          ASCENDC_TPL_UINT_SEL(PrepareHelpers, ASCENDC_TPL_UI_LIST, 8),
-                         ASCENDC_TPL_UINT_SEL(PrepareSplit, ASCENDC_TPL_UI_LIST, 5)),
+                         ASCENDC_TPL_UINT_SEL(PrepareSplit, ASCENDC_TPL_UI_LIST, 5),
+                         ASCENDC_TPL_UINT_SEL(MultiRootScan, ASCENDC_TPL_UI_LIST, 0)),
     ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_UINT_SEL(Gate, ASCENDC_TPL_UI_LIST, 2),
                          ASCENDC_TPL_UINT_SEL(Scan, ASCENDC_TPL_UI_LIST, 1, 3, 4, 6),
                          ASCENDC_TPL_UINT_SEL(PrepareHelpers, ASCENDC_TPL_UI_LIST, 0),
-                         ASCENDC_TPL_UINT_SEL(PrepareSplit, ASCENDC_TPL_UI_LIST, 0)),
+                         ASCENDC_TPL_UINT_SEL(PrepareSplit, ASCENDC_TPL_UI_LIST, 0),
+                         ASCENDC_TPL_UINT_SEL(MultiRootScan, ASCENDC_TPL_UI_LIST, 0)),
+    ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_UINT_SEL(Gate, ASCENDC_TPL_UI_LIST, 2),
+                         ASCENDC_TPL_UINT_SEL(Scan, ASCENDC_TPL_UI_LIST, 1),
+                         ASCENDC_TPL_UINT_SEL(PrepareHelpers, ASCENDC_TPL_UI_LIST, 0),
+                         ASCENDC_TPL_UINT_SEL(PrepareSplit, ASCENDC_TPL_UI_LIST, 0),
+                         ASCENDC_TPL_UINT_SEL(MultiRootScan, ASCENDC_TPL_UI_LIST, 1)),
     ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_UINT_SEL(Gate, ASCENDC_TPL_UI_LIST, 2),
                          ASCENDC_TPL_UINT_SEL(Scan, ASCENDC_TPL_UI_LIST, 1, 3, 4, 6),
                          ASCENDC_TPL_UINT_SEL(PrepareHelpers, ASCENDC_TPL_UI_LIST, 8),
-                         ASCENDC_TPL_UINT_SEL(PrepareSplit, ASCENDC_TPL_UI_LIST, 1, 2, 3, 4)),
+                         ASCENDC_TPL_UINT_SEL(PrepareSplit, ASCENDC_TPL_UI_LIST, 1, 2, 3, 4),
+                         ASCENDC_TPL_UINT_SEL(MultiRootScan, ASCENDC_TPL_UI_LIST, 0)),
+    ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_UINT_SEL(Gate, ASCENDC_TPL_UI_LIST, 2),
+                         ASCENDC_TPL_UINT_SEL(Scan, ASCENDC_TPL_UI_LIST, 1),
+                         ASCENDC_TPL_UINT_SEL(PrepareHelpers, ASCENDC_TPL_UI_LIST, 8),
+                         ASCENDC_TPL_UINT_SEL(PrepareSplit, ASCENDC_TPL_UI_LIST, 1, 2, 3, 4),
+                         ASCENDC_TPL_UINT_SEL(MultiRootScan, ASCENDC_TPL_UI_LIST, 1)),
     ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_UINT_SEL(Gate, ASCENDC_TPL_UI_LIST, 2),
                          ASCENDC_TPL_UINT_SEL(Scan, ASCENDC_TPL_UI_LIST, 1, 3, 4),
                          ASCENDC_TPL_UINT_SEL(PrepareHelpers, ASCENDC_TPL_UI_LIST, 4),
-                         ASCENDC_TPL_UINT_SEL(PrepareSplit, ASCENDC_TPL_UI_LIST, 1, 2, 3, 4)));
+                         ASCENDC_TPL_UINT_SEL(PrepareSplit, ASCENDC_TPL_UI_LIST, 1, 2, 3, 4),
+                         ASCENDC_TPL_UINT_SEL(MultiRootScan, ASCENDC_TPL_UI_LIST, 0)));
 #else
 ASCENDC_TPL_ARGS_DECL(FlashKdaCp,
     ASCENDC_TPL_UINT_DECL(Gate, 2, ASCENDC_TPL_UI_LIST, 0, 1, 2),

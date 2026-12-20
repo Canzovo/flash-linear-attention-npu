@@ -13,10 +13,11 @@ struct ForwardArgs {
     uint8_t *extension = nullptr;
 };
 
-template<int RouteId, int Primary, PrepPolicy Policy>
+template<int RouteId, int Primary, PrepPolicy Policy, bool UseMultiRoot = false>
 void LaunchVariant(const ForwardArgs &a)
 #ifndef FLA_CP_SEPARATE_VARIANTS
 {
+    static_assert(!UseMultiRoot || (RouteId == FLASH_KDA_CP_SCAN && Primary % 8 == 0));
     constexpr int aux = ArenaGroups - Primary;
     if constexpr (RouteId == FLASH_KDA_CP_COLUMNS) {
         static_assert(Primary != 20);
@@ -26,7 +27,7 @@ void LaunchVariant(const ForwardArgs &a)
     } else {
         constexpr bool cut = RouteId != FLASH_KDA_CP_SCAN;
         constexpr bool pair = RouteId == FLASH_KDA_CP_PAIRED;
-        KdaCpScan<TEST_GATE, 0, cut, aux, pair, Primary, Policy>
+        KdaCpScan<TEST_GATE, 0, cut, aux, pair, Primary, Policy, UseMultiRoot>
             <<<ArenaGroups, nullptr, a.stream>>>(a.ffts, a.arena, a.q, a.k, a.v, a.g, a.beta, a.aLog,
                                                 a.out, a.meta, a.epoch, Primary
 #ifdef FLA_CP_SCAN_VARIANT

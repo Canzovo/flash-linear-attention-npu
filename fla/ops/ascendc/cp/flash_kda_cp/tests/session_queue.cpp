@@ -74,8 +74,9 @@ int kda_reserve_mix(int primary, int, int, int, int, int, int, uint64_t *, Flash
     return 0;
 }
 int kda_forward(aclrtStream, int, uint32_t, uint32_t, uint8_t *, uint8_t *, uint8_t *,
-                uint8_t *, uint8_t *, uint8_t *, uint8_t *, uint8_t *meta)
+                uint8_t *, uint8_t *, uint8_t *, uint8_t *, uint8_t *meta, bool multiRoot)
 {
+    assert(!multiRoot);
     queue.emplace_back([=]() { observed.push_back(*reinterpret_cast<int *>(meta)); });
     return 0;
 }

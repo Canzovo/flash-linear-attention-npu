@@ -121,13 +121,16 @@ __aicore__ inline void MrLinear(__gm__ Summary& right, __gm__ Summary& left, __g
     }
 }
 
-__aicore__ inline void WaitLocalPair(__gm__ ScanGroup& g, int version, int token)
+// Local products publish A and B on separate lines. A_right * A_left
+// never consumes B. The B task consumes A_right, B_right and B_left.
+// A remote leaf keeps the two-lane acquire protocol in MrReceive.
+__aicore__ inline void WaitLocalOperand(__gm__ ScanGroup& g, int version, int token, bool needA, bool needB)
 {
     if (version == 0) {
         MrReceive(MrSlot(g, 0), token, g);
     } else {
-        LocalWait(MrFlag(g, version), token, g);
-        LocalWait(MrFlag(g, 5 + version), token, g);
+        if (needB) LocalWait(MrFlag(g, version), token, g);
+        if (needA) LocalWait(MrFlag(g, 5 + version), token, g);
     }
 }
 
@@ -164,8 +167,9 @@ __aicore__ inline void MultiRoot(__gm__ ScanGroup* workers, int worker, GM_ADDR 
         const int rv = MrVersion(dst, start, d);
         const int lv = MrVersion(mid, start, d);
         if ASCEND_IS_AIV {
-            WaitLocalPair(stripe[dst], rv, token);
-            WaitLocalPair(stripe[mid], lv, token);
+            const bool linear = (k & step) != 0;
+            WaitLocalOperand(stripe[dst], rv, token, true, !linear);
+            WaitLocalOperand(stripe[mid], lv, token, linear, !linear);
         }
         auto& left = MrData(stripe[mid], lv);
         auto& right = MrData(stripe[dst], rv);

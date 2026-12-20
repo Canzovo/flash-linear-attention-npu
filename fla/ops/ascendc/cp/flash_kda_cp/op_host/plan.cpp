@@ -382,12 +382,30 @@ void Select(const Partition &p, const FlashKdaCpShape &shape, bool singleHost, P
     if (out.split == PrepPolicy::Mixed) out.split = Rounding(p, out.route, out.primary);
 }
 
+// A single collective decision based only on the global partition and schedule.
+// For a short window scatter cost is amortized by shorter inter-host chains.
+// Longer windows favor the head overlap of doubling, especially with helpers.
+bool PreferMultiRoot(int world, int heads, int tokens, int primary, bool singleChain)
+{
+    namespace M = MultiRootLayout;
+    if (world > 8 * M::Width) return tokens <= MainTiles * Chunk;
+    const int waves = (heads + primary - 1) / primary;
+    const bool fullTeam = primary == Groups;
+    // Four stripes need two inter-stripe rounds. Only unbroken, wide scans
+    // amortize them consistently. Do not override the primary planner.
+    if (world == 4 * M::Width && (!singleChain || !fullTeam || heads < 64)) return false;
+    if (Tiles(tokens) <= MainTiles / 4) return true;
+    if (!fullTeam || waves < 3 || waves > 4 || Tiles(tokens) > MainTiles / 2) return false;
+    // A reset plus a partial head wave leaves too few useful scatter edges.
+    return singleChain || heads % primary == 0;
+}
+
 void PlanMultiRoot(const FlashKdaCpTopology &t, const Partition &p, Plan &out)
 {
     namespace M = MultiRootLayout;
     static_assert(8 + M::Words <= HeaderWords && MaxRanks <= M::Width * (1 << M::Levels));
     if (out.route != FLASH_KDA_CP_SCAN || out.primary % M::Width || !M::EligibleWorld(t.world) ||
-        out.meta[0] > MainTiles * Chunk) return;
+        !PreferMultiRoot(t.world, out.meta[1], out.meta[0], out.primary, p.chains.size() == 1)) return;
     // Scatter and gather need enough live leaves. Short fragments
     // and plans with no long chain retain the ordinary scan protocol.
     int longest = 0;

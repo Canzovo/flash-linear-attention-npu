@@ -341,8 +341,12 @@ def descriptor(plan, rank, heads, tokens, mode, local, primary=None, hosts=None)
                      int(i >= part.front_num_seqs)])
     data.extend([0] * (323 - len(data)))
     world = len(plan.partitions)
-    if (mode == 1 and primary in (16, 24) and tokens <= 8192 and world % 8 == 0
-            and (world == 16 or world >= 64) and plan.rank_to_pe == tuple(range(world))
+    single = len(plan.chains) == 1
+    medium = primary == 24 and 48 < heads <= 96 and (single or heads % 24 == 0)
+    limit = 8192 if world > 64 else (4096 if medium else 2048)
+    scope = world == 16 or world >= 64 or (world == 32 and single and primary == 24 and heads >= 64)
+    if (mode == 1 and primary in (16, 24) and tokens <= limit and world % 8 == 0
+            and scope and plan.rank_to_pe == tuple(range(world))
             and min(map(len, plan.chains)) >= 4 and max(map(len, plan.chains)) > 8
             and all(len(p.segments) == 1 for p in plan.partitions)
             and all(len(set(hosts[i:i+8])) == 1 for i in range(0, world, 8))):
@@ -602,6 +606,32 @@ def test_stripe_descriptor(planner, world, variant):
         assert data == descriptor(plan, rank, 32, n, mode, local, primary, nodes)
         if variant == "dense" and world in (16, 64, 128):
             assert data[9] == world // 8
+
+
+@pytest.mark.parametrize("world,heads,n,packed,multi", [
+    (16, 96, 4096, False, True),
+    (16, 128, 8192, False, False),
+    (32, 32, 2048, False, False),
+    (32, 64, 2048, False, True),
+    (32, 64, 4096, False, True),
+    (32, 64, 4097, False, False),
+    (32, 96, 2048, True, False),
+    (32, 128, 2048, False, True),
+    (32, 128, 8192, False, False),
+    (64, 96, 4096, True, True),
+    (64, 128, 8192, False, False),
+    (64, 128, 8192, True, False),
+    (128, 128, 4096, True, True),
+])
+def test_scan_keys(planner, world, heads, n, packed, multi):
+    ranks = list(range(world))
+    hosts = [i // 16 for i in ranks]
+    total = n * world
+    edges = [0, total // 16, 3 * total // 16, 13 * total // 16, total] if packed else [0, total]
+    for rank in ranks:
+        route, _, _, _, data = planner(ranks, hosts, heads, n, edges, rank)
+        assert route == 1
+        assert data[9] == (world // 8 if multi else 0)
 
 
 def test_scan_tail_capacity(tmp_path):

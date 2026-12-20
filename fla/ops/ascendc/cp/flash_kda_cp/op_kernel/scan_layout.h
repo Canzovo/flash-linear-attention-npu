@@ -19,9 +19,8 @@ constexpr int MatrixSlots = 5;
 constexpr int Lanes = 4 * MatrixSlots + 2;
 constexpr bool EligibleWorld(int world)
 {
-    // With just two stripes, no inter-stripe doubling is needed.
-    // At intermediate sizes the extra scatter and gather cost more.
-    return world % Width == 0 && (world == 2 * Width || world >= 8 * Width);
+    // Shape-independent reservation. A session may alternate both scan keys.
+    return world % Width == 0 && (world == 2 * Width || world == 4 * Width || world >= 8 * Width);
 }
 } // namespace MultiRootLayout
 

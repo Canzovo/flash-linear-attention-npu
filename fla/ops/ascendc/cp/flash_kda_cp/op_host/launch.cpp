@@ -184,14 +184,21 @@ static int LaunchMix(uint64_t key, const ForwardArgs &args)
 {
     constexpr unsigned aux = ArenaGroups - Primary;
     constexpr unsigned split = static_cast<unsigned>(Policy);
-    if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_SCAN, aux, split)) {
+    if constexpr (Primary % MultiRootLayout::Width == 0) {
+        if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_SCAN, aux, split, 1)) {
+            LaunchVariant<FLASH_KDA_CP_SCAN, Primary, Policy, true>(args);
+            ++nextEpoch;
+            return 0;
+        }
+    }
+    if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_SCAN, aux, split, 0)) {
         LaunchVariant<FLASH_KDA_CP_SCAN, Primary, Policy>(args);
-    } else if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_DIRECT, aux, split)) {
+    } else if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_DIRECT, aux, split, 0)) {
         LaunchVariant<FLASH_KDA_CP_DIRECT, Primary, Policy>(args);
-    } else if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_PAIRED, aux, split)) {
+    } else if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_PAIRED, aux, split, 0)) {
         LaunchVariant<FLASH_KDA_CP_PAIRED, Primary, Policy>(args);
     } else if constexpr (Primary != 20) {
-        if (key != GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_COLUMNS, aux, split)) return -1;
+        if (key != GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_COLUMNS, aux, split, 0)) return -1;
         LaunchVariant<FLASH_KDA_CP_COLUMNS, Primary, Policy>(args);
     } else {
         return -1;
@@ -206,14 +213,19 @@ static int LaunchAssisted(uint64_t key, const ForwardArgs &args)
     if constexpr (Primary == 16) {
         if (currentSplit == PrepPolicy::Lookahead) {
             constexpr unsigned split = static_cast<unsigned>(PrepPolicy::Lookahead);
-            if (key != GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_SCAN, ArenaGroups - Primary, split)) return -1;
-            LaunchVariant<FLASH_KDA_CP_SCAN, Primary, PrepPolicy::Lookahead>(args);
+            if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_SCAN, ArenaGroups - Primary, split, 1)) {
+                LaunchVariant<FLASH_KDA_CP_SCAN, Primary, PrepPolicy::Lookahead, true>(args);
+            } else if (key == GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_SCAN, ArenaGroups - Primary, split, 0)) {
+                LaunchVariant<FLASH_KDA_CP_SCAN, Primary, PrepPolicy::Lookahead>(args);
+            } else {
+                return -1;
+            }
             ++nextEpoch;
             return 0;
         }
         if (currentSplit == PrepPolicy::Shared) {
             constexpr unsigned split = static_cast<unsigned>(PrepPolicy::Shared);
-            if (key != GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_COLUMNS, ArenaGroups - Primary, split)) return -1;
+            if (key != GET_TPL_TILING_KEY(TEST_GATE, FLASH_KDA_CP_COLUMNS, ArenaGroups - Primary, split, 0)) return -1;
             LaunchVariant<FLASH_KDA_CP_COLUMNS, Primary, PrepPolicy::Shared>(args);
             ++nextEpoch;
             return 0;
@@ -231,7 +243,11 @@ static int LaunchAssisted(uint64_t key, const ForwardArgs &args)
 
 extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_t scan,
                            uint8_t* q, uint8_t* k,
-                           uint8_t* v, uint8_t* g, uint8_t* beta, uint8_t* aLog, uint8_t* out, uint8_t* meta)
+                           uint8_t* v, uint8_t* g, uint8_t* beta, uint8_t* aLog, uint8_t* out, uint8_t* meta
+#ifdef FLA_CP_MIX
+                           , bool multiRoot
+#endif
+                           )
 {
 #ifdef FLA_CP_DYNAMIC
     if (!local || currentScan != int(scan) || currentHeads != heads || currentTokens == 0) return -1;
@@ -247,7 +263,7 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
     args.extension = currentExtra;
 #endif
     const auto key = GET_TPL_TILING_KEY(gate, scan, static_cast<unsigned>(ArenaGroups - currentPrimary),
-                                        static_cast<unsigned>(currentSplit));
+                                        static_cast<unsigned>(currentSplit), static_cast<unsigned>(multiRoot));
     if (currentPrimary == 24) return LaunchMix<24, PrepPolicy::None>(key, args);
     if (currentPrimary == 20) return LaunchAssisted<20>(key, args);
     return LaunchAssisted<16>(key, args);

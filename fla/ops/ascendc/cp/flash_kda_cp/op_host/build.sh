@@ -46,10 +46,15 @@ for primary in 16 20 24; do
             if [[ $route != DIRECT ]]; then
                 extra+=(-DFLA_CP_GROUP_POLL)
             fi
-            compile_variant "${extra[@]}" -DFLASH_KDA_CP_PRIMARY="$primary" -DFLASH_KDA_CP_VARIANT="FLASH_KDA_CP_$route" \
-                -DFLASH_KDA_CP_SPLIT="$split" "$here/launch_variant.cpp" -o "$obj" &
-            pids+=("$!")
-            objects+=("$obj")
+            modes=(0)
+            if [[ $route == SCAN && $primary != 20 ]]; then modes+=(1); fi
+            for mr in "${modes[@]}"; do
+                if ((mr)); then obj="variant_${primary}_MULTIROOT_${split}.o"; fi
+                compile_variant "${extra[@]}" -DFLASH_KDA_CP_PRIMARY="$primary" -DFLASH_KDA_CP_VARIANT="FLASH_KDA_CP_$route" \
+                    -DFLASH_KDA_CP_SPLIT="$split" -DFLASH_KDA_CP_MULTI_ROOT="$mr" "$here/launch_variant.cpp" -o "$obj" &
+                pids+=("$!")
+                objects+=("$obj")
+            done
         done
     done
 done
