@@ -201,6 +201,14 @@ Work Direct(const Partition &p, int heads, int route, bool localFirst, int prima
                 auto *prev = i > seg.first ? &clocks[i - 1] : nullptr;
                 if (prev && !prev->pending) continue;
                 DirectPiece(r, prev, seg.Length(), wave, route);
+                // For an unbroken chain an unpaired partial second bank
+                // leaves the main bank's Finish exposed before the state
+                // handoff. Model one bank of lost overlap per sender.
+                const int n = seg.Length();
+                if (route == FLASH_KDA_CP_DIRECT && i < seg.last && p.chains.size() == 1 &&
+                    n > MainTiles * Chunk && n < DirectTiles * Chunk && n % (2 * Chunk)) {
+                    r.end += Work(MainTiles) * W::Direct;
+                }
                 r.pending = i < seg.last;
                 ++r.cursor;
                 --left;
@@ -271,7 +279,10 @@ Work Scan(const Partition &p, int heads, int tokens, int primary, PrepPolicy pol
                     (blocks - MainTiles - 1) / SpareTiles : 0;
                 // The last active owner has the fewest future heads for spill banks.
                 const int future = (heads - h - wave.owners) / primary;
-                const int banks = tail ? std::min(evicted, future * (tokens / BankRows)) : 0;
+                // TransferBank saves replay work only for the first two main
+                // windows, with an assisted first window and a later replay.
+                const bool canSave = tail && n > extent && n <= 2 * MainTiles * Chunk;
+                const int banks = canSave ? std::min(evicted, future * (tokens / BankRows)) : 0;
                 const int unit = W::Prepare;
                 const Work ready = HelperReady(wave, tail, unit) +
                                    (summary && tail ? summaryWork : 0);
@@ -379,6 +390,24 @@ Work StripeDelta(int longest, int heads, int primary, int blocks, bool partial)
     return waves * (Work(pressure) * blocks - credit);
 }
 
+// A terminal private suffix competes with the incoming state when
+// there is no extra relay and the sender finishes no more tiles than
+// the receiver. Charge one exposed read stream, once on the critical
+// rank. Longer chains already provide a full handoff interval.
+Work LocalDrain(const Partition &p)
+{
+    int exposed = 0;
+    for (int i = 1; i < static_cast<int>(p.parts.size()); ++i) {
+        const auto &v = p.parts[i];
+        const auto &in = v.front();
+        if (v.size() == 1 || in.first != i - 1 || v.back().last != i) continue;
+        if (Tiles(p.parts[i - 1].back().Length()) <= Tiles(in.Length())) {
+            exposed = std::max(exposed, Tiles(v.back().end - in.end));
+        }
+    }
+    return Work(exposed) * W::Step;
+}
+
 bool Select(const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTopology &t,
             bool singleHost, Plan &out)
 {
@@ -391,6 +420,7 @@ bool Select(const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTo
     const bool reorder = std::any_of(p.parts.begin(), p.parts.end(), [](const Pieces &v) {
         return v.size() > 1 && v.front().first < v.front().last && v.back().first == v.back().last;
     });
+    const Work localDrain = reorder ? LocalDrain(p) : 0;
     const bool fragmented = std::any_of(p.parts.begin(), p.parts.end(), [](const Pieces &v) {
         return v.size() > 1;
     });
@@ -427,6 +457,9 @@ bool Select(const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTo
                     cost = Direct(p, heads, route, local, main, policy);
                     if (reorder) {
                         Work early = Direct(p, heads, route, true, main, policy);
+                        if (route == FLASH_KDA_CP_DIRECT && early != std::numeric_limits<Work>::max()) {
+                            early += localDrain;
+                        }
                         local = early < cost;
                         cost = std::min(cost, early);
                     }

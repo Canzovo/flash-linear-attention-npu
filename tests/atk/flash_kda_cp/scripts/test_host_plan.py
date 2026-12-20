@@ -246,6 +246,10 @@ def recurrence(plan, heads, main, mode, local, policy):
                         pending.remove(r - 1)
                     clock[r] = max(end + prefix * finish, issue + wait) + tail * finish + lanes * STATE
                 if seg != chain[-1]:
+                    n = seg.stop - seg.start
+                    if (mode == 3 and len(plan.chains) == 1
+                            and 8192 < n < 10240 and n % 128):
+                        clock[r] += 128 * tile_work("direct")[1]
                     pending.add(r)
             assert sum(map(len, tasks)) < before
         assert not pending
@@ -272,7 +276,8 @@ def doubling(plan, heads, main, tokens, policy, staged=False):
                 # Deep chains can keep their tail in a second allocation.
                 retain = deep and 10240 < n <= 32768
                 spills = max(0, (seg.chunks - 129) // 32) if summary and not retain else 0
-                banks = min(spills, future * (tokens // 7232)) if tail else 0
+                can_save = tail and 10240 < n <= 16384
+                banks = min(spills, future * (tokens // 7232)) if can_save else 0
                 prefix = min(160, seg.chunks) - tail
                 post = seg.chunks - prefix - tail
                 merge = tile_work("summary")[1] if summary else 0
@@ -331,6 +336,13 @@ def reference():
         blocks = (tokens + 63) // 64
         reorder = any(len(p.segments) > 1 and len(plan.chains[p.segments[0].seq]) > 1
                       and len(plan.chains[p.segments[-1].seq]) == 1 for p in plan.partitions)
+        exposed = 0
+        for part in plan.partitions:
+            first, last = part.segments[0], part.segments[-1]
+            chain = plan.chains[first.seq]
+            if (first != last and len(chain) == 2 and chain[-1] == first
+                    and len(plan.chains[last.seq]) == 1 and chain[0].chunks <= first.chunks):
+                exposed = max(exposed, (last.stop - first.stop + 63) // 64)
         fragmented = any(len(p.segments) > 1 for p in plan.partitions)
         if len(set(nodes)) == 1:
             aligned = all((s.stop - s.start) % 128 == 0 for chain in plan.chains for s in chain)
@@ -340,6 +352,8 @@ def reference():
                     for policy in ([0] if main == 24 else alternatives):
                         for local in (False, True):
                             cost = recurrence(plan, heads, main, mode, local, policy)
+                            if mode == 3 and local:
+                                cost += exposed * (tile_work("direct")[1] - 12)
                             if local and (not reorder or cost >= recurrence(plan, heads, main, mode, False, policy)):
                                 continue
                             if mode == 4 and (local or (fragmented and main == 24)):
@@ -757,3 +771,26 @@ def test_joint_candidates(planner, reference, cp, heads, tokens, packed):
         assert (planner.policy if planner.policy >= 4 else None) == reference.policy
         assert data == descriptor(plan, rank, heads, tokens, mode, local, main, nodes)
         assert (mode == 1 and data[2] == 1 and data[9] > 0) == reference.multi
+
+
+@pytest.mark.parametrize("cp,hv,n,packed,expected", [
+    (2, 72, 10239, False, (1, False, 24)),
+    (4, 88, 10239, False, (1, False, 24)),
+    (2, 72, 10240, False, (6, False, 24)),
+    (4, 88, 10241, False, (3, False, 24)),
+    (2, 48, 8191, True, (3, False, 24)),
+    (2, 48, 8193, True, (3, True, 24)),
+    (4, 72, 8191, True, (3, True, 24)),
+    (16, 128, 98304, False, (1, False, 24)),
+    (64, 128, 98304, False, (1, False, 24)),
+    (128, 128, 98304, False, (1, False, 24)),
+])
+def test_handoff_and_replay_cost(planner, reference, cp, hv, n, packed, expected):
+    total = n * cp
+    edges = [0, total // 16, 3 * total // 16, 13 * total // 16, total] if packed else [0, total]
+    pe = list(range(cp))
+    hosts = [i // 16 for i in pe]
+    plan = build_plan(edges, pe, hosts_by_pe=hosts)
+    assert reference(plan, hv, hosts, n) == expected
+    for rank in pe:
+        assert planner(pe, hosts, hv, n, edges, rank)[:3] == expected
