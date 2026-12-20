@@ -255,6 +255,8 @@ def recurrence(plan, heads, main, mode, local, policy):
 def doubling(plan, heads, main, tokens, policy, staged=False):
     unit, finish = tile_work("direct")
     clock = [0] * len(plan.partitions)
+    deep = (all(len(p.segments) == 1 for p in plan.partitions)
+            and any(len(chain) >= 8 for chain in plan.chains))
     for h in range(0, heads, main):
         active = min(main, heads - h)
         future = (heads - h - active) // main
@@ -267,7 +269,9 @@ def doubling(plan, heads, main, tokens, policy, staged=False):
                 if len(plan.partitions[r].segments) == 1 and (n <= 8192 or n >= 10240):
                     tail, early, wait = work(min(10240, n), heads, main, active,
                                              "summary" if summary else "entry", unit, policy, n <= 8192)
-                spills = max(0, (seg.chunks - 129) // 32) if summary else 0
+                # Deep chains can keep their tail in a second allocation.
+                retain = deep and 10240 < n <= 32768
+                spills = max(0, (seg.chunks - 129) // 32) if summary and not retain else 0
                 banks = min(spills, future * (tokens // 7232)) if tail else 0
                 prefix = min(160, seg.chunks) - tail
                 post = seg.chunks - prefix - tail
@@ -634,3 +638,36 @@ int main()
     subprocess.run(["g++", "-std=c++17", "-I", HOST, "-I", HOST.parent / "op_kernel",
                     src, "-o", exe], check=True)
     subprocess.run([exe], check=True)
+
+
+@pytest.mark.parametrize("cp,hv,tokens,packed,route,main", [
+    (6, 80, 20480, False, 6, 16),
+    (12, 80, 24576, True, 6, 16),  # fragmented ranks share a single collective plan
+    (4, 32, 32768, False, 6, 16),  # retain the short chain's Columns choice
+    (8, 128, 32768, False, 1, 24),
+    (16, 128, 8192, True, 6, 16),  # no tail allocation
+    (16, 128, 16384, True, 1, 24),
+    (16, 128, 32768, True, 1, 24),
+    (32, 128, 32768, False, 1, 24),
+    (128, 128, 32768, True, 1, 24),
+])
+def test_long_retained_policy(planner, reference, cp, hv, tokens, packed, route, main):
+    total = tokens * cp
+    edges = [0, total // 16, 3 * total // 16, 13 * total // 16, total] if packed else [0, total]
+    pe = list(range(cp))
+    hosts = [r // 16 for r in pe]
+    plan = build_plan(edges, pe, hosts_by_pe=hosts)
+    expected = (route, False, main)
+    assert reference(plan, hv, hosts, tokens) == expected
+    for rank in pe:
+        assert planner(pe, hosts, hv, tokens, edges, rank)[:3] == expected
+
+
+@pytest.mark.parametrize("cp", [5, 6, 7, 8])
+@pytest.mark.parametrize("tokens", [10240, 10241, 16384, 16385, 32768, 32769])
+def test_scan_replay_boundaries(planner, reference, cp, tokens):
+    pe, hosts, edges = list(range(cp)), [0] * cp, [0, tokens * cp]
+    plan = build_plan(edges, pe, hosts_by_pe=hosts)
+    expected = reference(plan, 128, hosts, tokens)
+    for rank in pe:
+        assert planner(pe, hosts, 128, tokens, edges, rank)[:3] == expected

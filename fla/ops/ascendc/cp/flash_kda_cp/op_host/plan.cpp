@@ -229,6 +229,15 @@ void Exchange(Times &end, Times &drain, int first, int last, int step, Work half
 Work Scan(const Partition &p, int heads, int tokens, int primary, PrepPolicy policy,
           int summaryWork = W::Summary)
 {
+    // All ranks share the same launch. Credit the optional tail bank only
+    // on long chains of whole-rank pieces. Short chains and fragmented
+    // partitions keep the conservative replay cost (see design notes).
+    constexpr int minChainRanks = 8;
+    const bool whole = std::all_of(p.parts.begin(), p.parts.end(),
+                                   [](const Pieces &parts) { return parts.size() == 1; });
+    const bool deep = whole && std::any_of(p.chains.begin(), p.chains.end(), [](const Chain &c) {
+        return c.last - c.first + 1 >= minChainRanks;
+    });
     Times end{};
     for (int h = 0; h < heads; h += primary) {
         const Wave wave{primary, heads, h, std::min(primary, heads - h), policy};
@@ -254,7 +263,12 @@ Work Scan(const Partition &p, int heads, int tokens, int primary, PrepPolicy pol
                 }
                 const int tail = split.tail / Chunk;
                 const int front = wave.first ? split.front / Chunk : 0;
-                const int evicted = summary > MainTiles ? (blocks - MainTiles - 1) / SpareTiles : 0;
+                // A rank-local allocation failure uses bounded replay. Never
+                // use the allocation result to select a collective route.
+                const bool retained = deep &&
+                    ScanTail::ExtraTiles(n, Chunk, DirectTiles, MainTiles) != 0;
+                const int evicted = !retained && summary > MainTiles ?
+                    (blocks - MainTiles - 1) / SpareTiles : 0;
                 // The last active owner has the fewest future heads for spill banks.
                 const int future = (heads - h - wave.owners) / primary;
                 const int banks = tail ? std::min(evicted, future * (tokens / BankRows)) : 0;
