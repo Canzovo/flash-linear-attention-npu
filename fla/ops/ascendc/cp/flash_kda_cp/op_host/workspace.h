@@ -13,7 +13,7 @@ constexpr size_t RoundUp(size_t n, size_t a) { return (n + a - 1) / a * a; }
 constexpr int Route(int scan) { return scan < 3 ? (1 << (scan - 1)) : 4; }
 struct SessionPlan {
     int mask, levels;
-    size_t slots, shift, direct, stride, channels, bytes, heap;
+    size_t slots, shift, direct, multi, stride, channels, bytes, heap;
 };
 SessionPlan session{};
 uint8_t* local = nullptr;
@@ -33,10 +33,14 @@ SessionPlan Symmetric(int world, int mask)
     size_t slots = 4ULL * levels * LANE_BYTES;
     size_t shift = (mask & 3) ? 2ULL * LANE_BYTES : 0;
     size_t direct = (mask & 4) ? 4ULL * LANE_BYTES : 0;
-    size_t stride = RoundUp(slots + shift + direct, 512);
+    size_t multi = 0;
+#ifdef FLA_CP_SESSION
+    if ((mask & 1) && MultiRootLayout::EligibleWorld(world)) multi = MR_BYTES;
+#endif
+    size_t stride = RoundUp(slots + shift + direct + multi, 512);
     size_t channels = RoundUp(TreeOffset + ((mask & 2) ? TEST_GROUPS * sizeof(TreeScratch) : 0), 4096);
     size_t bytes = channels + ArenaGroups * stride;
-    return {mask, levels, slots, shift, direct, stride, channels, bytes, RoundUp(bytes, ACLSHMEM_PAGE_SIZE)};
+    return {mask, levels, slots, shift, direct, multi, stride, channels, bytes, RoundUp(bytes, ACLSHMEM_PAGE_SIZE)};
 }
 
 // The two passes must consume exactly the same offsets. The first pass
@@ -62,7 +66,9 @@ size_t BindRegions(uint8_t* base, int primary, int main, int capacity, int helpe
     Region mem{base};
     for (int i = 0; i < primary; ++i) {
         auto& v = desc[i];
-        auto* c = arena + session.channels + i * session.stride;
+        // Reserve a disjoint prefix for multi-root. A fast peer may
+        // already be sending the next plan while this PE drains the old one.
+        auto* c = arena + session.channels + i * session.stride + session.multi;
 #ifdef FLA_CP_SESSION
         v.poison = reinterpret_cast<int32_t*>(arena + offsetof(ScanGroup, pad));
 #else
@@ -98,6 +104,78 @@ extern "C" void* kda_error_line()
     return arena + offsetof(ScanGroup, pad);
 }
 
+// One immutable descriptor table per growth tier. Existing launches retain
+// their own pointer by value. No descriptor writes to a live SHMEM group.
+namespace {
+constexpr int ResidentTiles = DIRECT_TOKENS / FlashKdaCp::BT;
+constexpr int SmallLimit = CACHE_TILES * 2;
+static_assert(ResidentTiles < SmallLimit);
+struct ExtraBanks {
+    uint8_t* storage = nullptr;
+    size_t bytes = 0;
+};
+ExtraBanks extraBanks[2];
+ScanCache fixedBanks[ArenaGroups]{};
+uint8_t* currentExtra = nullptr;
+
+size_t LayoutExtra(uint8_t* base, int tiles, ScanCache* views)
+{
+    Region mem{base};
+    mem.next = RoundUp(sizeof(fixedBanks), 512);
+    for (int i = 0; i < ArenaGroups; ++i) {
+        auto& v = views[i];
+        v = fixedBanks[i];
+        mem.take(v.gk, K * tiles);
+        mem.take(v.w, TILE * tiles);
+        mem.take(v.u, TILE * tiles);
+        mem.take(v.kg, TILE * tiles);
+        mem.take(v.aqk, FlashKdaCp::BT * FlashKdaCp::BT * tiles);
+    }
+    return mem.valid ? mem.next : 0;
+}
+
+int SelectExtra(int length)
+{
+    currentExtra = nullptr;
+    const int tiles = ScanTail::ExtraTiles(length, FlashKdaCp::BT, ResidentTiles, CACHE_TILES);
+    if (!tiles) return 0;
+    const int tier = tiles + ResidentTiles > SmallLimit;
+    auto& bank = extraBanks[tier];
+    if (!bank.storage && extraBanks[1].storage) {
+        currentExtra = extraBanks[1].storage;
+        return 0;
+    }
+    if (!bank.storage) {
+        ScanCache desc[ArenaGroups]{};
+        const auto bytes = LayoutExtra(nullptr, tiles, desc);
+        if (!bytes) return -4;
+        void* addr = nullptr;
+        const int rc = aclrtMalloc(&addr, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+        if (rc) return 0; // Optional capacity. Keep the bounded replay path.
+        auto* memory = static_cast<uint8_t*>(addr);
+        if (LayoutExtra(memory, tiles, desc) != bytes ||
+            aclrtMemcpy(memory, bytes, desc, sizeof(desc), ACL_MEMCPY_HOST_TO_DEVICE)) {
+            aclrtFree(addr);
+            return -4;
+        }
+        bank = {memory, bytes};
+    }
+    currentExtra = bank.storage;
+    return 0;
+}
+
+int ReleaseExtra()
+{
+    int rc = 0;
+    for (auto& b : extraBanks) {
+        if (b.storage) rc |= aclrtFree(b.storage);
+        b = {};
+    }
+    currentExtra = nullptr;
+    return rc;
+}
+} // namespace
+
 // Fix all 24 private banks and all helper descriptors before any launch.
 // The prefix bank starts at CACHE_TILES even for a short shape, just as
 // for statically sized TileCache. Only actual active groups access it.
@@ -115,6 +193,7 @@ static int InitSessionBanks()
     localBytes = bytes;
     if (BindRegions(local, ArenaGroups, CACHE_TILES, capacity, HELPERS, views, aux) != bytes) return -4;
     for (int i = 0; i < ArenaGroups; ++i) {
+        fixedBanks[i] = views[i];
         rc = aclrtMemcpy(arena + i * sizeof(ScanGroup), sizeof(ScanCache), views + i,
                          sizeof(ScanCache), ACL_MEMCPY_HOST_TO_DEVICE);
         if (rc) return rc;
@@ -128,10 +207,10 @@ static int InitSessionBanks()
 }
 #endif
 
-// Formal session prepares only update host dispatch state. The standalone
-// transport benchmark retains its own dynamic allocation mode.
+// Sessions retain their banks until Close. The standalone transport
+// benchmark keeps its original per-shape allocation mode.
 extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int longest, int single,
-                                int summary, uint64_t* result, PrepPolicy policy)
+                                int outgoingTokens, uint64_t* result, PrepPolicy policy)
 {
 #ifdef FLA_CP_MIX
     if ((primary != 16 && primary != 20 && primary != 24) || heads < primary ||
@@ -161,7 +240,7 @@ extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int
         capacity = DIRECT_TOKENS / FlashKdaCp::BT;
         if (!single || tokens < DIRECT_TOKENS) helpers = 0;
     } else if (single) {
-        auto use = (scan == 2 || summary) ? PrepUse::Summary : PrepUse::Entry;
+        auto use = (scan == 2 || outgoingTokens) ? PrepUse::Summary : PrepUse::Entry;
         auto split = PlanPrepare(tokens, heads, primary, configured, use, true, policy);
         capacity += split.front / FlashKdaCp::BT;
         if (!split.tail) helpers = 0;
@@ -171,7 +250,9 @@ extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int
     if (capacity <= 0 || capacity > DIRECT_TOKENS / FlashKdaCp::BT) return -1;
 #ifdef FLA_CP_SESSION
     if (!local) return -2;
-    const auto bytes = localBytes;
+    const int rc = SelectExtra(scan == FLASH_KDA_CP_SCAN ? outgoingTokens : 0);
+    if (rc) return rc;
+    const auto bytes = localBytes + extraBanks[0].bytes + extraBanks[1].bytes;
 #else
     ScanCache views[ArenaGroups]{};
     uint8_t* aux[HELPERS ? HELPERS : 1]{};

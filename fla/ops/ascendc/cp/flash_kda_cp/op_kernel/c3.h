@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
 #pragma once
 #include "flash_kda_cp.h"
+#include "scan_layout.h"
 #define FLA_CP_HOST_DEVICE __host__ __aicore__
 #include "prepare_split.h"
 
@@ -226,7 +227,10 @@ __aicore__ inline void Combine(__gm__ ScanGroup& group, __gm__ Summary& right, _
         CrossCoreWaitFlag<2, PIPE_MTE2>(0);
         // R after L. Consume A_R twice before overwriting it.
         MatFp32<K, K>(pipe, Bytes(right.a), Bytes(left.b), Bytes(group.cache.delta));
+        // Delta B is visible after the first FIX. The second fence
+        // still protects A_R and the incoming slot until both GEMMs retire.
         if constexpr (!StateOnly) {
+            CrossCoreSetFlag<2, PIPE_FIX>(5);
             MatFp32<K, K>(pipe, Bytes(right.a), Bytes(left.a), Bytes(right.a));
         }
         CrossCoreSetFlag<2, PIPE_FIX>(1);
@@ -238,7 +242,11 @@ __aicore__ inline void Combine(__gm__ ScanGroup& group, __gm__ Summary& right, _
         LocalTensor<float> product(TPosition::VECCALC, 32768, HALF_H);
         CrossCoreSetFlag<2, PIPE_MTE3>(0);
         DataCopy(b, Gm<float>(Bytes(right.b))[row], HALF_H);
-        CrossCoreWaitFlag<2, PIPE_MTE2>(1);
+        if constexpr (StateOnly) {
+            CrossCoreWaitFlag<2, PIPE_MTE2>(1);
+        } else {
+            CrossCoreWaitFlag<2, PIPE_MTE2>(5);
+        }
         DataCopy(product, Gm<float>(Bytes(group.cache.delta))[row], HALF_H);
         Fence<HardEvent::MTE2_V>(pipe);
         Add(b, b, product, HALF_H);
@@ -246,6 +254,7 @@ __aicore__ inline void Combine(__gm__ ScanGroup& group, __gm__ Summary& right, _
         // Whole-segment handoff retires B in place, keeping the entry for replay.
         auto dst = StateOnly && !KeepEntry ? Bytes(left.b) : Bytes(right.b);
         DataCopy(Gm<float>(dst)[row], b, HALF_H);
+        if constexpr (!StateOnly) CrossCoreWaitFlag<2, PIPE_MTE2>(1);
         Fence<HardEvent::MTE3_MTE2>(pipe);
         Fence<HardEvent::MTE3_V>(pipe);
     }
@@ -679,24 +688,31 @@ struct SummaryCube : OutputCube {
         Fixpipe<bfloat16_t,float,KdaPrepare::Arch22::NzOutput>(L1()[(4 + Slot) * TILE], L0C()[Slot * TILE], p);
     }
 
-    __aicore__ inline void Step(TPipe& pipe, __gm__ ScanGroup& g, int t, bool first, bool partial)
+    __aicore__ inline void FetchSummary(__gm__ ScanCache& s, int t)
     {
-        auto& s = g.cache;
-        if (partial) CrossCoreWaitFlag<2, PIPE_MTE2>(2);
         Copy<BT,K>(2 * TILE, Bytes(s.w + t * TILE));
         Copy<BT,K>(TILE, Bytes(s.u + t * TILE));
         Copy<BT,K>(0, Bytes(s.kg + t * TILE));
+    }
+
+    __aicore__ inline void Step(TPipe& pipe, __gm__ ScanGroup& g, __gm__ ScanCache& s, int t, bool first, bool partial,
+                                bool ready, int next)
+    {
+        if (partial) CrossCoreWaitFlag<2, PIPE_MTE2>(2);
+        if (!ready) FetchSummary(s, t);
         CrossCoreWaitFlag<2, PIPE_MTE2>(0);
         Copy<K,K>(4 * TILE, Bytes(s.shadow));
         Fence<HardEvent::MTE2_MTE1>(pipe);
+        LoadLeft<K>(2 * TILE);
+        LoadRight<K>(0);
+        Fence<HardEvent::MTE1_M>(pipe);
+        // WB depends only on committed B. WA retains its own state
+        // handshake, before the first read of the next rounded A.
+        Gemm<BT,K>(2 * TILE, 0, 0);
         if (!first) {
             CrossCoreWaitFlag<2, PIPE_MTE2>(7);
             Copy<K,K>(6 * TILE, Bytes(g.w));
         }
-        LoadLeft<K>(2 * TILE);
-        LoadRight<K>(0);
-        Fence<HardEvent::MTE1_M>(pipe);
-        Gemm<BT,K>(2 * TILE, 0, 0);
         LoadData2DParams tr{};
         tr.ifTranspose = true;
         tr.repeatTimes = TILE / 256;
@@ -719,6 +735,12 @@ struct SummaryCube : OutputCube {
             LoadRight<K>(2 * TILE);
             Fence<HardEvent::MTE1_M>(pipe);
             Gemm<BT,K>(2 * TILE, 2 * TILE, TILE);
+            // On the identity tile -W is still needed below for T1.
+            // Otherwise W, U and Kg have already reached L0A/L0B.
+            if (next >= 0) {
+                Fence<HardEvent::MTE1_MTE2>(pipe);
+                FetchSummary(s, next);
+            }
             RoundTile<1>(pipe);
         }
         Fence<HardEvent::M_MTE1>(pipe);
@@ -1068,17 +1090,25 @@ struct PrepareJoin {
 // start resumes both matrices from the previous batch, including at tile zero.
 // With A = I the stored -W is already the rounded signed T1.
 __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& seed, int start, int count, int span,
-                                      const PrepareJoin* join = nullptr, int alternate = 0)
+                                      const PrepareJoin* join = nullptr, int alternate = 0, __gm__ ScanCache* extra = nullptr)
 {
-    auto& s = group.cache;
+    auto& s = extra ? *extra : group.cache;
     TPipe pipe;
     if ASCEND_IS_AIC {
         SetHF32Mode(HF32Mode::DISABLE);
         SummaryCube core;
         core.PrepareI(s);
+        bool ready = false;
         for (int tile = 0; tile < count; ++tile) {
             if (join && tile == join->tile) join->Wait(group);
-            core.Step(pipe, group, CacheIndex(s, tile, alternate), !start && !tile, span - tile * BT < BT);
+            // The first actual access to a helper or tail tile must
+            // follow its join or its padding publication respectively.
+            const bool first = !start && !tile;
+            const bool more = !first && tile + 1 < count && (tile + 2) * BT <= span &&
+                              (!join || tile + 1 != join->tile);
+            const int next = more ? CacheIndex(s, tile + 1, alternate) : -1;
+            core.Step(pipe, group, s, CacheIndex(s, tile, alternate), first, span - tile * BT < BT, ready, next);
+            ready = more;
         }
     }
     if ASCEND_IS_AIV {
@@ -1115,10 +1145,12 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
                 }
                 CrossCoreSetFlag<2, PIPE_MTE3>(2);
             }
-            Cast(tmp, b, RoundMode::CAST_RINT, HALF_H);
-            Fence<HardEvent::V_MTE3>(pipe);
-            DataCopy(Gm<bfloat16_t>(Bytes(s.shadow))[row], tmp, HALF_H);
-            CrossCoreSetFlag<2, PIPE_MTE3>(0);
+            if (!tile || valid < BT) {
+                Cast(tmp, b, RoundMode::CAST_RINT, HALF_H);
+                Fence<HardEvent::V_MTE3>(pipe);
+                DataCopy(Gm<bfloat16_t>(Bytes(s.shadow))[row], tmp, HALF_H);
+                CrossCoreSetFlag<2, PIPE_MTE3>(0);
+            }
             if (start || tile) {
                 Cast(snap, a, RoundMode::CAST_RINT, HALF_H);
                 Fence<HardEvent::V_MTE3>(pipe);
@@ -1141,6 +1173,17 @@ __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& s
             DataCopy(work, Gm<float>(Bytes(s.delta))[row], HALF_H);
             Fence<HardEvent::MTE2_V>(pipe);
             Add(b, b, work, HALF_H);
+            // B is final for this tile, while the independent A update
+            // may still be in flight. Keep the FP32 value live in UB.
+            // A short last tile needs tmp for padding before publication.
+            if (tile + 1 < count && (tile + 2) * BT <= span) {
+                Fence<HardEvent::MTE3_V>(pipe);
+                PipeBarrier<PIPE_V>();
+                Cast(tmp, b, RoundMode::CAST_RINT, HALF_H);
+                Fence<HardEvent::V_MTE3>(pipe);
+                DataCopy(Gm<bfloat16_t>(Bytes(s.shadow))[row], tmp, HALF_H);
+                CrossCoreSetFlag<2, PIPE_MTE3>(0);
+            }
             Fence<HardEvent::V_MTE2>(pipe);
             CrossCoreWaitFlag<2, PIPE_MTE2>(3);
             DataCopy(work, Gm<float>(Bytes(group.left.a))[row], HALF_H);
@@ -1176,7 +1219,8 @@ __aicore__ inline void NextWeights(TPipe& pipe, __gm__ ScanGroup& group, LocalTe
 // form the BF16 residual. The left summary is dead until the first exchange,
 // so its two matrices can hold WA and Kg^T WA.
 __aicore__ inline void AdvanceSummary(__gm__ ScanGroup& group, __gm__ Summary& seed, int start, int count, int span,
-                                      const PrepareJoin* join = nullptr, int alternate = 0)
+                                      const PrepareJoin* join = nullptr, int alternate = 0,
+                                      __gm__ ScanCache* = nullptr)
 {
     auto& s = group.cache;
     TPipe pipe;
@@ -1330,9 +1374,10 @@ __aicore__ inline void Finish(__gm__ ScanGroup& group, GM_ADDR output, int strid
                               int count, bool carry, int offset = 0, const PrepareJoin* next = nullptr,
                               const PrepareJoin* incoming = nullptr, int alternate = 0,
                               GM_ADDR head = nullptr, int fromRows = 0, int perHead = 0,
-                              GM_ADDR entry = nullptr, GM_ADDR tail = nullptr, int primary = TEST_GROUPS)
+                              GM_ADDR entry = nullptr, GM_ADDR tail = nullptr, int primary = TEST_GROUPS,
+                              __gm__ ScanCache* extra = nullptr)
 {
-    auto& s = group.cache;
+    auto& s = extra ? *extra : group.cache;
     TPipe pipe;
     if ASCEND_IS_AIC {
         OutputCube core;
@@ -1541,11 +1586,19 @@ __aicore__ __attribute__((noinline))
 __aicore__ inline
 #endif
 void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, int span,
-                                   int offset = 0, GM_ADDR workspace = nullptr, GM_ADDR tail = nullptr, GM_ADDR rows = nullptr)
+                                   int offset = 0, GM_ADDR workspace = nullptr, GM_ADDR tail = nullptr, GM_ADDR rows = nullptr
+#ifdef FLA_CP_SCAN_VARIANT
+                                   , __gm__ ScanCache* extra = nullptr
+#endif
+                                   )
 {
     const int count = (span + BT - 1) / BT;
     KdaPrepare::PrepareKernelArgs a{};
+#ifdef FLA_CP_SCAN_VARIANT
+    Bind(a, extra ? *extra : group.cache, span);
+#else
     Bind(a, group.cache, span);
+#endif
     if (workspace) {
         a.workspace = workspace;
         if (tail) a.qgScaled = tail;
@@ -2177,10 +2230,18 @@ __aicore__ inline void PreparePrefix(__gm__ ScanGroup& group, __gm__ PrepHelper&
     }
 }
 
+#ifdef FLA_CP_SESSION
+#include "c3_multiroot.h"
+#endif
+
 template<uint32_t Gate, int TreeGroups = 0, bool Cut = false, int Helpers = 0, bool Pair = false, int Primary = TEST_GROUPS, PrepPolicy Policy = PrepPolicy::Mixed>
 __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k,
                                    GM_ADDR v, GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output,
-                                   GM_ADDR meta, int epoch, int groups)
+                                   GM_ADDR meta, int epoch, int groups
+#ifdef FLA_CP_SCAN_VARIANT
+                                   , GM_ADDR extension
+#endif
+                                   )
 {
     util_set_ffts_config(ffts);
     const auto& view = *reinterpret_cast<__gm__ View*>(meta);
@@ -2396,10 +2457,17 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             }
             // Every participating leaf of the local tree contributes a summary.
             const bool summarize = seg.to >= 0 || (TreeGroups != 0 && seg.from >= 0);
-            // Long segments cannot overlap heads. Keep the first batch for Finish
-            // and stream later summary tiles through the spare prefix bank. In a
-            // single-bank build every batch of a long segment is prepared again.
-            constexpr int capacity = CACHE_TILES * BT;
+            // Long segments cannot overlap heads. With a private tail, keep
+            // both windows through Finish. Otherwise stream the summary
+            // through the spare bank and replay evicted tiles as before.
+#ifdef FLA_CP_SCAN_VARIANT
+            const bool retained = summarize && extension && len > DIRECT_TOKENS;
+            auto* bank = reinterpret_cast<__gm__ ScanCache*>(extension);
+#else
+            constexpr bool retained = false;
+            __gm__ ScanCache* bank = nullptr;
+#endif
+            const int capacity = retained ? DIRECT_TOKENS : CACHE_TILES * BT;
 #ifdef FLA_CP_OVERLAP_SCAN
             constexpr int spare = (TileCache<CACHE_TILES>::Capacity - CACHE_TILES) * BT;
 #else
@@ -2409,7 +2477,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             // The final spare batch stays resident. A partial tail is never saved.
             // Limit reuse to one replay batch after the first CACHE_TILES tiles.
             int keep = 0;
-            if (summarize && suffix && extent > capacity && len > extent && len <= 2 * capacity) {
+            if (!retained && summarize && suffix && extent > capacity && len > extent && len <= 2 * capacity) {
                 const int evicted = (len - capacity - 1) / spare;
                 // Future heads in this residue class are owned by this worker.
                 // They have no early prefix, and their suffix helper waits for
@@ -2420,12 +2488,13 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
 #endif
             for (int pass = summarize ? 0 : 1; pass <= 1; ++pass) {
                 for (int start = 0, span = 0; start < len; start += span) {
-                    const bool stream = spare != 0 && pass == 0 && start != 0;
+                    auto* tailBank = retained && start ? bank + worker : nullptr;
+                    const bool stream = !retained && spare != 0 && pass == 0 && start != 0;
 #ifdef FLA_CP_OVERLAP_SCAN
                     // Signal the helper once. A segment filling both banks
                     // exactly also replays the first batch at its full extent.
                     const bool assisted = start == 0 && suffix && (pass == 0 || !summarize);
-                    const int limit = (assisted || (start == 0 && suffix && len == extent)) ? extent :
+                    const int limit = tailBank ? len - start : (assisted || (start == 0 && suffix && len == extent)) ? extent :
                                       (stream ? spare : capacity);
 #else
                     const int assisted = suffix;
@@ -2440,7 +2509,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                     if constexpr (spare > 0) {
                         // The final summary batch is still in the spare bank. Put
                         // its missing prefix directly before it for one Finish.
-                        if (pass && summarize && start && start + span == len) {
+                        if (!retained && pass && summarize && start && start + span == len) {
                             fresh = (span - 1) / spare * spare;
                             offset = (capacity - fresh) / BT;
                         }
@@ -2459,13 +2528,17 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
 #else
                     constexpr int reused = 0;
 #endif
-                    if (pass == 0 || !summarize || (len > capacity && (spare == 0 || (start && fresh)))) {
+                    if (pass == 0 || !summarize || (!retained && len > capacity && (spare == 0 || (start && fresh)))) {
                         if (assisted) {
                             PreparePrefix<Gate, Primary>(group, helpers[worker / Fan], inputs,
                                                 worker % Fan, ticket, h, extent, suffix, h >= groups ? front : 0);
                         } else {
                             PrepareBatch<Gate>(group, inputs, h, seg.start + start + reused, fresh,
-                                               offset + reused / BT, spare ? Bytes(group.cache.prepare) : nullptr);
+                                               offset + reused / BT, spare ? Bytes(group.cache.prepare) : nullptr
+#ifdef FLA_CP_SCAN_VARIANT
+                                               , nullptr, nullptr, tailBank
+#endif
+                                               );
                         }
                     }
                     if (pass == 1 && start == 0) {
@@ -2479,7 +2552,16 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                             auto* nodes = reinterpret_cast<__gm__ TreeLinks*>(meta + sizeof(View));
                             TreePrefix(group, Bytes(seed.b), extra[worker], nodes[i], ticket);
                         } else {
-                            Prefix(group, Bytes(seed.b), links[i], seg, ticket);
+#ifdef FLA_CP_SCAN_VARIANT
+                            // For one piece the spare header words hold the
+                            // multi-root plan. A zero stripe count disables it.
+                            if (view.segments == 1 && view.parts[1].stop > 0) {
+                                MultiRoot(workers, worker, Bytes(seed.b), view, ticket);
+                            } else
+#endif
+                            {
+                                Prefix(group, Bytes(seed.b), links[i], seg, ticket);
+                            }
                         }
                     }
                     PrepareJoin join{suffix ? helpers + worker / Fan : nullptr,
@@ -2487,7 +2569,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                     const int alternate = OVERLAP_SCAN && (h / groups) % 2 ? front / BT : 0;
                     if (pass == 0) {
                         AdvanceSummary(group, seed, start, count, span, assisted ? &join : nullptr,
-                                       stream ? count : alternate);
+                                       stream ? count : alternate, tailBank);
                         continue;
                     }
                     if (!summarize && assisted) {
@@ -2496,7 +2578,8 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                     auto dst = output + RowBytes(seg.start + start, heads, h);
 #ifdef FLA_CP_OVERLAP_SCAN
                     Finish(group, dst, heads * K, span, count, start + span < len, offset,
-                           nullptr, nullptr, alternate, output + h * K * 2, reused / BT, n / BANK_ROWS, nullptr, nullptr, Primary);
+                           nullptr, nullptr, alternate, output + h * K * 2, reused / BT, n / BANK_ROWS, nullptr, nullptr, Primary,
+                           tailBank);
 #else
                     PrepareJoin next{join.helper, join.slot, h + groups < heads ? ticket + groups : 0, front / BT};
                     Finish(group, dst, heads * K, span, count, start + span < len, 0,

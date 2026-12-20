@@ -19,6 +19,14 @@ struct Plan {
     int32_t meta[MaxWords];
     int32_t primary;
     PrepPolicy split = PrepPolicy::None;
+
+    // Only the last piece in a contiguous scan can have a successor.
+    int OutgoingTokens() const
+    {
+        if (route != FLASH_KDA_CP_SCAN || !meta[2]) return 0;
+        const auto *last = meta + 3 + 5 * (meta[2] - 1);
+        return last[3] < 0 ? 0 : last[1] - last[0];
+    }
 };
 
 bool ValidTopology(const FlashKdaCpTopology &topology, bool &singleHost);

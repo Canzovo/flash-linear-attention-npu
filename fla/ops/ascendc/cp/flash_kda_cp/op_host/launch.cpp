@@ -242,7 +242,10 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
         return -1;
     }
 #ifdef FLA_CP_MIX
-    const ForwardArgs args{stream, ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch};
+    ForwardArgs args{stream, ffts, arena, q, k, v, g, beta, aLog, out, meta, nextEpoch};
+#ifdef FLA_CP_SESSION
+    args.extension = currentExtra;
+#endif
     const auto key = GET_TPL_TILING_KEY(gate, scan, static_cast<unsigned>(ArenaGroups - currentPrimary),
                                         static_cast<unsigned>(currentSplit));
     if (currentPrimary == 24) return LaunchMix<24, PrepPolicy::None>(key, args);
@@ -334,6 +337,9 @@ extern "C" int kda_close()
         }
     }
 #ifdef FLA_CP_DYNAMIC
+#ifdef FLA_CP_SESSION
+    errors |= ReleaseExtra();
+#endif
     if (local) errors |= aclrtFree(local);
     local = nullptr;
     localBytes = 0;

@@ -10,6 +10,7 @@ struct ForwardArgs {
     uint64_t ffts;
     uint8_t *arena, *q, *k, *v, *g, *beta, *aLog, *out, *meta;
     int epoch;
+    uint8_t *extension = nullptr;
 };
 
 template<int RouteId, int Primary, PrepPolicy Policy>
@@ -27,7 +28,11 @@ void LaunchVariant(const ForwardArgs &a)
         constexpr bool pair = RouteId == FLASH_KDA_CP_PAIRED;
         KdaCpScan<TEST_GATE, 0, cut, aux, pair, Primary, Policy>
             <<<ArenaGroups, nullptr, a.stream>>>(a.ffts, a.arena, a.q, a.k, a.v, a.g, a.beta, a.aLog,
-                                                a.out, a.meta, a.epoch, Primary);
+                                                a.out, a.meta, a.epoch, Primary
+#ifdef FLA_CP_SCAN_VARIANT
+                                                , a.extension
+#endif
+                                                );
     }
 }
 #else

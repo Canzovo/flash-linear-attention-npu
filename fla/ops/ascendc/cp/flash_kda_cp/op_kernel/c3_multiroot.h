@@ -1,0 +1,270 @@
+// Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
+#pragma once
+
+// Included within FlashKdaCp after the session cache and signal helpers.
+static_assert(sizeof(ScanGroup::pad) >= 21 * LINE_BYTES);
+constexpr int MR_BYTES = MultiRootLayout::Lanes * LANE_BYTES;
+
+__aicore__ inline void MrState(__gm__ ScanGroup& group, __gm__ Summary& right, __gm__ Summary& left, __gm__ Summary& result)
+{
+    if ASCEND_IS_AIC {
+        TPipe pipe;
+        CrossCoreWaitFlag<2, PIPE_MTE2>(0);
+        // B = A_right * B_left + B_right. A is a separate task.
+        MatFp32<K, K>(pipe, Bytes(right.a), Bytes(left.b), Bytes(group.cache.delta));
+        CrossCoreSetFlag<2, PIPE_FIX>(1);
+    }
+    if ASCEND_IS_AIV {
+        TPipe pipe;
+        const int row = GetSubBlockIdx() * HALF_H;
+        LocalTensor<float> b(TPosition::VECCALC, 0, HALF_H);
+        LocalTensor<float> product(TPosition::VECCALC, 32768, HALF_H);
+        CrossCoreSetFlag<2, PIPE_MTE3>(0);
+        DataCopy(b, Gm<float>(Bytes(right.b))[row], HALF_H);
+        CrossCoreWaitFlag<2, PIPE_MTE2>(1);
+        DataCopy(product, Gm<float>(Bytes(group.cache.delta))[row], HALF_H);
+        Fence<HardEvent::MTE2_V>(pipe);
+        Add(b, b, product, HALF_H);
+        Fence<HardEvent::V_MTE3>(pipe);
+        auto dst = Bytes(result.b);
+        DataCopy(Gm<float>(dst)[row], b, HALF_H);
+        Fence<HardEvent::MTE3_MTE2>(pipe);
+        Fence<HardEvent::MTE3_V>(pipe);
+    }
+}
+
+// A3 multi-root prefix. Eight adjacent ranks own eight head stripes. Each MIX
+// group transforms one leaf of its local stripe, then returns the exclusive
+// state to the original head owner. The host validates physical rank order.
+__aicore__ inline GM_ADDR MrSlot(__gm__ ScanGroup& g, int d)
+{
+    return Bytes(g.cache.slots) - MR_BYTES + d * 4 * LANE_BYTES;
+}
+
+__aicore__ inline GM_ADDR MrShift(__gm__ ScanGroup& g, int lane)
+{
+    return Bytes(g.cache.slots) - (2 - lane) * LANE_BYTES;
+}
+
+__aicore__ inline __gm__ Summary& MrData(__gm__ ScanGroup& g, int d)
+{
+    return *reinterpret_cast<__gm__ Summary*>(MrSlot(g, d));
+}
+
+__aicore__ inline __gm__ int32_t* MrFlag(__gm__ ScanGroup& g, int id)
+{
+    return reinterpret_cast<__gm__ int32_t*>(g.pad + (1 + 2 * id + GetSubBlockIdx()) * LINE_BYTES);
+}
+
+__aicore__ inline StateChannel MrWire(GM_ADDR p)
+{
+    return StateChannel(p, sizeof(Summary) + GetSubBlockIdx() * 2 * LINE_BYTES);
+}
+
+__aicore__ inline void MrSend(GM_ADDR slot, __gm__ Summary& data, int pe, int token)
+{
+    int off = GetSubBlockIdx() * STATE_BYTES;
+    aclshmem_putmem_signal(slot + off, Bytes(&data) + off, STATE_BYTES,
+                           MrWire(slot).ready, token, ACLSHMEM_SIGNAL_SET, pe);
+}
+
+// The wire uses one matrix per lane, whereas vector addition reads
+// half of B per lane. Lane 1 must observe B's ready line before issuing
+// its own MTE2 load, even when A has already arrived.
+__aicore__ inline void MrReceive(GM_ADDR slot, int token, __gm__ ScanGroup& g)
+{
+    LocalWait(MrWire(slot).ready, token, g);
+    if (GetSubBlockIdx() == 1) {
+        LocalWait(StateChannel(slot, sizeof(Summary)).ready, token, g);
+    }
+}
+
+// A combined B was written by two lanes. Retire both halves before
+// lane 0 forwards the full matrix, including between doubling rounds.
+__aicore__ inline void MrForward(GM_ADDR slot, __gm__ Summary& data, int peer, int token)
+{
+    if ASCEND_IS_AIV {
+        CrossCoreSetFlag<2, PIPE_MTE3>(6);
+        CrossCoreWaitFlag<2, PIPE_MTE2>(7);
+        MrSend(slot, data, peer, token);
+    }
+    if ASCEND_IS_AIC {
+        CrossCoreWaitFlag<2, PIPE_MTE2>(6);
+        CrossCoreSetFlag<2, PIPE_MTE2>(7);
+    }
+}
+
+// Slot zero is the scatter payload. Each Sklansky level reads an immutable
+// earlier version. Nodes that skip a level retain their old version.
+__aicore__ inline int MrVersion(int leaf, int first, int levels)
+{
+    for (int d = levels - 1; d >= 0; --d) {
+        int step = 1 << d;
+        if ((leaf & step) && first < (leaf & -step)) return d + 1;
+    }
+    return 0;
+}
+
+// A and B are disjoint outputs. The A worker waits for both lane
+// publications before its first MTE2 load, then publishes after FIX.
+__aicore__ inline void MrLinear(__gm__ Summary& right, __gm__ Summary& left, __gm__ Summary& result)
+{
+    if ASCEND_IS_AIV {
+        CrossCoreSetFlag<2, PIPE_MTE3>(0);
+        CrossCoreWaitFlag<2, PIPE_MTE2>(1);
+    }
+    if ASCEND_IS_AIC {
+        TPipe pipe;
+        CrossCoreWaitFlag<2, PIPE_MTE2>(0);
+        MatFp32<K, K>(pipe, Bytes(right.a), Bytes(left.a), Bytes(result.a));
+        CrossCoreSetFlag<2, PIPE_FIX>(1);
+    }
+}
+
+__aicore__ inline void WaitLocalPair(__gm__ ScanGroup& g, int version, int token)
+{
+    if (version == 0) {
+        MrReceive(MrSlot(g, 0), token, g);
+    } else {
+        LocalWait(MrFlag(g, version), token, g);
+        LocalWait(MrFlag(g, 5 + version), token, g);
+    }
+}
+
+__aicore__ inline void MultiRoot(__gm__ ScanGroup* workers, int worker, GM_ADDR zero,
+                                 const __gm__ View& view, int ticket)
+{
+    namespace M = MultiRootLayout;
+    const auto* m = reinterpret_cast<const __gm__ int32_t*>(&view.parts[1]);
+    const int rank = m[M::Rank], nodes = m[M::Stripes], node = rank / 8, base = node * 8;
+    const int r = rank % 8, k = worker % 8, root = base + k;
+    // Each stripe advances as a unit. Every producer and consumer
+    // uses the first head's ticket, including a partial final wave.
+    const int token = ticket - k;
+    auto* stripe = workers + worker - k;
+    auto& g = stripe[k];
+    auto& last = stripe[7];
+    const int lane = GetSubBlockIdx(), off = lane * STATE_BYTES / 2;
+    const int first = m[M::First + k], previous = m[M::Previous];
+    const int mask = m[M::Active]; // bit i is set when leaf i sends to i+1
+    const bool active = mask & (1 << k);
+    const bool carry = m[M::First] < 0;
+    const bool send = mask & (1 << r);
+    if (send) MrForward(MrSlot(stripe[r], 0), g.right, root, token);
+    if ASCEND_IS_AIV {
+        if (active) MrReceive(MrSlot(g, 0), token, g);
+    }
+    // Each stripe handles one head at this root. Level d has four
+    // right leaves. The set-bit worker computes A and its clear-bit
+    // buddy computes B, independently for every live head in this wave.
+    for (int d = 0; d < 3; ++d) {
+        const int step = 1 << d, dst = k | step, mid = (dst & -step) - 1;
+        const int start = m[M::First + dst];
+        if (!(mask & (1 << dst)) || start > mid) continue;
+        const int rv = MrVersion(dst, start, d);
+        const int lv = MrVersion(mid, start, d);
+        if ASCEND_IS_AIV {
+            WaitLocalPair(stripe[dst], rv, token);
+            WaitLocalPair(stripe[mid], lv, token);
+        }
+        auto& left = MrData(stripe[mid], lv);
+        auto& right = MrData(stripe[dst], rv);
+        // Slots 0 and 3 are remote mailboxes. Keep level 3 in slot 4
+        // so its B worker never clobbers a different head's live state.
+        auto& result = MrData(stripe[dst], d == 2 ? 4 : d + 1);
+        if (k & step) {
+            MrLinear(right, left, result);
+            if ASCEND_IS_AIV {
+                if (d < 2) LocalSignal(MrFlag(g, 6 + d), token);
+            }
+        } else {
+            MrState(g, right, left, result);
+            if ASCEND_IS_AIV {
+                LocalSignal(MrFlag(stripe[dst], d == 2 ? 8 : d + 1), token);
+            }
+        }
+    }
+    const int version = active ? MrVersion(k, first, 3) : 0;
+    if ASCEND_IS_AIV {
+        if (version) LocalWait(MrFlag(g, version == 3 ? 8 : version), token, g);
+    }
+    auto& local = MrData(g, version == 3 ? 4 : version);
+    // Flatten (head, A/B) over the active stripe pairs. Each received
+    // distance has its own slot. Derive the final slot on every worker,
+    // never alias M_right while the B worker is still reading it.
+    int resultIndex = 7;
+    if (k == 7 && nodes > 1 && active) MrForward(MrSlot(last, 3), local, rank + 8, token);
+    if (carry) {
+        if ASCEND_IS_AIV {
+            if (k >= 6) MrReceive(MrSlot(last, 3), token, g);
+        }
+        for (int d = 0; (1 << d) < nodes - 1; ++d) {
+            const int dist = 8 << d;
+            auto slot = MrSlot(stripe[d], 3);
+            auto& old = MrData(stripe[resultIndex], 3);
+            if (k == 7 && m[M::Forward + d]) MrForward(slot, old, rank + dist, token);
+            if (base - dist <= previous) continue;
+            if (k >= 6) {
+                if ASCEND_IS_AIV { MrReceive(slot, token, g); }
+                auto& in = MrData(stripe[d], 3);
+                // The incoming operand is dead after this worker's sole
+                // multiplication. Its credit remains held through gather.
+                if (k == 6) {
+                    MrLinear(old, in, in);
+                    if ASCEND_IS_AIV { LocalSignal(MrFlag(stripe[d], 9), token); }
+                } else {
+                    MrState(g, old, in, in);
+                    if ASCEND_IS_AIV { LocalWait(MrFlag(stripe[d], 9), token, g); }
+                }
+            }
+            resultIndex = d;
+        }
+        if ASCEND_IS_AIV {
+            if (k == 7) LocalSignal(MrFlag(last, 3), token);
+        }
+    }
+    if (k < 7 && active && first < 0) {
+        if ASCEND_IS_AIV { LocalWait(MrFlag(last, 3), token, g); }
+        MrState(g, local, MrData(stripe[resultIndex], 3), g.right);
+    }
+    if ASCEND_IS_AIV {
+        // Gather just B, shifted by one leaf. Slot reuse requires both
+        // the remote copy acknowledgement and retirement of local readers.
+        const int dst = (k + 1) % 8;
+        const bool publish = k == 7 ? carry : active;
+        const bool receive = view.parts[0].from >= 0;
+        StateChannel out(MrShift(stripe[r], lane), STATE_BYTES / 2);
+        StateChannel in(MrShift(g, lane), STATE_BYTES / 2);
+        if (publish) {
+            auto b = k == 7 ? MrSlot(stripe[resultIndex], 3) : (first < 0 ? Bytes(g.right.b) : Bytes(local.b));
+            out.Send(b + off, STATE_BYTES / 2, base + dst, token);
+        }
+        if (receive) {
+            LocalWait(in.ready, token, g);
+            CopyHalf(Bytes(g.left.b) + off, in.data);
+            in.Release(root, token);
+        } else {
+            CopyHalf(Bytes(g.left.b) + off, zero + off);
+        }
+        if (publish) LocalWait(out.ack, token, g);
+        if (k != 7) {
+            LocalSignal(MrFlag(g, 4), token);
+            LocalWait(MrFlag(last, 5), token, g);
+        } else {
+            for (int j = 0; j < 7; ++j) LocalWait(MrFlag(stripe[j], 4), token, g);
+            if (carry) {
+                MrWire(MrSlot(last, 3)).Release(rank - 8, token);
+                for (int d = 0; (1 << d) < nodes - 1; ++d) {
+                    if (base - (8 << d) > previous) {
+                        MrWire(MrSlot(stripe[d], 3)).Release(rank - (8 << d), token);
+                    }
+                    if (m[M::Forward + d]) LocalWait(MrWire(MrSlot(stripe[d], 3)).ack, token, g);
+                }
+            }
+            if (active) LocalWait(MrWire(MrSlot(last, 3)).ack, token, g);
+            LocalSignal(MrFlag(last, 5), token);
+        }
+        if (active) MrWire(MrSlot(g, 0)).Release(root, token);
+        if (send) LocalWait(MrWire(MrSlot(stripe[r], 0)).ack, token, g);
+    }
+}

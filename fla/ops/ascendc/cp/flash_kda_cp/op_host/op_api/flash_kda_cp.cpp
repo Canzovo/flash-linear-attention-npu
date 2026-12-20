@@ -9,7 +9,7 @@
 extern "C" {
 int kda_open(int rank, int world, const char *endpoint, int routes);
 int kda_reserve_mix(int primary, int scan, int heads, int tokens, int longest, int single,
-                    int summary, uint64_t *result, FlashKdaCp::PrepPolicy policy);
+                    int outgoingTokens, uint64_t *result, FlashKdaCp::PrepPolicy policy);
 int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_t scan,
                 uint8_t *q, uint8_t *k, uint8_t *v, uint8_t *g, uint8_t *beta, uint8_t *aLog,
                 uint8_t *out, uint8_t *meta);
@@ -24,7 +24,7 @@ constexpr int DirectMask = 4;
 constexpr int SafeGate = 2;
 constexpr size_t MetaBytes = MaxWords * sizeof(int32_t);
 
-// Prepare writes CPU state only. Every queued copy owns a pinned slot
+// Each queued plan copy owns a pinned slot
 // until an event *after* its launch and status copy has completed.
 constexpr int Depth = 64;
 constexpr int StatusBytes = 64;
@@ -137,7 +137,7 @@ int FlashKdaCpPrepare(const FlashKdaCpShape *shape, FlashKdaCpInfo *info)
     if (!same) {
         uint64_t sizes[8]{};
         int rc = kda_reserve_mix(plan.primary, plan.route, shape->heads, shape->tokens, plan.longest,
-                                 plan.meta[2] == 1, plan.meta[6] >= 0, sizes, plan.split);
+                                 plan.meta[2] == 1, plan.OutgoingTokens(), sizes, plan.split);
         if (rc) return rc;
         session.plan = plan;
         session.dirty = true;

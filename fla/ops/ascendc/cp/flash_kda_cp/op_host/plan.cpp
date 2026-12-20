@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
 #include "plan.h"
+#include "../op_kernel/scan_layout.h"
 #include "../op_kernel/prepare_split.h"
 
 #include <algorithm>
@@ -366,6 +367,42 @@ void Select(const Partition &p, const FlashKdaCpShape &shape, bool singleHost, P
     }
     if (out.split == PrepPolicy::Mixed) out.split = Rounding(p, out.route, out.primary);
 }
+
+void PlanMultiRoot(const FlashKdaCpTopology &t, const Partition &p, Plan &out)
+{
+    namespace M = MultiRootLayout;
+    static_assert(8 + M::Words <= HeaderWords && MaxRanks <= M::Width * (1 << M::Levels));
+    if (out.route != FLASH_KDA_CP_SCAN || out.primary % M::Width || !M::EligibleWorld(t.world) ||
+        out.meta[0] > MainTiles * Chunk) return;
+    // Scatter and gather need enough live leaves. Short fragments
+    // and plans with no long chain retain the ordinary scan protocol.
+    int longest = 0;
+    for (const auto &chain : p.chains) {
+        const int ranks = chain.last - chain.first + 1;
+        if (ranks < M::Width / 2) return;
+        longest = std::max(longest, ranks);
+    }
+    if (longest <= M::Width) return;
+    // Decide collectively. Split sequences are allowed at rank boundaries.
+    for (int j = 0; j < t.world; ++j) {
+        int base = j / M::Width * M::Width;
+        if (p.parts[j].size() != 1 || t.rankToPe[j] != j || t.hostByPe[j] != t.hostByPe[base]) return;
+    }
+    auto *m = out.meta + 8;
+    const int base = t.rank / M::Width * M::Width;
+    m[M::Rank] = t.rank;
+    m[M::Stripes] = t.world / M::Width;
+    for (int j = 0; j < M::Width; ++j) {
+        const auto &piece = p.parts[base + j][0];
+        m[M::First + j] = piece.first - base;
+        if (piece.last > base + j) m[M::Active] |= 1 << j;
+    }
+    m[M::Previous] = base ? p.parts[base - 1][0].first : 0;
+    for (int d = 0; d < M::Levels; ++d) {
+        const int target = base + (M::Width << d);
+        m[M::Forward + d] = base && target < t.world && p.parts[target][0].first < base;
+    }
+}
 } // namespace
 
 bool ValidTopology(const FlashKdaCpTopology &t, bool &singleHost)
@@ -418,6 +455,7 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
             meta[out.words++] = 0; // direct recurrence, no summary prefix
         }
     }
+    PlanMultiRoot(t, p, out);
     return true;
 }
 } // namespace FlashKdaCp::Host

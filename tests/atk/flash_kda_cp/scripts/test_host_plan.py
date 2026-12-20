@@ -323,7 +323,7 @@ def reference():
     return select
 
 
-def descriptor(plan, rank, heads, tokens, mode, local):
+def descriptor(plan, rank, heads, tokens, mode, local, primary=None, hosts=None):
     part = plan.partitions[rank]
     order = cut_order(plan, rank, mode != 1, require_incoming=mode == 1, local_first=local)
     data = [tokens, heads, len(order)]
@@ -336,6 +336,21 @@ def descriptor(plan, rank, heads, tokens, mode, local):
                      plan.rank_to_pe[chain[j + 1].rank] if j + 1 < len(chain) else -1,
                      int(i >= part.front_num_seqs)])
     data.extend([0] * (323 - len(data)))
+    world = len(plan.partitions)
+    if (mode == 1 and primary in (16, 24) and tokens <= 8192 and world % 8 == 0
+            and (world == 16 or world >= 64) and plan.rank_to_pe == tuple(range(world))
+            and min(map(len, plan.chains)) >= 4 and max(map(len, plan.chains)) > 8
+            and all(len(p.segments) == 1 for p in plan.partitions)
+            and all(len(set(hosts[i:i+8])) == 1 for i in range(0, world, 8))):
+        # Derive all fields from independent sequence chains, including
+        # the distance wires that cross a reset within an eight-rank stripe.
+        base = rank - rank % 8
+        first = [r - p.pre_num_ranks[0] for r, p in enumerate(plan.partitions)]
+        live = sum(1 << i for i, p in enumerate(plan.partitions[base:base+8]) if p.post_num_ranks[0])
+        sends = [int(base > 0 and r < world and first[r] < base)
+                 for r in (base + 8, base + 16, base + 32, base + 64)]
+        data[8:24] = [rank, world // 8, *(r - base for r in first[base:base+8]),
+                      first[base-1] if base else 0, live, *sends]
     data.extend(scan_links(plan, rank, order=order) if mode == 1 else [0] * len(order))
     return data
 
@@ -351,7 +366,7 @@ def test_matrix(planner, reference, case):
     for rank, part in enumerate(plan.partitions):
         longest = max(s.stop - s.start for s in part.segments)
         assert planner(pe, nodes, heads, tokens, edges, rank) == (
-            mode, local, main, longest, descriptor(plan, rank, heads, tokens, mode, local))
+            mode, local, main, longest, descriptor(plan, rank, heads, tokens, mode, local, main, nodes))
         assert (planner.policy if planner.policy >= 4 else None) == reference.policy
 
 
@@ -560,3 +575,62 @@ def test_wide_global_edges(planner, tokens):
     assert planner(pe, nodes, 128, tokens, [0, total - 1]) is None
     assert planner(pe, nodes, 128, tokens, [0, total + 1]) is None
     assert planner(pe, nodes, 128, 0, [0, 0]) is None
+
+
+@pytest.mark.parametrize("world", [16, 24, 32, 56, 64, 72, 128])
+@pytest.mark.parametrize("variant", ["dense", "reset", "inside", "reverse", "split", "long"])
+def test_stripe_descriptor(planner, world, variant):
+    pe = list(range(world))
+    nodes = [r // 8 for r in pe]
+    n = 8193 if variant == "long" else 2048
+    edges = [0, n * world]
+    if variant == "reset":
+        edges[1:1] = [n, 7 * n, 8 * n, 10 * n, (world - 1) * n]
+    elif variant == "inside":
+        edges.insert(1, n + 1)
+    elif variant == "reverse":
+        pe.reverse()
+    elif variant == "split":
+        nodes[-1] += 1
+    plan = build_plan(edges, pe, hosts_by_pe=nodes)
+    for rank in range(world):
+        mode, local, primary, _, data = planner(pe, nodes, 32, n, edges, rank)
+        assert data == descriptor(plan, rank, 32, n, mode, local, primary, nodes)
+        if variant == "dense" and world in (16, 64, 128):
+            assert data[9] == world // 8
+
+
+def test_scan_tail_capacity(tmp_path):
+    src = tmp_path / "tail.cpp"
+    src.write_text("""
+#include "plan.h"
+#include "scan_layout.h"
+#include <cassert>
+using namespace FlashKdaCp;
+int main()
+{
+    for (int n = 0; n <= 32768; ++n) {
+        int tiles = ScanTail::ExtraTiles(n, 64, 160, 128);
+        assert(tiles == (n <= 10240 ? 0 : (n <= 16384 ? 96 : 352)));
+        assert((160 + tiles) * 64 >= n);
+    }
+    static_assert(ScanTail::ExtraTiles(INT32_MAX, 64, 160, 128) == 0);
+    Host::Plan plan{};
+    assert(!plan.OutgoingTokens());
+    plan.route = FLASH_KDA_CP_SCAN;
+    plan.meta[2] = 2;
+    plan.meta[8] = 65;
+    plan.meta[9] = 16384;
+    plan.meta[11] = 1;
+    assert(plan.OutgoingTokens() == 16319);
+    plan.meta[11] = -1;
+    assert(!plan.OutgoingTokens());
+    plan.meta[11] = 0;
+    plan.route = FLASH_KDA_CP_DIRECT;
+    assert(!plan.OutgoingTokens());
+}
+""", encoding="utf-8")
+    exe = tmp_path / "tail"
+    subprocess.run(["g++", "-std=c++17", "-I", HOST, "-I", HOST.parent / "op_kernel",
+                    src, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
