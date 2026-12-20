@@ -41,19 +41,16 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
         p.dilationFilterW=1;p.dilationFilterH=1;p.enTranspose=true;
         LoadData(dst,src,p);
     }
-    __aicore__ inline void ScoreInputs(uint32_t lane,uint32_t padded) {
+    __aicore__ inline void Scores(uint32_t lane) {
         WaitFlag<HardEvent::MTE1_MTE2>(laneFree_[lane]);
-        auto payload=Gm<bfloat16_t>(a_.workspace+GmLane(core_,slot_,lane));
-        PublishCache(payload);
+        uint64_t base=GmLane(core_,slot_,lane);auto payload=Gm<bfloat16_t>(a_.workspace+base);
+        PublishCache(payload);uint32_t bands=(w_.rows+15)/16,padded=bands*16;
         CopyNz(L1(lane),payload,padded,128);
         CopyNz(L1(lane,0x4000),payload[8192],padded,128);
-    }
-    __aicore__ inline void Scores(uint32_t lane,uint32_t begin,uint32_t end) {
-        uint64_t base=GmLane(core_,slot_,lane);auto payload=Gm<bfloat16_t>(a_.workspace+base);
-        for(uint32_t s=begin;s<end;++s)
+        for(uint32_t s=0;s<bands;++s)
             CopyNz(L1(lane,MinusOffset(s)),payload[MinusOffset(s)/2],16*(s+1),128,16*(s+1));
         CopiesReady();auto A=la_.Get<bfloat16_t>(),B=lb_.Get<bfloat16_t>();auto C=lc_.Get<float>();
-        for(uint32_t s=begin;s<end;++s) {
+        for(uint32_t s=0;s<bands;++s) {
             WaitFlag<HardEvent::M_MTE1>(abFree_[0]);
             LoadData2DParams q{};q.repeatTimes=8;q.srcStride=4;
             LoadData(A,L1(lane)[s*256],q);LoadData(A[2048],L1(lane,0x4000)[s*256],q);
@@ -89,6 +86,12 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
             auto C=lc_.Get<float>()[lane*4096];
             auto f=FixpipeParamsV220(Block,Block,Block,64,false);f.quantPre=QuantMode_t::F322BF16;
             Fixpipe<bfloat16_t,float,NzOutput>(L1(lane,dst)[cc*64+cr*16],C,f);
+            if(publish&&a_.tiling.outputMode!=0&&cr<w_.rows) {
+                uint32_t rows=w_.rows-cr<Block?w_.rows-cr:Block;
+                auto g=FixpipeParamsV220(Block,rows,Block,64,false);g.quantPre=QuantMode_t::F322BF16;
+                uint64_t off=Out(a_.tiling,w_,w_.head[lane],a_.tiling.valueHeadNum,64)+cr*64+cc;
+                Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.akk,off),C,g);
+            }
         }
         SetFlag<HardEvent::FIX_M>(cFree_);
         SetFlag<HardEvent::FIX_MTE1>(l1Ready_);WaitFlag<HardEvent::FIX_MTE1>(l1Ready_);
@@ -128,6 +131,12 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
                 uint32_t b=leaf*16;
                 auto f=FixpipeParamsV220(16,16,64,64,false);f.quantPre=QuantMode_t::F322BF16;
                 Fixpipe<bfloat16_t,float,NzOutput>(L1(lane,square?Power:X)[b*80],C[b*80],f);
+                if(publish&&a_.tiling.outputMode!=0&&b<w_.rows) {
+                    uint32_t rows=w_.rows-b<16?w_.rows-b:16;
+                    auto g=FixpipeParamsV220(16,rows,64,64,false);g.quantPre=QuantMode_t::F322BF16;
+                    uint64_t off=Out(a_.tiling,w_,w_.head[lane],a_.tiling.valueHeadNum,64)+b*65;
+                    Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.akk,off),C[b*80],g);
+                }
             }
         }
         SetFlag<HardEvent::FIX_M>(cFree_);
@@ -215,14 +224,7 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
                 LoadSquareAFp32(A,L1Fp32(lane,FpT));
                 LoadSquareBFp32(B,L1Fp32(lane,FpX0));
             }
-            LoadsReady();
-            // The W/U consumer needs BF16 in X. The 32x32 subtree needs FP32.
-            // Keep both operands until the last independent multiply retires.
-            Mmad(C,A,B,mm);
-            if constexpr(Leaves) {
-                if(w_.rows>32) Mmad(C[512],A,B,mm);
-            }
-            SetFlag<HardEvent::M_MTE1>(abFree_[lane]);
+            LoadsReady();Mmad(C,A,B,mm);SetFlag<HardEvent::M_MTE1>(abFree_[lane]);
         }
         MatrixReady();
         for(uint32_t lane=0;lane<2;++lane) {
@@ -231,19 +233,26 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
             if constexpr(Leaves) {
                 auto leaves=Gm<float>(a_.workspace+GmLane(core_,slot_,lane)+DiagFp32);
                 for(uint32_t pair=0;pair<2;++pair) {
-                    // Each accumulator tile has one destination. The disjoint
-                    // second product is unnecessary when there is no upper merge.
-                    const uint32_t row=pair*32+16, col=pair*32;
-                    if(w_.rows>32) {
-                        auto fp=FixpipeParamsV220(16,16,16,16,false);fp.quantPre=QuantMode_t::NoQuant;
-                        Fixpipe<float,float,CFG_ROW_MAJOR>(leaves[pair*1024+512],C[512+pair*256],fp);
-                    }
+                    const uint32_t row=pair*32+16,col=pair*32;
+                    auto fp=FixpipeParamsV220(16,16,16,16,false);fp.quantPre=QuantMode_t::NoQuant;
+                    Fixpipe<float,float,CFG_ROW_MAJOR>(leaves[pair*1024+512],C[pair*256],fp);
                     auto bf=FixpipeParamsV220(16,16,16,64,false);bf.quantPre=QuantMode_t::F322BF16;
                     Fixpipe<bfloat16_t,float,NzOutput>(L1(lane,X)[col*64+row*16],C[pair*256],bf);
+                    if(a_.tiling.outputMode!=0 && row<w_.rows) {
+                        const uint32_t rows=w_.rows-row<16?w_.rows-row:16;
+                        auto g=FixpipeParamsV220(16,rows,16,64,false);g.quantPre=QuantMode_t::F322BF16;
+                        const uint64_t off=Out(a_.tiling,w_,w_.head[lane],a_.tiling.valueHeadNum,64)+row*64+col;
+                        Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.akk,off),C[pair*256],g);
+                    }
                 }
             } else {
                 auto bf=FixpipeParamsV220(32,32,32,64,false);bf.quantPre=QuantMode_t::F322BF16;
                 Fixpipe<bfloat16_t,float,NzOutput>(L1(lane,X)[32*16],C,bf);
+                if(a_.tiling.outputMode!=0) {
+                    auto g=FixpipeParamsV220(32,w_.rows-32,32,64,false);g.quantPre=QuantMode_t::F322BF16;
+                    const uint64_t off=Out(a_.tiling,w_,w_.head[lane],a_.tiling.valueHeadNum,64)+32*64;
+                    Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.akk,off),C,g);
+                }
             }
         }
         if constexpr(Leaves) {
@@ -371,21 +380,14 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
             MatrixReady();auto p=FixpipeParamsV220(128,w_.rows,m,128,false);p.quantPre=QuantMode_t::F322BF16;
             uint64_t off=Out(a_.tiling,w_,w_.head[lane],a_.tiling.valueHeadNum,128);
             Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.w,off),C,p);
-#ifdef FLA_CP_COLUMNS
-            // Output rows are private until this column's final write.
-            auto up=FixpipeParamsV220(128,w_.rows,m,128*a_.uHeads,false);
-            up.quantPre=QuantMode_t::F322BF16;
-            Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.u,off*a_.uHeads),C[8192],up);
-#else
             Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.u,off),C[8192],p);
-#endif
             SetFlag<HardEvent::FIX_M>(cFree_);
         }
     }
 public:
     __aicore__ inline Cube(const PrepareKernelArgs &a):a_(a) {}
-    __aicore__ inline void Init(const PrepareKernelArgs &a,TPipe *pipe, bool privateGroup=false) {
-        pipe_=pipe;core_=privateGroup ? 0 : GetBlockIdx();
+    __aicore__ inline void Init(const PrepareKernelArgs &a,TPipe *pipe) {
+        pipe_=pipe;core_=GetBlockIdx();
         if constexpr(Norm!=0 && Gate!=0)SetHF32Mode(HF32Mode::DISABLE);
         pipe_->InitBuffer(l1_,L1Bytes);pipe_->InitBuffer(la_,0x10000);
         pipe_->InitBuffer(lb_,0x10000);pipe_->InitBuffer(lc_,0x10000);
@@ -411,26 +413,9 @@ public:
             uint64_t workJob=job;
             if constexpr(Norm!=0 && Gate!=0)workJob=RotateWork(a_.tiling,job,core_,generation);
             slot_=generation&1;w_=Describe(a_,workJob);
-            const uint32_t bands=(w_.rows+15)/16;
-            bool early=false;
-#ifdef FLA_CP_OVERLAP
-            // Each lane acquires L1 once. The two K- ranges and Raw
-            // destinations are disjoint. Q+ and K+ stay live for both.
-            early=w_.rows==64 && w_.active[1];
-            if(early) {
-                CrossCoreWaitFlag<0x2,PIPE_MTE2>(ScoreEarlyBase+slot_);
-                for(uint32_t lane=0;lane<2;++lane) {
-                    ScoreInputs(lane,64);
-                    Scores(lane,0,2);
-                }
-            }
-#endif
             CrossCoreWaitFlag<0x2,PIPE_MTE2>(slot_);
             if(w_.rows) {
-                for(uint32_t lane=0;lane<2;++lane)if(w_.active[lane]) {
-                    if(!early)ScoreInputs(lane,bands*16);
-                    Scores(lane,early?2:0,bands);
-                }
+                for(uint32_t lane=0;lane<2;++lane)if(w_.active[lane])Scores(lane);
                 // Both lane score leases end before RHS reuses their L1 bytes.
                 SetFlag<HardEvent::MTE1_MTE2>(scoreReleased_);
             }

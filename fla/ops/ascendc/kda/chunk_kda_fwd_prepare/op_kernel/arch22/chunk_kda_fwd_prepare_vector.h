@@ -3,8 +3,7 @@
 #include "chunk_kda_fwd_prepare_common.h"
 
 namespace KdaPrepare::Arch22 {
-template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHead = false,
-         bool NegateRhsK = false> class Vector {
+template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT> class Vector {
     const PrepareKernelArgs &a_; TPipe *pipe_; uint32_t core_,lane_;
     TBuf<TPosition::VECCALC> ub_;
     LocalTensor<bfloat16_t> q_,k_,v_;
@@ -12,10 +11,6 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
     LocalTensor<float> g_,work_,small_,qr_,kr_,beta_,bias_,blocks_;
     Work w_; uint64_t base_;
     bool aLogCached_=false;
-#ifdef FLA_CP_OVERLAP_SCAN
-    GM_ADDR scaledRows_ = nullptr;
-    uint32_t rowHeads_ = 0;
-#endif
     template<class T> __aicore__ inline void BindTensor(LocalTensor<T> &dst,
         const LocalTensor<uint8_t> &allocation,uint32_t offset,uint32_t bytes) {
         TBuffAddr address{};
@@ -81,59 +76,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             Cast(src,values,RoundMode::CAST_RINT,count);VBarrier();
         }
     }
-#ifdef FLA_CP_OVERLAP
-    __aicore__ inline void ReadTile(LocalTensor<bfloat16_t> dst, GM_ADDR base, uint64_t offset) {
-        auto data = Gm<bfloat16_t>(base, offset);
-        data.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        DataCopy(dst, data, 64 * 128);
-    }
-    // Only BNSD full blocks use this path. During the DMA batch, raw Gate
-    // occupies v_ instead of work_. The preceding slot drained all its stores.
-    __aicore__ inline void PrepareFull() {
-        const auto &t = a_.tiling;
-        const uint32_t h = w_.head[lane_], qh = w_.qh[lane_];
-        auto raw = small_[2048].template ReinterpretCast<bfloat16_t>();
-        const auto release = pipe_->AllocEventID<HardEvent::V_MTE2>();
-        SetFlag<HardEvent::V_MTE2>(release);
-        WaitFlag<HardEvent::V_MTE2>(release);
-        pipe_->ReleaseEventID<HardEvent::V_MTE2>(release);
-        const uint64_t offset = QkvInputOffset(t,w_,qh,t.qkHeadNum,128);
-        ReadTile(q_,a_.q,offset);
-        const auto qReady = pipe_->AllocEventID<HardEvent::MTE2_V>();
-        SetFlag<HardEvent::MTE2_V>(qReady);
-        ReadTile(k_,a_.k,offset);
-        ReadTile(v_,a_.rawGate,GateInputOffset(t,w_,h,128));
-        DataCopy(raw,Gm<bfloat16_t>(a_.beta,BetaInputOffset(t,w_,h)),64);
-        // Normalize only uses Q, Work, qr_, blocks_ and the ones vector.
-        // The next three DMA destinations are disjoint from them.
-        WaitFlag<HardEvent::MTE2_V>(qReady);
-        pipe_->ReleaseEventID<HardEvent::MTE2_V>(qReady);
-        Normalize(q_,qr_);
-        Mte2ToV();
-        Cast(g_,v_,RoundMode::CAST_NONE,8192);
-        Cast(beta_,raw,RoundMode::CAST_NONE,64);VBarrier();
-        Muls(beta_,beta_,-1.0F,64);VBarrier();
-        Exp(beta_,beta_,64);VBarrier();
-        Adds(beta_,beta_,1.0F,64);VBarrier();
-        Div(beta_,small_[1536],beta_,64);VBarrier();
-        Normalize(k_,kr_,true);
-        GatePrefix();
-        const auto tile = Out(t,w_,h,t.valueHeadNum,1) / 64;
-        Write(a_.gk,tile*128,g_[63*128],128,false);
-    }
-#endif
     __aicore__ inline void Prepare() {
-#ifdef FLA_CP_OVERLAP
-        if constexpr (OnePhysicalHead && Norm==1 && Gate==2 &&
-                      sizeof(GateT)==2 && sizeof(BetaT)==2) {
-            const auto &t = a_.tiling;
-            if (w_.rows==64 && !t.inputSequenceMajor && !t.hasDtBias &&
-                t.betaMode==1 && !t.outputMode && aLogCached_) {
-                PrepareFull();
-                return;
-            }
-        }
-#endif
         // Full-row DMA/Cast overwrites every consumed input element.
         // Partial chunks retain the original complete zero padding.
         if(w_.rows<64) {
@@ -230,19 +173,13 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             Store(a_.betaEff,Out(t,w_,h,t.valueHeadNum,1),beta_,w_.rows);
         }
         GatePrefix();
-        if constexpr (OnePhysicalHead) {
-            // The batched CP consumer reads only the decay at the last valid row.
-            const auto tile = Out(t,w_,h,t.valueHeadNum,1) / 64;
-            Write(a_.gk,tile*128,g_[(w_.rows-1)*128],128,false);
-        } else {
-            Write(a_.gk,Out(t,w_,h,t.valueHeadNum,128),g_,w_.rows*128,false);
-        }
+        Write(a_.gk,Out(t,w_,h,t.valueHeadNum,128),g_,w_.rows*128,false);
     }
     __aicore__ inline void GatePrefix() {
         uint32_t count=w_.rows*128;
         if constexpr(Gate!=0) {
             float a;
-            if(aLogCached_)a=small_.GetValue(ALogCacheSmall+(OnePhysicalHead ? 0 : w_.head[lane_]));
+            if(aLogCached_)a=small_.GetValue(ALogCacheSmall+w_.head[lane_]);
             else {
                 Exp(small_[384],small_[384],1);VBarrier();VToS();
                 a=small_.GetValue(384);
@@ -363,7 +300,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         if(band==2)return q_[8192];
         return k_[8192];
     }
-    template<bool Exp2> __aicore__ inline void ScorePayload(uint32_t slot) {
+    template<bool Exp2> __aicore__ inline void ScorePayload() {
         auto factor=work_,values=work_[8192];auto qOut=q_[8192],kOut=k_[8192];
         uint32_t bands=(w_.rows+15)/16,count=bands*2048;
         for(uint32_t band=0;band<bands;++band) {
@@ -373,41 +310,6 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         VBarrier();Factor<Exp2>(factor,count,-126,120);
         Cast(values,q_,RoundMode::CAST_NONE,count);VBarrier();
         Mul(values,values,factor,count);VBarrier();Cast(qOut,values,RoundMode::CAST_RINT,count);VBarrier();
-#ifdef FLA_CP_OVERLAP
-        // Keep the converted K live across all score panels. Each panel owns its factor slice.
-        Cast(values,k_,RoundMode::CAST_NONE,count);VBarrier();
-        Mul(factor,values,factor,count);VBarrier();Cast(kOut,factor,RoundMode::CAST_RINT,count);VBarrier();
-        VToMte3();
-        Store(a_.workspace+base_+Payload,0,qOut,count);
-        Store(a_.workspace+base_+Payload+0x4000,0,kOut,count);
-        // K- for the first two panels is disjoint from both in-flight Q/K stores.
-        if(bands>=2) {
-            uint32_t end=w_.rows<32?w_.rows:32;
-            Difference(factor,0,8,16,true,false);
-            Difference(factor[2048],0,(16+end)/2,32,true);
-            Factor<Exp2>(factor,6144,-126,120);
-            Mul(factor,values,factor,2048);
-            Mul(factor[2048],values,factor[2048],4096);VBarrier();
-            Cast(v_,factor,RoundMode::CAST_RINT,6144);VBarrier();
-            VToMte3();
-            for(uint32_t j=0;j<2;++j)
-                Store(a_.workspace+base_+Payload+MinusOffset(j),0,MinusBuffer(j),16*(j+1)*128);
-        }
-        // Both lanes have stored Q+, K+ and the first two K- panels.
-        // Reuse follows the same slot release as the complete payload.
-        if(w_.rows==64 && w_.active[1]) {
-            CrossCoreSetFlag<0x2,PIPE_MTE3>(ScoreEarlyBase+slot);
-        }
-        DrainStores(); // Panels two and three may now overwrite upper Q and K.
-        for(uint32_t band=bands>=2?2:0;band<bands;++band) {
-            uint32_t begin=band*16,end=w_.rows<begin+16?w_.rows:begin+16;
-            uint32_t n=16*(band+1);
-            Difference(factor,0,(begin+end)/2,n,true);Factor<Exp2>(factor,n*128,-126,120);
-            Mul(factor,values,factor,n*128);VBarrier();
-            Cast(MinusBuffer(band),factor,RoundMode::CAST_RINT,n*128);VBarrier();
-            Write(a_.workspace+base_+Payload+MinusOffset(band),0,MinusBuffer(band),n*128,false);
-        }
-#else
         Cast(values,k_,RoundMode::CAST_NONE,count);VBarrier();
         Mul(values,values,factor,count);VBarrier();Cast(kOut,values,RoundMode::CAST_RINT,count);VBarrier();
         VToMte3();
@@ -425,47 +327,16 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         VToMte3();
         for(uint32_t band=0;band<bands;++band)
             Store(a_.workspace+base_+Payload+MinusOffset(band),0,MinusBuffer(band),16*(band+1)*128);
-#endif
         DrainStores(); // All three BF16 source buffers are now available to current RHS.
     }
-    __aicore__ inline void LoadValue(LocalTensor<bfloat16_t> dst,uint32_t h) {
-        const auto &t=a_.tiling;
-        if(w_.rows<64) {Duplicate(dst,bfloat16_t(0),8192);VBarrier();}
-        Read(dst,a_.v,QkvInputOffset(t,w_,h,t.valueHeadNum,128),w_.rows,128,
-             t.valueHeadNum,t.inputSequenceMajor,true);
-    }
-    __aicore__ inline void ReadScores(uint32_t slot) {
-        CrossCoreWaitFlag<0x2,PIPE_MTE2>(2+slot);
-        // The Cube flag covers GM production. Retire this lane's last
-        // vector read of the lower Work slice before overwriting it.
-        const auto release=pipe_->AllocEventID<HardEvent::V_MTE2>();
-        SetFlag<HardEvent::V_MTE2>(release);WaitFlag<HardEvent::V_MTE2>(release);
-        pipe_->ReleaseEventID<HardEvent::V_MTE2>(release);
-        auto raw=Gm<float>(a_.workspace+base_+Raw);PublishCache(raw);
-        uint32_t bands=(w_.rows+15)/16;
-        for(uint32_t s=0;s<bands;++s) {
-            uint32_t n=16*(s+1),offset=256*s*(s+1);
-            DataCopyExtParams p{32,n*4,(64-n)*4,0,0};
-            DataCopyPadExtParams<float> pad{false,0,0,0};
-            DataCopyPad(work_[offset],raw[s*2048],p,pad);
-        }
-    }
-    template<bool Exp2> __aicore__ inline void RhsAndOutputs(uint32_t slot) {
+    template<bool Exp2> __aicore__ inline void RhsAndOutputs() {
         const auto &t=a_.tiling;uint32_t count=w_.rows*128,h=w_.head[lane_];
         auto factor=work_,values=work_[8192];auto rhs=q_[8192],qg=k_[8192];
         Brcb(blocks_,beta_,8,{1,8});VBarrier();
         Adds(factor,g_,0.0F,count);VBarrier();Factor<Exp2>(factor,count,-80,80);
-#ifdef FLA_CP_OVERLAP
-        // ScorePayload keeps FP32 K in the upper half of work_. Only the lower
-        // half is written by the gate factor. Use K once more before reusing UB.
-        Mul(values,values,factor,count);VBarrier();
-#else
         Cast(values,k_,RoundMode::CAST_NONE,count);VBarrier();Mul(values,values,factor,count);VBarrier();
-#endif
         Cast(rhs,values,RoundMode::CAST_RINT,count);VBarrier();Cast(values,rhs,RoundMode::CAST_NONE,count);VBarrier();
         RowMultiply(values,values,blocks_,w_.rows,128);
-        // Private CP buffer stores -W. All CP consumers add its products.
-        if constexpr(NegateRhsK) {Muls(values,values,-1.0F,count);VBarrier();}
         if(w_.rows<64) {Duplicate(rhs,bfloat16_t(0),8192);VBarrier();}
         Cast(rhs,values,RoundMode::CAST_RINT,count);VBarrier();
         Write(a_.workspace+base_+RhsK,0,rhs,8192,false);
@@ -474,42 +345,14 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         if(t.outputMode==2)Write(a_.qg,Out(t,w_,h,t.valueHeadNum,128),qg,count,false);
         Cast(values,qg,RoundMode::CAST_NONE,count);VBarrier();Muls(values,values,t.scale,count);VBarrier();
         Cast(v_,values,RoundMode::CAST_RINT,count);VBarrier();
-#ifdef FLA_CP_OVERLAP_SCAN
-        if constexpr (OnePhysicalHead) {
-            if (w_.rows == 64) {
-                // Only this head's own output rows are used before Finalize.
-                VToMte3();
-                DataCopyExtParams copy{64,256,0,(rowHeads_-1)*256,0};
-                auto pos = Out(t,w_,h,t.valueHeadNum,128)*rowHeads_;
-                DataCopyPad(Gm<bfloat16_t>(scaledRows_,pos),v_,copy);
-            } else {
-                Write(a_.qgScaled,0,v_,count,false);
-            }
-        } else {
-            Write(a_.qgScaled,Out(t,w_,h,t.valueHeadNum,128),v_,count,false);
-        }
-#else
         Write(a_.qgScaled,Out(t,w_,h,t.valueHeadNum,128),v_,count,false);
-#endif
         DrainStores(); // Release RHS/qg/scaled sources before using the three buffers again.
-#ifdef FLA_CP_OVERLAP
-        // Qg has drained. V can occupy its UB slice while Kg uses lower K.
-        LoadValue(qg,h);
-#endif
         Difference(factor,0,w_.rows-1,w_.rows,true);Factor<Exp2>(factor,count,-80,80);
         Cast(values,k_,RoundMode::CAST_NONE,count);VBarrier();Mul(values,values,factor,count);VBarrier();
         Cast(v_,values,RoundMode::CAST_RINT,count);VBarrier();
         Write(a_.kg,Out(t,w_,h,t.valueHeadNum,128),v_,count,false);
-#ifndef FLA_CP_OVERLAP
-        LoadValue(qg,h);
-#endif
-        Mte2ToV();
-#ifdef FLA_CP_OVERLAP
-        // Kg has consumed factor. Scores occupy work_[0:5120] and
-        // the remaining RHS uses only values at work_[8192:16384].
-        // The next MTE2->V fence is at the start of LowerAndAqk.
-        ReadScores(slot);
-#endif
+        if(w_.rows<64) {Duplicate(qg,bfloat16_t(0),8192);VBarrier();}
+        Read(qg,a_.v,QkvInputOffset(t,w_,h,t.valueHeadNum,128),w_.rows,128,t.valueHeadNum,t.inputSequenceMajor,true);Mte2ToV();
         Cast(values,qg,RoundMode::CAST_NONE,count);VBarrier();RowMultiply(values,values,blocks_,w_.rows,128);
         if(w_.rows<64) {Duplicate(rhs,bfloat16_t(0),8192);VBarrier();}
         Cast(rhs,values,RoundMode::CAST_RINT,count);VBarrier();
@@ -668,7 +511,17 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         }
     }
     __aicore__ inline void LowerAndAqk(uint32_t slot) {
+        // Cross-core raw-ready orders GM production, not this AIV's preceding
+        // RHS vector consumer of work_. Retire that UB reader before raw DMA.
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        auto raw=Gm<float>(a_.workspace+base_+Raw);PublishCache(raw);
         uint32_t bands=(w_.rows+15)/16;
+        for(uint32_t s=0;s<bands;++s) {
+            uint32_t n=16*(s+1),offset=256*s*(s+1);
+            DataCopyExtParams p{32,n*4,(64-n)*4,0,0};
+            DataCopyPadExtParams<float> pad{false,0,0,0};
+            DataCopyPad(work_[offset],raw[s*2048],p,pad);
+        }
         Mte2ToV();DrainStores(); // kg uses v_, which becomes the Aqk buffer below.
         if constexpr(Norm==0 || Gate==0)Duplicate(q_,bfloat16_t(0),4096);
         Duplicate(v_,bfloat16_t(0),8192);
@@ -803,7 +656,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
 
     __aicore__ inline void InitALogCache() {
         if constexpr(Gate!=0) {
-            const uint32_t heads=OnePhysicalHead ? 1 : a_.tiling.valueHeadNum;
+            uint32_t heads=a_.tiling.valueHeadNum;
             if(heads<=ALogCacheHeads) {
                 Read(small_[ALogCacheSmall],a_.aLog,0,1,heads,1,false);
                 Mte2ToV();Exp(small_[ALogCacheSmall],small_[ALogCacheSmall],heads);
@@ -813,14 +666,9 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
     }
 
 public:
-#ifdef FLA_CP_OVERLAP_SCAN
-    __aicore__ inline Vector(const PrepareKernelArgs &a, GM_ADDR scaledRows = nullptr, uint32_t rowHeads = 0)
-        : a_(a), scaledRows_(scaledRows), rowHeads_(rowHeads) {}
-#else
     __aicore__ inline Vector(const PrepareKernelArgs &a):a_(a) {}
-#endif
-    __aicore__ inline void Init(const PrepareKernelArgs &a,TPipe *pipe, bool privateGroup=false) {
-        pipe_=pipe;uint32_t sub=GetSubBlockNum();core_=privateGroup ? 0 : GetBlockIdx()/sub;lane_=GetSubBlockIdx();
+    __aicore__ inline void Init(const PrepareKernelArgs &a,TPipe *pipe) {
+        pipe_=pipe;uint32_t sub=GetSubBlockNum();core_=GetBlockIdx()/sub;lane_=GetSubBlockIdx();
         pipe_->InitBuffer(ub_,UbBytes);
         // TBuf still owns the same single UB allocation. Explicitly initialize
         // every descriptor field before it persists across stages.
@@ -867,24 +715,18 @@ public:
             CrossCoreWaitFlag<0x2,PIPE_MTE3>(6+slot);
             if(w_.active[lane_]&&w_.rows) {
                 Prepare();
-                if(a_.tiling.useExp2)ScorePayload<true>(slot);else ScorePayload<false>(slot);
+                if(a_.tiling.useExp2)ScorePayload<true>();else ScorePayload<false>();
             }
             PublishCache(Gm<uint8_t>(a_.workspace+base_));
             CrossCoreSetFlag<0x2,PIPE_MTE3>(slot);
             if(w_.active[lane_]&&w_.rows) {
-                if(a_.tiling.useExp2)RhsAndOutputs<true>(slot);else RhsAndOutputs<false>(slot);
+                if(a_.tiling.useExp2)RhsAndOutputs<true>();else RhsAndOutputs<false>();
             }
             CrossCoreSetFlag<0x2,PIPE_MTE3>(RhsReadyBase+slot);
-            if(w_.active[lane_]&&w_.rows) {
-#ifndef FLA_CP_OVERLAP
-                ReadScores(slot);
-#endif
-                LowerAndAqk(slot);
-            } else {
-                CrossCoreWaitFlag<0x2,PIPE_MTE2>(2+slot);
-                if constexpr(Norm!=0 && Gate!=0)
-                    CrossCoreSetFlag<0x2,PIPE_MTE3>(LowerChoiceReadyBase+slot);
-            }
+            CrossCoreWaitFlag<0x2,PIPE_MTE2>(2+slot);
+            if(w_.active[lane_]&&w_.rows)LowerAndAqk(slot);
+            else if constexpr(Norm!=0 && Gate!=0)
+                CrossCoreSetFlag<0x2,PIPE_MTE3>(LowerChoiceReadyBase+slot);
             PublishCache(Gm<uint8_t>(a_.workspace+base_));
             CrossCoreSetFlag<0x2,PIPE_MTE3>(4+slot);
         }
