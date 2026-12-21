@@ -9,7 +9,14 @@ namespace FlashKdaCp::Host {
 constexpr int MaxRanks = 128;
 constexpr int MaxSegments = 64;
 constexpr int Levels = 7;
-constexpr int HeaderWords = 3 + 5 * MaxSegments;
+// Segment descriptors (and single-segment MR words) keep their offsets.
+constexpr int QkGroupWord = 3 + 5 * MaxSegments;
+constexpr int ModeWord = QkGroupWord + 1;
+constexpr int ScaleWord = ModeWord + 1;
+constexpr int BoundWord = ScaleWord + 1;
+constexpr int HeaderWords = BoundWord + 1;
+constexpr int Norm = 1, Sigmoid = 2, RawGate = 4, HasAlpha = 8;
+constexpr int LegacyMode = Norm | Sigmoid | RawGate | HasAlpha;
 constexpr int MaxWords = HeaderWords + 2 * Levels * MaxSegments;
 
 struct Plan {

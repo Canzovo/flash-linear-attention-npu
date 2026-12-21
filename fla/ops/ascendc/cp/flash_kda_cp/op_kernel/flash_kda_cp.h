@@ -16,6 +16,10 @@ struct View {
     int heads;
     int segments;
     Segment parts[MAX_SEGMENTS];
+    int qkGroup;
+    int mode;
+    float scale;
+    float bound;
 };
 
 __aicore__ inline void CopyState(GM_ADDR dst, GM_ADDR src, int bytes)

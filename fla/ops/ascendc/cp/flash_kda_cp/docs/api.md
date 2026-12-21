@@ -1,6 +1,6 @@
 # Flash KDA CP 前向接口（A3）
 
-算子提供独立的 C++ Host 动态库，通过 [C ABI](../op_host/op_api/flash_kda_cp.h) 调用。每个进程绑定一个设备、一条流和一个 SHMEM 会话。当前仅支持连续等长切分的前向计算。
+算子提供独立的 C++ Host 动态库，可通过 Python、ACLNN 或原有 [C ABI](../op_host/op_api/flash_kda_cp.h) 调用。每个进程绑定一个设备、一条流和一个 SHMEM 会话。当前仅支持连续等长切分的前向计算。
 
 ## 构建
 
@@ -12,7 +12,7 @@ bash op_host/build.sh "$OUT"
 
 在输出目录下使用 `include/flash_kda_cp.h` 和 `lib/libflash_kda_cp.so`。运行时动态链接器须能找到 CANN 和 SHMEM 依赖库。
 
-## 输入与输出
+## 原有 C ABI 的输入与输出
 
 CP 为逻辑 Rank 数，HV 为头数，T 为每个 Rank 的 token 数。所有张量由调用方分配，必须在绑定设备上连续存储。批量固定为 1，Q、K、V 的头数相同，每头维度为 128。
 
@@ -47,3 +47,42 @@ CP 为逻辑 Rank 数，HV 为头数，T 为每个 Rank 的 token 数。所有�
 `FlashKdaCpInfo` 返回路径编号 `route`、段次序标志 `localFirst`、发射组数 `groups`、当前 PE 启用的辅助工作区数 `helpers`，以及按字节计的本地与对称工作区大小 `localBytes`、`symmetricBytes`。两种 C3 路径共用编号 1，具体分发见[设计方案](design.md)。
 
 [精度与性能结果](validation.md)
+
+## 与 A5 对齐的张量入口
+
+公开 Python 入口位于 `fla_npu.cp`。将当前源码包及其依赖加入 Python 搜索路径，将本次构建的库加入动态链接路径，或将 `FLASH_KDA_CP_LIB` 指向该库。构建要求 CANN 提供 `op::AddDirectInvokeTask`、`libnnopbase` 和 `libopapi`。各进程先绑定本地设备并初始化分布式进程组。多机按主机连续排列 rank，显式传入每主机参与 CP 的进程数。可用 `BOOTSTRAP` 指定组内同一 SHMEM 引导地址。
+
+```python
+import torch
+from fla_npu.cp import create_flash_kda_cp_session, build_flash_kda_cp_context, flash_kda_cp
+
+session = create_flash_kda_cp_session(
+    cp_group=group, num_heads=128, local_world_size=local_size, strict_agree=True,
+)
+try:
+    ctx = build_flash_kda_cp_context(cu_seqlens, session=session, tokens_per_rank=t)
+    result = flash_kda_cp(
+        q, k, v, g, beta, cp_context=ctx, layout="BNSD", A_log=a_log,
+        use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True, safe_gate=True, lower_bound=-5.0,
+    )
+    torch.npu.synchronize()
+    session.check_completion()
+    out = result.out
+finally:
+    session.close()
+```
+
+- Dense 传 `cu_seqlens=None` 和每卡长度。Packed 传全局边界，可用 `cu_seqlens_cpu` 提供 CPU 镜像。默认按各 rank 输入一致的契约执行，`strict_agree=True` 开启跨 rank 校验。
+- 从 Q 和 V 分别推导 H、HV。Q/K 的头维是 H，V、g、beta、A_log 和输出的头维是 HV。要求 `1 <= H <= HV`、`HV % H == 0`，HV 沿用 A3 限制。第 h 个值头使用第 `h // (HV // H)` 个 Q/K 头。所有路由都直接读原始 Q/K。
+- 支持 BSND（默认）、BNSD、TND、NTD。beta 省略最后一维。输出固定为 BSND 或 TND。视图可能产生连续化拷贝，序列优先布局通过 ACLNN 转置。返回与 A5 顺序相同的 16 字段 `FlashKdaCpFwdResult`，当前仅 `out` 有值。
+- 默认传入对数域 g 和有效 beta，不执行归一化。三个变换参数独立控制归一化、门控和 sigmoid。原始门控提供负下界时采用 Safe Gate，下界在 [-5, 0) 内，省略 A_log 等价于零。未指定下界时使用 Softplus，须给出 A_log。默认缩放为 `128**-0.5`。
+- A3 支持 BF16 的 Q/K/V/g/beta、FP32 的 A_log 和无初态推理。暂不支持 FP32 g/beta、dt_bias、初末状态、训练缓存、负特征值模式、图捕获和 A5 特有的调度选项。内存估计仅涵盖 A3 会话工作区和对称堆，不含调用方张量、转置和连续化开销。
+
+### ACLNN 两阶段调用
+
+使用 [与 A5 同签名的头文件](../op_host/op_api/aclnn_flash_kda_cp_fwd.h)。先用原有 `FlashKdaCpOpen` 在绑定流建立 A3 会话，再调用 `aclnnFlashKdaCpFwdGetWorkspaceSize`，按返回字节数分配工作区，调用 `aclnnFlashKdaCpFwd`。完成检查和关闭会话同上。A3、A5 需各自构造通信上下文，不可跨平台传递内部数据。
+
+A3 的 `commContext` 为连续设备 INT64 全局边界向量，`localCuSeqlens` 为连续设备 INT32 本地边界向量。pre/post 各为长度 1 的 aclIntArray，指定首段向前、末段向后跨越的 rank 数。使用连续分区，globalSeqStart、partitionLayout、frontNumSeqs 置零，epoch 为正 INT32 值，exchangeMode 使用 0、2、5 或 6，实际路径由 A3 计划决定。仅传 out，其余输出和不支持的可选输入置空。
+
+首次绑定或更换边界时同步绑定流，校验边界并建立全局计划。同一对边界缓冲区按只读对象复用。**直接调用 ACLNN 时，在下一对边界成功绑定、显式 Prepare 或 Close 之前，须持有当前两块缓冲区，禁止原地改值或释放后复用地址。** Python 自动持有当前绑定。提交后仍需遵循流上的输入输出生命周期。H、缩放、门控等前向选项单独更新，不参与分区计划复用。

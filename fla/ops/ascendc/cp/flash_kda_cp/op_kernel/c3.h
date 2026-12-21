@@ -1507,6 +1507,10 @@ struct Inputs {
     GM_ADDR output;
     int tokens;
     int heads;
+    int qkGroup;
+    int mode;
+    float scale;
+    float bound;
 };
 
 #ifdef FLA_CP_OVERLAP_SCAN
@@ -1611,7 +1615,12 @@ void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, in
         }
         a.aqk += offset * BT * BT * sizeof(bfloat16_t);
     }
-    a.tiling.gateMode = Gate;
+    // Keep the adaptive inverse shared by all input transforms.
+    a.tiling.normMode = src.mode & 1;
+    a.tiling.betaMode = (src.mode & 2) != 0;
+    a.tiling.gateMode = (src.mode & 4) ? (src.bound < 0 ? 2 : 1) : 0;
+    a.tiling.scale = src.scale;
+    a.tiling.lowerBound = src.bound;
     a.tiling.totalChunks = count;
     // For an even number of full chunks, reinterpret the
     // two halves of this one head as independent work for
@@ -1625,12 +1634,16 @@ void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, in
     // pos is always rank-local, independent of the current window size.
     const uint64_t row = static_cast<uint64_t>(h) * src.tokens + pos;
     const uint64_t offsetBytes = row * K * sizeof(bfloat16_t);
-    a.q = src.q + offsetBytes;
-    a.k = src.k + offsetBytes;
+    // Map the logical value head before Prepare splits its token interval
+    // between the two AIVs. The virtual lane index is not a Q/K head.
+    const int qkHead = h / src.qkGroup;
+    const uint64_t qkBytes = RowBytes(qkHead, src.tokens, pos);
+    a.q = src.q + qkBytes;
+    a.k = src.k + qkBytes;
     a.v = src.v + offsetBytes;
     a.rawGate = src.gate + offsetBytes;
     a.beta = src.beta + row * sizeof(bfloat16_t);
-    a.aLog = src.aLog + h * 4;
+    a.aLog = (src.mode & 8) ? src.aLog + h * 4 : nullptr;
 #ifdef FLA_CP_OVERLAP_SCAN
     auto dst = src.output + RowBytes(pos, src.heads, h);
 #ifdef FLA_CP_COLUMNS
@@ -1976,7 +1989,8 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
                + TEST_GROUPS * sizeof(TreeScratch)
 #endif
                ;
-    const Inputs src{q, k, v, gate, beta, aLog, output, view.tokens, view.heads};
+    const Inputs src{q, k, v, gate, beta, aLog, output, view.tokens, view.heads, view.qkGroup,
+                     view.mode, view.scale, view.bound};
     constexpr int width = K / 2, window = DIRECT_TOKENS / BT;
     static_assert(2 * (K / 2) * width * sizeof(float) == STATE_BYTES / 2);
     static_assert(window == 160 && (FANOUT == 4 || FANOUT == 2));
@@ -2253,7 +2267,8 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
     }
     constexpr int Fan = Helpers ? Primary / Helpers : 1;
     auto* workers = reinterpret_cast<__gm__ ScanGroup*>(arena);
-    Inputs inputs{q, k, v, gate, beta, aLog, output, view.tokens, view.heads};
+    Inputs inputs{q, k, v, gate, beta, aLog, output, view.tokens, view.heads, view.qkGroup,
+                     view.mode, view.scale, view.bound};
     const int n = view.tokens, heads = view.heads;
     // All groups share immutable zero and identity matrices. Keep the
     // common arena prefix identical when alternating C2 and C3.

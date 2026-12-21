@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
 #include "plan.h"
+#include <cstring>
 #include "../op_kernel/scan_layout.h"
 #include "../op_kernel/prepare_split.h"
 
@@ -552,6 +553,11 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
     meta[0] = shape.tokens;
     meta[1] = shape.heads;
     meta[2] = static_cast<int>(parts.size());
+    out.meta[QkGroupWord] = 1;
+    out.meta[ModeWord] = LegacyMode;
+    float scale = 0.08838834764831845F, bound = -5.0F;
+    std::memcpy(meta + ScaleWord, &scale, sizeof(float));
+    std::memcpy(meta + BoundWord, &bound, sizeof(float));
     out.words = HeaderWords;
     for (int i = 0; i < meta[2]; ++i) {
         const auto &s = Ordered(parts, rank, i, out.route, out.localFirst);

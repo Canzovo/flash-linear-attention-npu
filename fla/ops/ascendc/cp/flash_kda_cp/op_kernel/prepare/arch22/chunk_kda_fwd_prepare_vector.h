@@ -62,6 +62,13 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         VBarrier();
     }
     __aicore__ inline void Normalize(LocalTensor<bfloat16_t> src,LocalTensor<float> rstd,bool onesReady=false) {
+        if constexpr(OnePhysicalHead) {
+            if(!a_.tiling.normMode) {
+                // PrepareFull shares this constant with beta sigmoid.
+                if(!onesReady) {Duplicate(small_[1536],1.0F,64);VBarrier();}
+                return;
+            }
+        }
         if constexpr(Norm!=1) {Duplicate(rstd,1.0F,64);VBarrier();}
         else if(w_.rows<64) {Duplicate(rstd,1.0F,64);VBarrier();}
         if constexpr(Norm==1) {
@@ -240,7 +247,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
     }
     __aicore__ inline void GatePrefix() {
         uint32_t count=w_.rows*128;
-        if constexpr(Gate!=0) {
+        if(a_.tiling.gateMode!=0) {
             float a;
             if(aLogCached_)a=small_.GetValue(ALogCacheSmall+(OnePhysicalHead ? 0 : w_.head[lane_]));
             else {
@@ -255,7 +262,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
                 Add(g_,g_,bias_,64,w_.rows,p);
                 Add(g_[64],g_[64],bias_[64],64,w_.rows,p);VBarrier();
             }
-            if constexpr(Gate==2) {
+            if(a_.tiling.gateMode==2) {
                 Muls(work_,g_,-a,count);VBarrier();Exp(work_,work_,count);VBarrier();
                 Adds(work_,work_,1.0F,count);VBarrier();Duplicate(g_,a_.tiling.lowerBound,count);VBarrier();
                 Div(g_,g_,work_,count);VBarrier();
@@ -821,6 +828,13 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         if constexpr(Gate!=0) {
             const uint32_t heads=OnePhysicalHead ? 1 : a_.tiling.valueHeadNum;
             if(heads<=ALogCacheHeads) {
+                if constexpr(OnePhysicalHead) {
+                    if(!a_.aLog) {
+                        Duplicate(small_[ALogCacheSmall],1.0F,8);
+                        VBarrier();VToS();aLogCached_=true;
+                        return;
+                    }
+                }
                 Read(small_[ALogCacheSmall],a_.aLog,0,1,heads,1,false);
                 Mte2ToV();Exp(small_[ALogCacheSmall],small_[ALogCacheSmall],heads);
                 VBarrier();VToS();aLogCached_=true;

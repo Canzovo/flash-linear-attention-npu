@@ -63,12 +63,12 @@ pids+=("$!")
 failed=0
 for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
 if ((failed)); then exit 1; fi
-for unit in plan op_api/flash_kda_cp; do
-    "${CXX:-g++}" "${flags[@]}" -ffp-contract=off -I"$sdk/include" -I"$here" \
+for unit in plan op_api/flash_kda_cp op_api/aclnn_flash_kda_cp_fwd; do
+    "${CXX:-g++}" "${flags[@]}" -D_GLIBCXX_USE_CXX11_ABI=0 -ffp-contract=off -I"$sdk/include/aclnn" -I"$sdk/include" -I"$here" \
         -c "$here/$unit.cpp" -o "${unit##*/}.o"
 done
-bisheng -shared --cce-fatobj-link --npu-arch=dav-2201 launch.o "${objects[@]}" plan.o flash_kda_cp.o \
-    -L"$shmem/build/lib" -L"$sdk/lib64" -lshmem -lshmem_utils -lascendcl -lruntime \
+bisheng -shared --cce-fatobj-link --npu-arch=dav-2201 launch.o "${objects[@]}" plan.o flash_kda_cp.o aclnn_flash_kda_cp_fwd.o \
+    -L"$shmem/build/lib" -L"$sdk/lib64" -lshmem -lshmem_utils -lascendcl -lruntime -lnnopbase -lopapi \
     -lstdc++ -lm -ldl -lpthread -Wl,--version-script="$here/exports.map" \
     -o lib/libflash_kda_cp.so
-cp "$here/op_api/flash_kda_cp.h" include/
+cp "$here/op_api/"*.h include/

@@ -1,0 +1,197 @@
+# SPDX-License-Identifier: BSD-3-Clause
+"""Model-facing forward for continuous KDA context parallelism."""
+
+import math
+import struct
+import sys
+from typing import TYPE_CHECKING, NamedTuple
+
+from .context import FlashKdaCpContext
+from .session import _agree
+from . import _native
+
+_LAYOUT_IDS = {"BNSD": 0, "BSND": 1, "TND": 2, "NTD": 3}
+_DEFAULT_SCALE = 128 ** -0.5
+_PUBLIC_FORMATS = (0, 2, 30, 47)
+
+if TYPE_CHECKING:
+    from torch import Tensor
+
+
+class FlashKdaCpFwdResult(NamedTuple):
+    """Local attention output, optional end state and the paired backward caches."""
+
+    out: "Tensor"
+    final_state: "Tensor | None"
+    H0: "Tensor | None"
+    aqk: "Tensor | None"
+    akk: "Tensor | None"
+    gk: "Tensor | None"
+    w: "Tensor | None"
+    qg: "Tensor | None"
+    kg: "Tensor | None"
+    v_new: "Tensor | None"
+    h: "Tensor | None"
+    q_hat: "Tensor | None"
+    k_hat: "Tensor | None"
+    q_rstd: "Tensor | None"
+    k_rstd: "Tensor | None"
+    beta_eff: "Tensor | None"
+
+
+def _normalize_gate(enabled, safe, bound, alpha, bias):
+    if not enabled:
+        return None, None, 0.0
+    if bound is None:
+        if safe:
+            raise ValueError("lower_bound is required when safe_gate and use_gate_in_kernel are True")
+        if alpha is None:
+            raise ValueError("A_log is required for the raw Softplus gate")
+        return alpha, bias, 0.0
+    # Half the smallest positive FP32 subnormal rounds to zero (ties to even).
+    if type(bound) not in (float, int) or not -5 <= bound < -(2.0 ** -150):
+        raise ValueError("lower_bound must be in [-5, 0) and remain negative in FP32")
+    return alpha, bias, float(bound)
+
+
+def _validate_views(tensors):
+    # Match GatherStrides in host tiling. Size-one axes may have zero stride.
+    for tensor in tensors:
+        if tensor.is_contiguous():
+            continue
+        span = 1
+        for stride, size in sorted(zip(tensor.stride(), tensor.shape)):
+            if stride < 0 or (size > 1 and stride < span):
+                raise ValueError("Q/K/V/g/beta require positive strides and non-overlapping axes")
+            span += (size - 1) * stride
+
+
+def _validate_fast_inputs(layout_id, device, max_heads, tokens, q, k, v, g, beta, A_log, dt_bias, scale):
+    import torch
+    tensor_cls = torch.Tensor
+    if not (isinstance(q, tensor_cls) and isinstance(k, tensor_cls) and
+            isinstance(v, tensor_cls) and isinstance(g, tensor_cls) and
+            isinstance(beta, tensor_cls)):
+        raise TypeError("q, k, v, g and beta must be tensors")
+    if (A_log is not None and not isinstance(A_log, tensor_cls)) or (
+            dt_bias is not None and not isinstance(dt_bias, tensor_cls)):
+        raise TypeError("A_log and dt_bias must be tensors or None")
+
+    q_shape = q.shape
+    v_shape = v.shape
+    head_limit = 128 if max_heads > 128 else max_heads
+    if layout_id < 2:  # BNSD (0) or BSND (1)
+        if (len(q_shape) != 4 or len(v_shape) != 4 or q_shape[0] != 1 or v_shape[0] != 1 or
+                q_shape[3] != 128 or v_shape[3] != 128):
+            raise ValueError("BNSD/BSND requires rank-4 Q/K/V/g with B=1 and K=V=128")
+        qk_heads = q_shape[1] if layout_id == 0 else q_shape[2]
+        q_tok = q_shape[2] if layout_id == 0 else q_shape[1]
+        heads = v_shape[1] if layout_id == 0 else v_shape[2]
+        tok = v_shape[2] if layout_id == 0 else v_shape[1]
+        if tok != tokens or q_tok != tokens or not (1 <= heads <= head_limit):
+            raise ValueError("v/q shape must match the CP batch and session head capacity (1..min(128, num_heads))")
+        if not (1 <= qk_heads <= heads) or heads % qk_heads != 0:
+            raise ValueError("GVA requires 1 <= H <= HV <= session.num_heads and HV % H == 0")
+        if k.shape != q_shape or g.shape != v_shape or beta.shape != v_shape[:3]:
+            raise ValueError("q/k shapes must match and v/g/beta shapes must match")
+    else:  # TND (2) or NTD (3)
+        if len(q_shape) != 3 or len(v_shape) != 3 or q_shape[2] != 128 or v_shape[2] != 128:
+            raise ValueError("TND/NTD requires rank-3 Q/K/V/g with K=V=128")
+        qk_heads = q_shape[1] if layout_id == 2 else q_shape[0]
+        q_tok = q_shape[0] if layout_id == 2 else q_shape[1]
+        heads = v_shape[1] if layout_id == 2 else v_shape[0]
+        tok = v_shape[0] if layout_id == 2 else v_shape[1]
+        if tok != tokens or q_tok != tokens or not (1 <= heads <= head_limit):
+            raise ValueError("v/q shape must match the CP batch and session head capacity (1..min(128, num_heads))")
+        if not (1 <= qk_heads <= heads) or heads % qk_heads != 0:
+            raise ValueError("GVA requires 1 <= H <= HV <= session.num_heads and HV % H == 0")
+        if k.shape != q_shape or g.shape != v_shape or beta.shape != v_shape[:2]:
+            raise ValueError("q/k shapes must match and v/g/beta shapes must match")
+
+    if not (q.is_contiguous() and k.is_contiguous() and v.is_contiguous() and
+            g.is_contiguous() and beta.is_contiguous()):
+        _validate_views((q, k, v, g, beta))
+
+    bf16 = torch.bfloat16
+    fp32 = torch.float32
+    gate_dtype, beta_dtype = g.dtype, beta.dtype
+    if (q.dtype != bf16 or k.dtype != bf16 or v.dtype != bf16 or
+            gate_dtype != bf16 or beta_dtype != bf16):
+        raise ValueError("unsupported q/k/v/g/beta dtype")
+    if (q.device != device or k.device != device or v.device != device or
+            g.device != device or beta.device != device):
+        raise ValueError("all inputs must be on the session NPU device")
+    if A_log is not None:
+        if (A_log.dtype != fp32 or A_log.ndim != 1 or A_log.shape[0] != heads or
+                A_log.device != device or not A_log.is_contiguous()):
+            raise ValueError("A_log must be contiguous FP32 [HV] on the session NPU")
+    if dt_bias is not None:
+        bias_shape = dt_bias.shape
+        if (dt_bias.dtype != fp32 or not (
+                (len(bias_shape) == 2 and bias_shape[0] == heads and bias_shape[1] == 128) or
+                (len(bias_shape) == 1 and bias_shape[0] == heads * 128)) or
+                dt_bias.device != device or not dt_bias.is_contiguous()):
+            raise ValueError("dt_bias must be contiguous FP32 [H,128] or [H*128] on the session NPU")
+    # Resolve the accessor once per call. A tensor's storage can change in
+    # place, so never cache format results by object identity or data pointer.
+    try:
+        get_format = sys.modules["torch_npu"].get_npu_format
+        public = _PUBLIC_FORMATS
+        valid = (get_format(q) in public and get_format(k) in public and get_format(v) in public and
+                 get_format(g) in public and get_format(beta) in public and
+                 (A_log is None or get_format(A_log) in public) and
+                 (dt_bias is None or get_format(dt_bias) in public))
+    except Exception as exc:
+        raise ValueError(f"cannot inspect physical NPU formats: {exc}") from exc
+    if not valid:
+        raise ValueError("all inputs must use public NPU formats")
+    if scale is None:
+        scale_val = _DEFAULT_SCALE
+    elif type(scale) is float:
+        scale_val = scale
+    elif isinstance(scale, bool) or not isinstance(scale, (float, int)):
+        raise ValueError("scale must be a finite number")
+    else:
+        scale_val = float(scale)
+    if not (-3.4028234663852886e38 <= scale_val <= 3.4028234663852886e38):
+        if not math.isfinite(scale_val):
+            raise ValueError("scale must be finite")
+        struct.pack("=f", scale_val)
+    return heads, scale_val
+
+
+def flash_kda_cp(q, k, v, g, beta, *, cp_context, A_log=None, dt_bias=None,
+                 initial_state=None, has_initial_state=None, scale=None, layout="BSND",
+                 use_qk_l2norm_in_kernel=False, use_gate_in_kernel=False,
+                 use_beta_sigmoid_in_kernel=False, allow_neg_eigval=False, lower_bound=None,
+                 output_final_state=False, return_intermediate_states=False,
+                 disable_recompute=False, state_v_first=False, safe_gate=False) -> FlashKdaCpFwdResult:
+    """Run the A3 forward. Only Q and K use H. Outputs always use HV."""
+    if not isinstance(cp_context, FlashKdaCpContext):
+        raise TypeError("expected FlashKdaCpContext")
+    session = cp_context.session
+    session._check()
+    error = signature = None
+    try:
+        if (initial_state is not None or has_initial_state is not None or allow_neg_eigval or
+                output_final_state or return_intermediate_states or disable_recompute or dt_bias is not None):
+            raise NotImplementedError("A3 supports stateless inference without bias or training caches")
+        if layout not in _LAYOUT_IDS:
+            raise ValueError("expected BSND, BNSD, TND or NTD")
+        alpha, _, bound = _normalize_gate(use_gate_in_kernel, safe_gate, lower_bound, A_log, dt_bias)
+        inputs = (q, k, v, g, beta)
+        hv, factor = _validate_fast_inputs(_LAYOUT_IDS[layout], session.device, session.num_heads,
+                                           cp_context.metadata.num_tokens, *inputs, alpha, None, scale)
+        if hv < 24 or hv % 8:
+            raise ValueError("A3 requires HV in 24..128 in steps of 8")
+        signature = (cp_context.batch_id, layout, q.shape, hv, factor, bound, safe_gate,
+                     use_gate_in_kernel, use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, alpha is not None)
+    except (ValueError, TypeError, NotImplementedError, OverflowError) as exc:
+        error = exc
+    if session.strict_agree:
+        _agree(session.group, signature, error)
+    if error:
+        raise error
+    out = _native.forward(cp_context, tuple(x.contiguous() for x in inputs), alpha, layout, factor, bound,
+                          safe_gate, use_gate_in_kernel, use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel, hv)
+    return FlashKdaCpFwdResult(out, *([None] * 15))

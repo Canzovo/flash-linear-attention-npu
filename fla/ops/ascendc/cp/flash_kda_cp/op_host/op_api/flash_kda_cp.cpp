@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
 #include "flash_kda_cp.h"
 #include "plan.h"
+#include "forward.h"
 
 #include <algorithm>
 #include <cstring>
@@ -33,7 +34,24 @@ constexpr int SlotBytes = CopyBytes + StatusBytes;
 constexpr int Poisoned = -10;
 // One collective per process, as required by the SHMEM transport.
 // The caller serializes operations and keeps the same device and stream.
+// A context is an immutable pair of device buffers owned by the caller.
+// The caller retains the current pair until another context is bound,
+// Prepare invalidates the binding, or Close drains the session. Never
+// retain an executor descriptor or addresses of Q/K/V or other activations.
+struct Binding {
+    uintptr_t globalId = 0, localId = 0;
+    int hv, tokens, count, length, pre, post;
+
+    bool Matches(const FlashKdaCp::Host::ForwardArgs &x) const
+    {
+        return globalId == reinterpret_cast<uintptr_t>(x.global) &&
+               localId == reinterpret_cast<uintptr_t>(x.local) &&
+               hv == x.hv && tokens == x.tokens && count == x.count &&
+               length == x.length && pre == x.pre && post == x.post;
+    }
+};
 struct Session {
+    Binding binding{};
     FlashKdaCpTopology topology{};
     int32_t pe[MaxRanks];
     int32_t host[MaxRanks];
@@ -120,6 +138,7 @@ int FlashKdaCpOpen(const FlashKdaCpTopology *t, const char *endpoint, void *stre
 
 int FlashKdaCpPrepare(const FlashKdaCpShape *shape, FlashKdaCpInfo *info)
 {
+    session.binding = {};
     session.route = 0;
     if (!session.stream || !shape || !info) return -1;
     *info = {};
@@ -149,10 +168,20 @@ int FlashKdaCpPrepare(const FlashKdaCpShape *shape, FlashKdaCpInfo *info)
     return 0;
 }
 
-int FlashKdaCpForward(const void *q, const void *k, const void *v, const void *g,
-                      const void *beta, const void *aLog, void *output)
+namespace {
+int Submit(const void *q, const void *k, const void *v, const void *g, const void *beta,
+           const void *aLog, void *output, int group, int mode, float scale, float bound)
 {
-    if (!session.route) return -1;
+    if (!session.route || ((mode & HasAlpha) && !aLog)) return -1;
+    auto *meta = session.plan.meta;
+    if (meta[QkGroupWord] != group || meta[ModeWord] != mode ||
+        std::memcmp(meta + ScaleWord, &scale, sizeof(scale)) || std::memcmp(meta + BoundWord, &bound, sizeof(bound))) {
+        meta[QkGroupWord] = group;
+        meta[ModeWord] = mode;
+        std::memcpy(meta + ScaleWord, &scale, sizeof(scale));
+        std::memcpy(meta + BoundWord, &bound, sizeof(bound));
+        session.dirty = true;
+    }
     int rc = session.Poll(true);
     if (rc) return rc;
     const int i = (session.first + session.queued) % Depth;
@@ -174,6 +203,54 @@ int FlashKdaCpForward(const void *q, const void *k, const void *v, const void *g
     if (rc) return session.Fail(rc);
     ++session.queued;
     return 0;
+}
+
+} // namespace
+
+int FlashKdaCpForward(const void *q, const void *k, const void *v, const void *g,
+                      const void *beta, const void *aLog, void *output)
+{
+    return Submit(q, k, v, g, beta, aLog, output, 1, LegacyMode, 0.08838834764831845F, -5.0F);
+}
+
+namespace {
+int BindContext(aclrtStream stream, const ForwardArgs &x)
+{
+    if (session.binding.Matches(x)) return 0;
+    const int world = session.topology.world, rank = session.topology.rank;
+    if (x.count > world * MaxSegments + 1) return -1;
+    // A3 plans use the whole partition, including segments on other ranks.
+    // Read only the two compact descriptors, never any activation data.
+    int64_t edges[MaxRanks * MaxSegments + 1];
+    int32_t local[MaxSegments + 1];
+    if (aclrtSynchronizeStream(stream) ||
+        aclrtMemcpy(edges, sizeof(edges), x.global, x.count * sizeof(int64_t), ACL_MEMCPY_DEVICE_TO_HOST) ||
+        aclrtMemcpy(local, sizeof(local), x.local, x.length * sizeof(int32_t), ACL_MEMCPY_DEVICE_TO_HOST)) return -1;
+    const int64_t start = int64_t(rank) * x.tokens, stop = start + x.tokens;
+    if (edges[0] || edges[x.count - 1] != int64_t(world) * x.tokens ||
+        !std::is_sorted(edges, edges + x.count)) return -1;
+    const auto *first = std::upper_bound(edges, edges + x.count, start) - 1;
+    const auto *end = std::lower_bound(edges, edges + x.count, stop);
+    if (end - first + 1 != x.length || local[0] || local[x.length - 1] != x.tokens ||
+        rank - *first / x.tokens != x.pre || (*end - 1) / x.tokens - rank != x.post) return -1;
+    for (int j = 1; j < x.length - 1; ++j) if (local[j] != first[j] - start) return -1;
+    FlashKdaCpInfo info{};
+    FlashKdaCpShape shape{x.hv, x.tokens, x.count, edges};
+    int rc = FlashKdaCpPrepare(&shape, &info);
+    if (!rc) {
+        session.binding = {reinterpret_cast<uintptr_t>(x.global), reinterpret_cast<uintptr_t>(x.local),
+                           x.hv, x.tokens, x.count, x.length, x.pre, x.post};
+    }
+    return rc;
+}
+} // namespace
+
+int FlashKdaCp::Host::RunForward(aclrtStream stream, const ForwardArgs &x)
+{
+    if (!stream || stream != session.stream) return -1;
+    const int rc = BindContext(stream, x);
+    if (rc) return rc;
+    return Submit(x.q, x.k, x.v, x.g, x.beta, x.alpha, x.out, x.hv / x.h, x.mode, x.scale, x.bound);
 }
 
 int FlashKdaCpCheck()

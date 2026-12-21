@@ -1,0 +1,13 @@
+// Copyright (c) 2026 Tianjin University, Ltd. BSD-3-Clause.
+#pragma once
+#include "acl/acl.h"
+
+namespace FlashKdaCp::Host {
+struct ForwardArgs {
+    const void *q, *k, *v, *g, *beta, *alpha, *local, *global;
+    void *out;
+    int h, hv, tokens, length, count, pre, post, mode;
+    float scale, bound;
+};
+int RunForward(aclrtStream stream, const ForwardArgs &x);
+} // namespace FlashKdaCp::Host

@@ -252,7 +252,7 @@ extern "C" int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_
 #ifdef FLA_CP_DYNAMIC
     if (!local || currentScan != int(scan) || currentHeads != heads || currentTokens == 0) return -1;
 #endif
-    if (!arena || !stream || !q || !k || !v || !g || !beta || !aLog || !out || !meta ||
+    if (!arena || !stream || !q || !k || !v || !g || !beta || !out || !meta ||
         heads <= 0 || heads > 128 || nextEpoch > 0xffffff || gate > 2 ||
         scan == 5 || scan > 6) {
         return -1;
