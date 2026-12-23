@@ -122,7 +122,20 @@ Work HelperReady(const Wave &wave, int tail, int unit)
     return (Work(fan) * tail + 2 * (fan - 1)) * unit;
 }
 
-void DirectPiece(Progress &r, Progress *prev, int length, const Wave &wave, int route)
+// Direct sends an unpaired Prepare window through one AIV. Complete
+// chunk pairs in PrepareOwner can instead run on both AIVs. Count the
+// serialized work in chunk equivalents, with 16-row Cube granularity.
+int UnpairedWork(int span)
+{
+    if (span % (2 * Chunk) == 0) return 0;
+    const int rows = span / (2 * Chunk) * (2 * Chunk) + ResidualRows(span, Chunk);
+    // A standalone full chunk already requires one issue. Count only
+    // the complete pairs that lose parallelism and the short final job.
+    const int extra = span % Chunk ? std::max(0, 2 * rows - Tiles(span) * Chunk) : rows - Chunk;
+    return (extra * W::Prepare + Chunk - 1) / Chunk;
+}
+
+void DirectPiece(Progress &r, Progress *prev, int length, const Wave &wave, int route, bool refine)
 {
     const bool pair = route == FLASH_KDA_CP_PAIRED;
     const bool columns = route == FLASH_KDA_CP_COLUMNS;
@@ -175,6 +188,7 @@ void DirectPiece(Progress &r, Progress *prev, int length, const Wave &wave, int 
             ? (2 * rows * unit + Chunk - 1) / Chunk - Tiles(span % (2 * Chunk)) * unit : 0;
         const Work ready = r.end + (tail ? (Work(fan) * tail + 2 * (fan - 1)) * unit + fan * cost : 0);
         r.end += prefix * unit + (tail ? 0 : cost);
+        if (refine) r.end += UnpairedWork(span);
         if (pos == 0 && prev) {
             // A late incoming pair leaves the suffix producer running
             // independently. For a resident assisted pipeline, the two
@@ -189,12 +203,16 @@ void DirectPiece(Progress &r, Progress *prev, int length, const Wave &wave, int 
             prev->pending = false;
         }
         r.end = std::max(r.end + prefix * finish, ready) + tail * finish + lanes * W::State;
+        // The short Finish falls back from LocalStep to Step. The FP32
+        // product and BF16 residual each take one GM round trip.
+        if (refine && span % Chunk) r.end += 2 * (2 + 1) * W::D;
         r.end += (repeats - 1) * (r.end - before);
         pos += repeats * span;
     }
 }
 
-Work Direct(const Partition &p, int heads, int route, bool localFirst, int primary, PrepPolicy policy)
+Work Direct(const Partition &p, int heads, int route, bool localFirst, int primary, PrepPolicy policy,
+            bool refine = false)
 {
     const int world = static_cast<int>(p.parts.size());
     const int perOwner = route == FLASH_KDA_CP_PAIRED ? 2 : 1;
@@ -215,7 +233,7 @@ Work Direct(const Partition &p, int heads, int route, bool localFirst, int prima
                 const auto &seg = Ordered(p.parts[i], i, r.cursor, route, localFirst);
                 auto *prev = i > seg.first ? &clocks[i - 1] : nullptr;
                 if (prev && !prev->pending) continue;
-                DirectPiece(r, prev, seg.Length(), wave, route);
+                DirectPiece(r, prev, seg.Length(), wave, route, refine);
                 // For an unbroken chain an unpaired partial second bank
                 // leaves the main bank's Finish exposed before the state
                 // handoff. Model one bank of lost overlap per sender.
@@ -423,6 +441,23 @@ Work LocalDrain(const Partition &p)
     return Work(exposed) * W::Step;
 }
 
+// A ragged Columns team has two owners with two AIVs each. Every
+// lane observes its three peers and, before reusing a window, all
+// four consumption receipts. The original cost counts publication;
+// this bound counts the missing observations, not polling cycles.
+Work ColumnChecks(const Partition &p, int heads, int primary)
+{
+    constexpr int lanes = 2 * 2;
+    Work windows = 0;
+    for (const auto &parts : p.parts) {
+        Work count = 0;
+        for (const auto &part : parts) count += 1 + (part.Length() - 1) / (DirectTiles * Chunk);
+        windows = std::max(windows, count);
+    }
+    windows *= (heads + primary - 1) / primary;
+    return lanes * ((lanes - 1) * windows + lanes * (windows - 1));
+}
+
 bool Select(const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTopology &t,
             bool singleHost, Plan &out)
 {
@@ -443,6 +478,14 @@ bool Select(const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTo
         std::any_of(p.chains.begin(), p.chains.end(), [](const Chain &c) { return c.last - c.first >= 7; });
     Work best = std::numeric_limits<Work>::max();
     bool multi = false;
+    struct Recurrence {
+        Work cost;
+        int route;
+        int primary;
+        bool local;
+        PrepPolicy split;
+    };
+    Recurrence alternative{best, 0, 0, false, PrepPolicy::None};
     auto offer = [&](int route) {
         const bool scan = route == FLASH_KDA_CP_SCAN;
         const bool ragged = !p.aligned && (route == FLASH_KDA_CP_PAIRED || route == FLASH_KDA_CP_COLUMNS);
@@ -501,6 +544,9 @@ bool Select(const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTo
                     out.localFirst = local;
                     out.split = policy;
                 };
+                if (!scan && route != FLASH_KDA_CP_DIRECT && cost < alternative.cost) {
+                    alternative = {cost, route, main, local, policy};
+                }
                 consider(cost, false);
                 if (scan && longest && main % MultiRootLayout::Width == 0) {
                     consider(cost + StripeDelta(longest, heads, main, blocks, partial), true);
@@ -514,6 +560,22 @@ bool Select(const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTo
         offer(FLASH_KDA_CP_COLUMNS);
     }
     offer(FLASH_KDA_CP_SCAN);
+    // Correct the intra-C1 comparison without changing the choice
+    // between a recurrence and a scan. Reuse the best non-Direct plan.
+    if (out.route == FLASH_KDA_CP_DIRECT && !p.aligned && alternative.route) {
+        Work revised = Direct(p, heads, out.route, out.localFirst, out.primary, out.split, true);
+        if (out.localFirst) revised += localDrain;
+        if (alternative.route == FLASH_KDA_CP_COLUMNS) {
+            alternative.cost += ColumnChecks(p, heads, alternative.primary);
+        }
+        if (alternative.cost < revised) {
+            out.route = alternative.route;
+            out.primary = alternative.primary;
+            out.localFirst = alternative.local;
+            out.split = alternative.split;
+            out.ragged = true;
+        }
+    }
     if (out.primary == Groups) out.split = PrepPolicy::None;
     else if (!out.ragged && out.split == PrepPolicy::Mixed) {
         // Rounding assumes constant fanout and uniform full windows.
