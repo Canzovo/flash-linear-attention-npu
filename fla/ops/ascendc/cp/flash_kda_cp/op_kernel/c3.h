@@ -3,7 +3,9 @@
 #include "flash_kda_cp.h"
 #include "scan_layout.h"
 #define FLA_CP_HOST_DEVICE __host__ __aicore__
+#define FLA_CP_DEVICE_SPLIT
 #include "prepare_split.h"
+#undef FLA_CP_DEVICE_SPLIT
 
 namespace FlashKdaCp {
 #ifndef TEST_CUT_PARTS
@@ -555,10 +557,10 @@ struct OutputCube {
         }
     }
 
-    template<bool Mate = false, int Width = K>
+    template<bool Mate = false, int Width = K, bool Ragged = false>
     __aicore__ inline void LocalStep(TPipe& pipe, __gm__ ScanCache& s,
                                       int t, GM_ADDR out, int stride, GM_ADDR saved,
-                                      __gm__ ScanGroup* group = nullptr, int column = 0)
+                                      __gm__ ScanGroup* group = nullptr, int column = 0, int valid = BT)
     {
         // Direct ND-to-NZ reads avoid restoring the three largest matrices.
         // Column workers share immutable inputs but own separate state and deltas.
@@ -573,7 +575,12 @@ struct OutputCube {
         if constexpr (Width == K) {
             Copy<BT, K>(32768 + U_POS, saved ? saved + step : Bytes(s.u + t * TILE), pitch);
         } else {
-            Copy<BT, Width>(32768 + U_POS, out, stride);
+            // A partial column tile cannot borrow a full strided output tile.
+            if (Ragged && valid < BT) {
+                Copy<BT, Width>(32768 + U_POS, Bytes(s.x + column), K);
+            } else {
+                Copy<BT, Width>(32768 + U_POS, out, stride);
+            }
         }
         CrossCoreWaitFlag<2, PIPE_MTE2>(Mate ? 1 : 0);
         Copy<K, Width>(32768, Mate ? Bytes(group->w) : Bytes(scratch.shadow));
@@ -581,9 +588,9 @@ struct OutputCube {
         LoadLeft<K>(0);
         LoadRight<K, Width>(0);
         if constexpr (Width == K) {
-            LoadQuery(s, t, out, stride, BT);
+            LoadQuery(s, t, out, stride, Ragged ? valid : BT, Ragged && Mate ? Bytes(s.x) : nullptr);
         } else {
-            Copy<BT, K>(TILE, Bytes(s.u + t * TILE));
+            Copy<BT, K>(TILE, Ragged && valid < BT ? Bytes(s.qg) : Bytes(s.u + t * TILE));
         }
         Copy<BT, BT>(3 * TILE, Bytes(s.aqk + t * BT * BT));
         Copy<BT, K>(2 * TILE, saved ? saved + 2 * step : Bytes(s.kg + t * TILE), pitch);
@@ -614,7 +621,7 @@ struct OutputCube {
         Gemm<BT, BT, false, Width>(3 * TILE, K * K, TILE);
         Fence<HardEvent::M_MTE1>(pipe);
         Fence<HardEvent::M_FIX>(pipe);
-        Write<bfloat16_t, BT, Width>(TILE, out, BT, stride);
+        Write<bfloat16_t, BT, Width>(TILE, out, Ragged ? valid : BT, stride);
         Fence<HardEvent::FIX_M>(pipe);
     }
 
@@ -1650,14 +1657,68 @@ void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, in
     if (rows) {
         // U and the final result share a column owner. Both cores need
         // the entire Qg row, so it lives in U's original cache instead.
+#ifdef FLA_CP_RAGGED
         a.u = dst;
         a.uHeads = src.heads;
+        a.shortU = Bytes(group.cache.x);
+#else
+        a.u = dst;
+        a.uHeads = src.heads;
+#endif
     }
 #endif
     Prepare<Gate, true, LOCAL_X>(a, rows ? rows : dst, rows ? 1 : src.heads);
 #else
     Prepare<Gate, true, LOCAL_X>(a);
 #endif
+}
+
+// Paired uses separate Qg scratch for each head (qg, x). Columns
+// shares Qg within a team and stores partial U in that bank's x.
+// These lanes are otherwise used only by the single-head replay.
+template<uint32_t Gate, bool Ragged>
+__aicore__ inline void PrepareOwner(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, int span,
+                                    int offset, GM_ADDR workspace, GM_ADDR rows, bool mate = false)
+{
+    if constexpr (!Ragged) {
+        PrepareBatch<Gate>(group, src, h, pos, span, offset, workspace, nullptr, rows);
+    } else {
+        const int paired = span / (2 * BT) * (2 * BT);
+        // Keep the two-AIV mapping for complete jobs. Only the odd chunk
+        // and short chunk share one single-head Prepare invocation.
+        for (int done = 0; done < span;) {
+            const int n = !done && paired ? paired : span - done;
+            const int tile = offset + done / BT;
+            auto& cache = group.cache;
+            auto qg = mate ? Bytes(cache.x) : Bytes(cache.qg);
+            const int valid = n % BT;
+            if (valid) {
+                const int last = tile + n / BT;
+                // Clear only private padding, never the following sequence.
+                // The second lane is idle on this single-head job.
+                if ASCEND_IS_AIV {
+                    if (GetSubBlockIdx() == 0) {
+                        TPipe pipe;
+                        LocalTensor<bfloat16_t> zero(TPosition::VECCALC, 0, TILE);
+                        Duplicate(zero, bfloat16_t(0), TILE);
+                        Fence<HardEvent::V_MTE3>(pipe);
+                        const int start = last * TILE + valid * K, count = (BT - valid) * K;
+                        DataCopy(Gm<bfloat16_t>(Bytes(cache.w))[start], zero, count);
+                        DataCopy(Gm<bfloat16_t>(Bytes(cache.kg))[start], zero, count);
+                        auto u = rows ? Bytes(cache.x) : Bytes(cache.u + last * TILE);
+                        DataCopy(Gm<bfloat16_t>(u)[valid * K], zero, count);
+                        DataCopy(Gm<bfloat16_t>(qg)[valid * K], zero, count);
+                        DataCopy(Gm<bfloat16_t>(Bytes(cache.aqk))[(last * BT + valid) * BT], zero, (BT - valid) * BT);
+                        Fence<HardEvent::MTE3_V>(pipe);
+                        Fence<HardEvent::MTE3_MTE2>(pipe);
+                    }
+                }
+            }
+            PrepareBatch<Gate>(group, src, h, pos + done, n, tile, workspace, qg,
+                               rows ? rows + done * K * sizeof(bfloat16_t) : nullptr);
+            done += n;
+        }
+    }
 }
 
 // Cut mode never performs a doubling exchange. Reuse its unused symmetric
@@ -1842,7 +1903,11 @@ __host__ __aicore__ inline PrepSplit PlanPrepare(int len, int heads, int workers
 template<int Primary = TEST_GROUPS, int Aux = TEST_PREP_HELPERS, PrepPolicy Policy = PrepPolicy::Mixed>
 __aicore__ inline int LocalTail(int len, bool direct, int heads, PrepUse mode = PrepUse::Direct)
 {
+#ifdef FLA_CP_RAGGED
+    if (len > (direct ? DIRECT_TOKENS : CACHE_TILES * BT)) return 0;
+#else
     if (len > (direct ? DIRECT_TOKENS : CACHE_TILES * BT) || len % (2 * BT)) return 0;
+#endif
     if constexpr (Aux == 0) return 0;
     if constexpr (Aux == 8 || Primary == 20) {
         return PlanPrepare(len, heads, Primary, Aux, mode, false, Policy).tail;
@@ -1888,10 +1953,10 @@ __aicore__ inline void AdvanceOne(TPipe& pipe, __gm__ ScanGroup& group, LocalTen
     Fence<HardEvent::MTE3_V>(pipe);
 }
 
-template<int Width = K, class Join = PrepareJoin>
+template<int Width = K, bool Ragged = false, class Join = PrepareJoin>
 __aicore__ inline void FinishPair(__gm__ ScanGroup& group, __gm__ ScanGroup& owner, GM_ADDR output, int heads,
                                  int tiles, bool carry, int gap, const Join* join, GM_ADDR eye = nullptr,
-                                 int column = 0, __gm__ ScanGroup* other = nullptr, int pairStep = TEST_GROUPS)
+                                 int column = 0, __gm__ ScanGroup* other = nullptr, int pairStep = TEST_GROUPS, int lastRows = BT)
 {
     TPipe pipe;
     auto& cache = group.cache;
@@ -1907,9 +1972,10 @@ __aicore__ inline void FinishPair(__gm__ ScanGroup& group, __gm__ ScanGroup& own
         for (int t = 0; t < tiles; ++t) {
             if (join && t == join->tile) join->Wait(group);
             auto dst = output + (t * BT * heads * K + column) * 2;
-            core.LocalStep<false, Width>(pipe, cache, t, dst, heads * K, nullptr, &state, column);
-            core.LocalStep<true, Width>(pipe, mate.cache, gap + t, dst + pairStep * K * 2, heads * K,
-                                        nullptr, &state, column);
+            const int valid = Ragged && t + 1 == tiles ? lastRows : BT;
+            core.LocalStep<false, Width, Ragged>(pipe, cache, t, dst, heads * K, nullptr, &state, column, valid);
+            core.LocalStep<true, Width, Ragged>(pipe, mate.cache, gap + t, dst + pairStep * K * 2, heads * K,
+                                        nullptr, &state, column, valid);
         }
     }
     if ASCEND_IS_AIV {
@@ -1952,7 +2018,9 @@ __aicore__ inline void FinishPair(__gm__ ScanGroup& group, __gm__ ScanGroup& own
 #ifdef FLA_CP_COLUMNS
 // Each Prepare worker owns one head. Both consumers need both
 // producer lanes before reading the suffix of either head.
+template<bool Cyclic>
 struct ColumnJoin {
+    int headStep;
     __gm__ PrepHelper* helper;
     int slot;
     int ticket;
@@ -1962,9 +2030,10 @@ struct ColumnJoin {
     {
         if ASCEND_IS_AIV {
             for (int side = 0; side < 2; ++side) {
-                int ack = ticket + side * (ticket > 0 ? 8 : -8);
+                int ack = ticket + side * (ticket > 0 ? headStep : -headStep);
                 for (int lane = 0; lane < 2; ++lane) {
-                    LocalWait(helper->done[slot + side][lane], ack, group);
+                    // Interleaving a pair assigns adjacent helpers at the same slot.
+                    LocalWait(helper[Cyclic ? side : 0].done[slot + (Cyclic ? 0 : side)][lane], ack, group);
                 }
             }
             CrossCoreSetFlag<2, PIPE_MTE3>(6);
@@ -1975,7 +2044,7 @@ struct ColumnJoin {
     }
 };
 
-template<uint32_t Gate, int Primary = TEST_GROUPS, PrepPolicy Policy = PrepPolicy::Mixed>
+template<uint32_t Gate, int Primary = TEST_GROUPS, PrepPolicy Policy = PrepPolicy::Mixed, bool Ragged = false>
 __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k,
                                           GM_ADDR v, GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog,
                                           GM_ADDR output, GM_ADDR meta, int epoch)
@@ -1999,10 +2068,19 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
     if ASCEND_IS_AIV {
         worker /= GetSubBlockNum();
     }
-    constexpr bool assisted = Primary == TEST_GROUPS;
+    constexpr bool cyclic = Primary == 20;
+    constexpr bool assisted = Primary == TEST_GROUPS || cyclic;
+    constexpr int aux = cyclic ? ArenaGroups - Primary : TEST_PREP_HELPERS;
+    constexpr int stride = cyclic ? aux : 1;
+    constexpr int fan = cyclic ? Primary / aux : FANOUT;
+    static_assert(!cyclic || (aux % 2 == 0 && Primary % aux == 0 && fan <= HelperSlots));
     const bool assist = assisted && worker >= Primary;
-    const int first = assist ? (worker - Primary) * FANOUT : worker;
-    auto& helper = reinterpret_cast<__gm__ PrepHelper*>(seed + 1)[assisted ? first / FANOUT : 0];
+    // For an odd fan, distribute consecutive owners across helpers so
+    // both halves of a team share the same slot but use adjacent helpers.
+    const int first = assist ? (worker - Primary) * (cyclic ? 1 : fan) : worker;
+    const int index = cyclic ? first % aux : (assisted ? first / fan : 0);
+    auto* pool = reinterpret_cast<__gm__ PrepHelper*>(seed + 1);
+    auto& helper = pool[index];
     auto& owner = groups[first];
     const int heads = view.heads;
     int seq = 0;
@@ -2018,13 +2096,16 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
             Segment part{vpart.start, vpart.stop, vpart.from, vpart.to, vpart.part};
             for (int pos = part.start, live = 0; pos < part.stop; pos += live, ++seq) {
                 live = part.stop - pos < window * BT ? part.stop - pos : window * BT;
-                const int tail = assisted ? LocalTail<Primary, TEST_PREP_HELPERS, Policy>(live, true, heads, PrepUse::Columns) : 0;
+                const int producers = ((active + aux - 1) / aux) * aux;
+                const int tail = cyclic ? PlanPrepare(live, heads, producers, aux, PrepUse::Columns, false, Policy).tail :
+                                 assisted ? LocalTail<Primary, TEST_PREP_HELPERS, Policy>(live, true, heads, PrepUse::Columns) : 0;
                 const int front = live - tail;
                 if (assist) {
                     if (!tail) continue;
-                    for (int j = 0; j < FANOUT; ++j) {
-                        const int team = (first+j)/2;
-                        const int side = j % 2;
+                    for (int j = 0; j < fan && first + j * stride < active; ++j) {
+                        const int ownerId = first + j * stride;
+                        const int team = ownerId / 2;
+                        const int side = ownerId % 2;
                         const int head = wave + team + stepHeads * side;
                         const int ticket = sign * ((epoch - 1) * 128 + head + 1);
                         auto& bank = groups[team * 2 + side];
@@ -2036,8 +2117,8 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
                             CrossCoreWaitFlag<2, PIPE_MTE2>(0);
                         }
                         auto qg = Bytes(bank.cache.u);
-                        PrepareBatch<Gate>(bank, src, head, pos + front, tail,
-                                           front/BT, Bytes(helper.prepare), nullptr,
+                        PrepareOwner<Gate, Ragged>(bank, src, head, pos + front, tail,
+                                           front/BT, Bytes(helper.prepare),
                                            qg + front * K * 2);
                         if ASCEND_IS_AIV {
                             LocalSignal(helper.done[j][GetSubBlockIdx()], ticket);
@@ -2058,21 +2139,24 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
                         if (seq) {
                             for (int l = 4; l < 8; ++l) LocalWait(words+l*step,-stamp,owner);
                         }
-                        if (tail) LocalSignal(helper.ready[first%FANOUT][GetSubBlockIdx()],sign*(tag+stepHeads*side));
+                        if (tail) LocalSignal(helper.ready[cyclic ? first / aux : first % fan][GetSubBlockIdx()],sign*(tag+stepHeads*side));
                         CrossCoreSetFlag<2, PIPE_MTE3>(0);
                     }
                     if ASCEND_IS_AIC {
                         CrossCoreWaitFlag<2, PIPE_MTE2>(0);
                     }
                     auto qg = Bytes(owner.cache.u);
-                    PrepareBatch<Gate>(owner, src, head, pos, front, 0,
-                                       Bytes(owner.cache.prepare), nullptr, qg);
+                    PrepareOwner<Gate, Ragged>(owner, src, head, pos, front, 0,
+                                       Bytes(owner.cache.prepare), qg);
                     if ASCEND_IS_AIV {
                         LocalSignal(words+line*step,stamp);
                         if (pos == part.start) {
                             CutTransfer(owner, Bytes(seed->b), part, tag, true, true);
                         }
-                        for (int l = 0; l < 4; ++l) LocalWait(words+l*step,stamp,owner);
+                        for (int l = 0; l < 4; ++l) {
+                            // The publishing lane has already finished its own Prepare.
+                            if (!Ragged || l != line) LocalWait(words+l*step,stamp,owner);
+                        }
                         CrossCoreSetFlag<2, PIPE_MTE3>(6);
                     }
                     if ASCEND_IS_AIC {
@@ -2080,9 +2164,11 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
                     }
                     auto dst = output + RowBytes(pos, heads, wave + team);
                     const bool last = pos + live == part.stop;
-                    ColumnJoin join{&helper, (team * 2) % FANOUT, sign * tag, front / BT};
-                    FinishPair<width>(bank, owner, dst, heads, live / BT, !last || part.to >= 0,
-                                      0, tail ? &join : nullptr, eye, side * width, &query, stepHeads);
+                    ColumnJoin<cyclic> join{stepHeads, cyclic ? pool + (2 * team) % aux : &helper,
+                                            cyclic ? first / aux : (team * 2) % fan, sign * tag, front / BT};
+                    const int tiles = Ragged ? (live + BT - 1) / BT : live / BT;
+                    FinishPair<width, Ragged>(bank, owner, dst, heads, tiles, !last || part.to >= 0,
+                                      0, tail ? &join : nullptr, eye, side * width, &query, stepHeads, live - (tiles - 1) * BT);
                     if ASCEND_IS_AIC {
                         CrossCoreSetFlag<2, PIPE_FIX>(7);
                     }
@@ -2249,7 +2335,7 @@ __aicore__ inline void PreparePrefix(__gm__ ScanGroup& group, __gm__ PrepHelper&
 #endif
 
 template<uint32_t Gate, int TreeGroups = 0, bool Cut = false, int Helpers = 0, bool Pair = false,
-         int Primary = TEST_GROUPS, PrepPolicy Policy = PrepPolicy::Mixed, bool UseMultiRoot = false>
+         int Primary = TEST_GROUPS, PrepPolicy Policy = PrepPolicy::Mixed, bool UseMultiRoot = false, bool Ragged = false>
 __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k,
                                    GM_ADDR v, GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output,
                                    GM_ADDR meta, int epoch, int groups
@@ -2279,22 +2365,27 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
         static_assert(Cut && OVERLAP_SCAN && LOCAL_X && (!Helpers || Helpers * Fan == Primary));
         const auto cuts = reinterpret_cast<__gm__ int32_t*>(meta + sizeof(View));
         constexpr int width = DIRECT_TOKENS / 2;
-        bool paired = groups == Primary && (!Helpers || heads % (2 * groups) == 0);
+        bool paired = groups == Primary;
         for (int i = 0; i < view.segments; ++i) {
             const auto& v = view.parts[i];
             paired = paired && !v.part && !cuts[i] &&
-                     (v.stop - v.start) % (2 * BT) == 0;
+                     (Ragged || (v.stop - v.start) % (2 * BT) == 0);
         }
         if (paired) {
             const bool assist = worker >= groups;
-            const int index = assist ? worker - groups : worker / Fan;
-            const int base = assist ? index * Fan : worker;
+            // Keep a primary on the same helper and ticket slot across all
+            // waves. Cyclic assignment spreads an incomplete wave evenly.
+            constexpr int lanes = Helpers > 0 ? Helpers : 1;
+            const bool spread = Helpers && heads % (2 * groups) != 0;
+            const int stride = spread ? lanes : 1;
+            const int index = assist ? worker - groups : (spread ? worker % lanes : worker / Fan);
+            const int base = assist ? (spread ? index : index * Fan) : worker;
             auto& peer = helpers[Helpers ? index : 0];
             for (int wave = base; wave < heads; wave += 2 * groups) {
-                // Without auxiliaries a partial pair wave uses a shorter
+                // Every partial pair wave uses a shorter
                 // second-head stride, shared by transfer and copyout.
                 const int left = heads - (wave - base);
-                const int step = !Helpers && left < 2 * groups ? left / 2 : groups;
+                const int step = left < 2 * groups ? left / 2 : groups;
                 if (base >= step) break;
                 int sign = 1;
                 for (int i = 0; i < view.segments; ++i) {
@@ -2303,15 +2394,21 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                     // Two heads share the cache. Only the first and last windows
                     // cross ranks; FinishPair carries both FP32 states locally.
                     for (int pos = v.start, span = 0; pos < v.stop; pos += span) {
-                        span = v.stop - pos < width ? v.stop - pos : width;
+                        span = PairSpan(v.stop - pos, width, BT);
                         const bool last = pos + span == v.stop;
-                        const int tail = LocalTail<Primary, Helpers, Policy>(span, true, heads, PrepUse::Pair), front = span - tail;
+                        const int gap = Ragged ? (span + BT - 1) / BT : span / BT;
+                        const int fan = (step + lanes - 1) / lanes;
+                        const int tail = spread ? PlanPrepare(span, heads, fan * lanes, lanes, PrepUse::Pair,
+                                                              false, Policy).tail :
+                                                  LocalTail<Primary, Helpers, Policy>(span, true, heads, PrepUse::Pair);
+                        const int front = span - tail;
                         if (assist) {
                             if (!tail) continue;
                             for (int side = 0; side < 2; ++side) {
-                                for (int slot = 0; slot < Fan; ++slot) {
-                                    auto& g = workers[base + slot];
-                                    const int h = wave + slot;
+                                // A helper only waits for primary slots that own both heads.
+                                for (int slot = 0; slot < Fan && base + slot * stride < step; ++slot) {
+                                    auto& g = workers[base + slot * stride];
+                                    const int h = wave + slot * stride;
                                     const int stamp = sign * ((epoch - 1) * 128 + h + 1);
                                     if (!side) {
                                         if ASCEND_IS_AIV {
@@ -2323,8 +2420,14 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                                         }
                                     }
                                     const int start = pos + front;
-                                    PrepareBatch<Gate>(g, inputs, h + side * step, start, tail,
-                                                       (side * span + front) / BT, Bytes(peer.prepare));
+                                    if constexpr (Ragged) {
+                                        PrepareOwner<Gate, Ragged>(g, inputs, h + side * step, start, tail,
+                                            side * gap + front / BT,
+                                            Bytes(peer.prepare), nullptr, side != 0);
+                                    } else {
+                                        PrepareBatch<Gate>(g, inputs, h + side * step, start, tail,
+                                                           (side * span + front) / BT, Bytes(peer.prepare));
+                                    }
                                     if ASCEND_IS_AIV {
                                         if (side) LocalSignal(peer.done[slot][GetSubBlockIdx()], stamp);
                                     }
@@ -2333,23 +2436,36 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                         } else {
                             auto& g = workers[worker];
                             const int ticket = (epoch - 1) * 128 + wave + 1;
-                            const int slot = worker % Fan;
+                            const int slot = spread ? worker / lanes : worker % Fan;
                             if (tail) {
                                 PreparePrefix<Gate, Primary>(g, peer, inputs, slot, sign * ticket, wave, span, tail,
                                                     0, pos);
+                            } else if constexpr (Ragged) {
+                                PrepareOwner<Gate, true>(g, inputs, wave, pos, span, 0, Bytes(g.cache.prepare), nullptr);
                             } else {
                                 PrepareBatch<Gate>(g, inputs, wave, pos, span);
                             }
-                            PrepareBatch<Gate>(g, inputs, wave + step, pos,
-                                               front, span / BT, Bytes(g.cache.prepare));
+                            if constexpr (Ragged) {
+                                PrepareOwner<Gate, Ragged>(g, inputs, wave + step, pos,
+                                                   front, gap, Bytes(g.cache.prepare), nullptr, true);
+                            } else {
+                                PrepareBatch<Gate>(g, inputs, wave + step, pos,
+                                                   front, span / BT, Bytes(g.cache.prepare));
+                            }
                             PrepareJoin join{&peer, slot, sign * ticket, front / BT};
                             if ASCEND_IS_AIV {
                                 if (pos == v.start) {
                                     PairTransfer(g, Bytes(seed.b), segment, ticket, step, true);
                                 }
                             }
-                            FinishPair(g, g, output + RowBytes(pos, heads, wave), heads, span / BT,
-                                       !last || segment.to >= 0, span / BT, tail ? &join : nullptr, nullptr, 0, nullptr, step);
+                            if constexpr (Ragged) {
+                                FinishPair<K, Ragged>(g, g, output + RowBytes(pos, heads, wave), heads, gap,
+                                           !last || segment.to >= 0, gap, tail ? &join : nullptr, nullptr, 0, nullptr, step,
+                                           span - (gap - 1) * BT);
+                            } else {
+                                FinishPair(g, g, output + RowBytes(pos, heads, wave), heads, span / BT,
+                                           !last || segment.to >= 0, span / BT, tail ? &join : nullptr, nullptr, 0, nullptr, step);
+                            }
                             if ASCEND_IS_AIV {
                                 if (last) {
                                     PairTransfer(g, Bytes(seed.b), segment, ticket, step, false);

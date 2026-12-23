@@ -373,9 +373,19 @@ template<uint32_t Norm,uint32_t Gate> class Cube {
             Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.w,off),C,p);
 #ifdef FLA_CP_COLUMNS
             // Output rows are private until this column's final write.
-            auto up=FixpipeParamsV220(128,w_.rows,m,128*a_.uHeads,false);
+            auto u = a_.u;
+            auto stride = a_.uHeads;
+            auto start = off * stride;
+#ifdef FLA_CP_RAGGED
+            if (w_.rows < 64 && a_.shortU) {
+                u = a_.shortU;
+                stride = 1;
+                start = 0;
+            }
+#endif
+            auto up=FixpipeParamsV220(128,w_.rows,m,128*stride,false);
             up.quantPre=QuantMode_t::F322BF16;
-            Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.u,off*a_.uHeads),C[8192],up);
+            Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(u,start),C[8192],up);
 #else
             Fixpipe<bfloat16_t,float,CFG_ROW_MAJOR>(Gm<bfloat16_t>(a_.u,off),C[8192],p);
 #endif

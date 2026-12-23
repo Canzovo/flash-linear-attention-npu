@@ -55,6 +55,9 @@ struct ChunkRange {
 struct PrepareKernelArgs {
 #ifdef FLA_CP_COLUMNS
     uint32_t uHeads = 1;
+#ifdef FLA_CP_RAGGED
+    GM_ADDR shortU = nullptr;
+#endif
 #endif
     GM_ADDR q = nullptr;
     GM_ADDR k = nullptr;

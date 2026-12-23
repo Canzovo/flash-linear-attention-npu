@@ -139,8 +139,11 @@ void DirectPiece(Progress &r, Progress *prev, int length, const Wave &wave, int 
     // full window has the same incremental cost, including the helper join.
     for (int pos = 0; pos < length;) {
         const Work before = r.end;
-        const int span = std::min(width, length - pos);
-        const int repeats = pos && span == width ? (length - pos) / width : 1;
+        const int left = length - pos;
+        const int span = pair ? PairSpan(left, width, Chunk) : std::min(width, left);
+        // A full run leaves one complete window for balancing with a residual.
+        const int reserve = pair && left % width ? 1 : 0;
+        const int repeats = pos && span == width ? std::max(1, left / width - reserve) : 1;
         // Lower bound on the reusable set (W, Kg, Qg, Aqk and U).
         // CANN's 24-core A3 platform descriptors report 192 MiB L2.
         // Beyond capacity charge both columns for shared reads and use
@@ -154,13 +157,24 @@ void DirectPiece(Progress &r, Progress *prev, int length, const Wave &wave, int 
         const int columnStep = live <= l2Tiles ? std::max(W::SharedColumns, dependent) : W::Columns;
         const int paired = live <= l2Tiles ? 2 * pairStep : W::Pair;
         int finish = columns ? columnStep : pair ? paired : W::Direct;
-        const int tail = wave.Split(span, use).tail / Chunk;
+        const int helpers = wave.Helpers();
+        const bool cyclic = pair || (columns && wave.primary == 20);
+        const int fan = cyclic && helpers ? (wave.owners + helpers - 1) / helpers : wave.Fan();
+        const int suffix = cyclic && helpers ?
+            SplitPrepare(span, wave.heads, fan * helpers, helpers, use, false, Chunk, SpareTiles, wave.policy).tail :
+            wave.Split(span, use).tail;
+        const int tail = suffix ? Tiles(suffix) : 0;
         const int prefix = Tiles(span) - tail;
         // State load and final store. Two subblocks on each Columns
         // owner publish readiness and acknowledge reuse of the window.
         r.end += lanes * W::State + (columns ? 2 * 2 : 0);
-        const Work ready = r.end + HelperReady(wave, tail, unit);
-        r.end += prefix * unit;
+        // The last job loses the second AIV. Round the live row count
+        // to the Cube tile width and charge its actual producer.
+        const int rows = ResidualRows(span, Chunk);
+        const int cost = (pair || columns) && span % (2 * Chunk)
+            ? (2 * rows * unit + Chunk - 1) / Chunk - Tiles(span % (2 * Chunk)) * unit : 0;
+        const Work ready = r.end + (tail ? (Work(fan) * tail + 2 * (fan - 1)) * unit + fan * cost : 0);
+        r.end += prefix * unit + (tail ? 0 : cost);
         if (pos == 0 && prev) {
             // A late incoming pair leaves the suffix producer running
             // independently. For a resident assisted pipeline, the two
@@ -344,8 +358,8 @@ PrepPolicy Rounding(const Partition &p, int route, int main)
 
 bool SupportsPrimary(int route, int heads, int primary)
 {
-    if (route == FLASH_KDA_CP_PAIRED) return primary == 24 || heads % (2 * primary) == 0;
-    if (route == FLASH_KDA_CP_COLUMNS) return primary == 24 || (primary == 16 && heads % primary == 0);
+    if (route == FLASH_KDA_CP_PAIRED) return heads % 2 == 0;
+    if (route == FLASH_KDA_CP_COLUMNS) return heads % 2 == 0;
     return true;
 }
 
@@ -431,12 +445,13 @@ bool Select(const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTo
     bool multi = false;
     auto offer = [&](int route) {
         const bool scan = route == FLASH_KDA_CP_SCAN;
+        const bool ragged = !p.aligned && (route == FLASH_KDA_CP_PAIRED || route == FLASH_KDA_CP_COLUMNS);
         for (int main : {16, 20, 24}) {
             if (!SupportsPrimary(route, heads, main)) continue;
             const int waves = (heads + main - 1) / main;
             for (auto policy : {PrepPolicy::Mixed, PrepPolicy::Pipeline, PrepPolicy::Shared, PrepPolicy::Lookahead}) {
                 if (main == Groups && policy != PrepPolicy::Mixed) continue;
-                if (policy == PrepPolicy::Shared && (main != 16 || route != FLASH_KDA_CP_COLUMNS)) continue;
+                if (policy == PrepPolicy::Shared && (ragged || main != 16 || route != FLASH_KDA_CP_COLUMNS)) continue;
                 if (policy == PrepPolicy::Lookahead &&
                     (!scan || main != 16 || heads % main || shape.tokens > MainTiles * Chunk)) continue;
                 bool local = false;
@@ -481,6 +496,7 @@ bool Select(const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTo
                     best = time;
                     multi = tree;
                     out.route = route;
+                    out.ragged = ragged;
                     out.primary = main;
                     out.localFirst = local;
                     out.split = policy;
@@ -494,13 +510,18 @@ bool Select(const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTo
     };
     if (singleHost) {
         offer(FLASH_KDA_CP_DIRECT);
-        if (p.aligned) {
-            offer(FLASH_KDA_CP_PAIRED);
-            offer(FLASH_KDA_CP_COLUMNS);
-        }
+        offer(FLASH_KDA_CP_PAIRED);
+        offer(FLASH_KDA_CP_COLUMNS);
     }
     offer(FLASH_KDA_CP_SCAN);
-    if (out.split == PrepPolicy::Mixed) out.split = Rounding(p, out.route, out.primary);
+    if (out.primary == Groups) out.split = PrepPolicy::None;
+    else if (!out.ragged && out.split == PrepPolicy::Mixed) {
+        // Rounding assumes constant fanout and uniform full windows.
+        const bool variable = out.route == FLASH_KDA_CP_PAIRED &&
+            (heads % (2 * out.primary) || shape.tokens > DirectTiles * Chunk / 2);
+        const bool partialColumns = out.route == FLASH_KDA_CP_COLUMNS && out.primary == 20 && heads % out.primary;
+        if (!variable && !partialColumns) out.split = Rounding(p, out.route, out.primary);
+    }
     return multi;
 }
 

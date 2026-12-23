@@ -26,6 +26,7 @@ struct Plan {
     int32_t words;
     int32_t meta[MaxWords];
     int32_t primary;
+    bool ragged = false;
     PrepPolicy split = PrepPolicy::None;
 
     // Only a single piece leaves the second descriptor available for the stripe plan.

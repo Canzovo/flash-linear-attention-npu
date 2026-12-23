@@ -8,6 +8,16 @@
 #endif
 
 namespace FlashKdaCp {
+// Leave the last two paired windows comparable in size. Their boundary
+// must be an even number of chunks so only the final window has padding.
+FLA_CP_HOST_DEVICE inline int PairSpan(int remaining, int capacity, int chunk)
+{
+    if (remaining <= capacity) return remaining;
+    if (remaining >= 2 * capacity) return capacity;
+    const int unit = 2 * chunk;
+    return ((remaining + 2 * unit - 1) / (2 * unit)) * unit;
+}
+
 struct PrepSplit {
     int tail;
     int front;
@@ -121,11 +131,55 @@ FLA_CP_HOST_DEVICE inline PrepSplit LookaheadSplit(int jobs, int waves, int fan,
     return {suffix * unit, front * unit};
 }
 
+// Work in rows on the busiest AIV. The two halves of a 128-row job run
+// concurrently. The residual full chunk and the last 16-row Cube groups
+// execute serially. Never issue an empty prefix to a cooperating owner.
+FLA_CP_HOST_DEVICE inline int ResidualRows(int len, int chunk)
+{
+    const int last = len % (2 * chunk);
+    return ((last + 15) / 16) * 16;
+}
+
+FLA_CP_HOST_DEVICE inline int RaggedSuffix(int len, int fan, int chunk, PrepUse use, PrepPolicy policy)
+{
+    const int unit = 2 * chunk;
+    const int jobs = len / unit;
+    if (!jobs || !fan) return 0;
+    const int rows = ResidualRows(len, chunk);
+    const int prep = (use == PrepUse::Pair ? 2 : 1) * TileWork::Prepare;
+    const int step = use == PrepUse::Pair ? TileWork::Pair : TileWork::Columns;
+    const int rate = prep + (policy == PrepPolicy::Pipeline ? step : 0);
+    const int fill = policy == PrepPolicy::Pipeline ? (fan - 1) * chunk * prep : 0;
+    // The maximum of the two affine loads is minimized at their crossing
+    // or at the adjacent integer. Keeping all work local needs no join.
+    const int cross = (fan * (jobs * chunk + rows) * prep + fill) / ((rate + fan * prep) * chunk);
+    int best = jobs * chunk * rate + rows * prep;
+    int suffix = 0;
+    for (int j = 0; j < 2; ++j) {
+        int front = cross + j;
+        if (front < 1) front = 1;
+        if (front > jobs) front = jobs;
+        const int helper = fan * ((jobs - front) * chunk + rows) * prep + fill;
+        const int main = front * chunk * rate;
+        const int cost = main > helper ? main : helper;
+        if (cost < best) {
+            best = cost;
+            suffix = len - front * unit;
+        }
+    }
+    return suffix;
+}
+
 FLA_CP_HOST_DEVICE inline PrepSplit SplitPrepare(int len, int heads, int workers, int helpers, PrepUse use,
                                                 bool bank, int chunk, int spareTiles,
                                                 PrepPolicy mode = PrepPolicy::Mixed)
 {
     const int unit = 2 * chunk;
+#if !defined(FLA_CP_DEVICE_SPLIT) || defined(FLA_CP_RAGGED)
+    if (len % unit && helpers && workers && (use == PrepUse::Pair || use == PrepUse::Columns)) {
+        return {RaggedSuffix(len, workers / helpers, chunk, use, mode), 0};
+    }
+#endif
     if (len % unit || len < 2 * unit || !helpers || !workers) return {0, 0};
     const int jobs = len / unit;
     // The last partial wave uses the same split as its predecessor.

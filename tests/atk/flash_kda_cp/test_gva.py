@@ -57,10 +57,13 @@ def invalid(session):
         raise AssertionError("accepted invalid H or K shape")
 
 
-def compare(session, h, hv, t, layout, packed, mode="safe"):
+def compare(session, h, hv, t, layout, packed, mode="safe", boundaries=None):
     rank, world = session.rank, session.world_size
     total = t * world
     edges = [0, total // 16, 3 * total // 16, 13 * total // 16, total] if packed else [0, total]
+    if boundaries is not None:
+        assert packed
+        edges = boundaries
     ctx = build_flash_kda_cp_context(edges if packed else None, session=session, tokens_per_rank=t)
     torch.manual_seed(100 + rank)
     q, k = (torch.randn(t, h, 128, dtype=torch.bfloat16) for _ in range(2))
@@ -131,6 +134,25 @@ def rebind(session):
     session.check_completion()
 
 
+def partial_waves(session):
+    # Non-integral paired or column waves, including a long packed tail.
+    for hv, t in ((40, 10241), (56, 5121), (72, 5119), (88, 10239)):
+        compare(session, 8, hv, t, "BNSD", False)
+    n = 8192 * session.world_size
+    compare(session, 8, 56, 8192, "BSND", True, boundaries=[0, 1, 8191, 8193, n - 63, n])
+
+
+def segment_boundaries(session):
+    # Cover odd complete chunks, short tails and both C1 window edges.
+    for t in (1, 63, 64, 65, 127, 128, 129, 192, 5121, 10241):
+        compare(session, 8, 32, t, "BNSD", False)
+    # Same aligned local length, different boundaries. The interior
+    # sequence crosses a rank and has different valid lengths on each PE.
+    n = 256 * session.world_size
+    for edges in ([0, 64, 320, n], [0, 1, 64, 129, 319, n], [0, 128, n]):
+        compare(session, 8, 32, 256, "BSND", True, boundaries=edges)
+
+
 def main():
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("gloo")
@@ -138,6 +160,8 @@ def main():
     s = create_flash_kda_cp_session(cp_group=group, num_heads=128, strict_agree=True)
     try:
         invalid(s)
+        segment_boundaries(s)
+        partial_waves(s)
         for _ in range(3):
             rebind(s)
         compare(s, 8, 32, 256, "BNSD", False)

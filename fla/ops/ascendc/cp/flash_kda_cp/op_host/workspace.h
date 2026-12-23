@@ -273,9 +273,7 @@ extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int
 {
 #ifdef FLA_CP_MIX
     if ((primary != 16 && primary != 20 && primary != 24) || heads < primary ||
-        heads > 128 || heads % 8 ||
-        (scan == 6 && (primary == 20 || (primary == 16 && heads % 16))) ||
-        (scan == 4 && primary != 24 && heads % (2 * primary))) return -1;
+        heads > 128 || heads % 8) return -1;
     if ((primary == ArenaGroups) != (policy == PrepPolicy::None)) return -1;
     const int configured = ArenaGroups - primary;
 #else
@@ -290,7 +288,6 @@ extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int
     int capacity = tiles;
     int helpers = configured;
     if (scan == 4) {
-        if (longest % (2 * FlashKdaCp::BT)) return -1;
         constexpr int perHead = DIRECT_TOKENS / (2 * FlashKdaCp::BT);
         capacity = 2 * (tiles < perHead ? tiles : perHead);
     } else if (scan >= 3) {

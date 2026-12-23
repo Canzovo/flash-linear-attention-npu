@@ -13,7 +13,7 @@ int kda_reserve_mix(int primary, int scan, int heads, int tokens, int longest, i
                     int outgoingTokens, uint64_t *result, FlashKdaCp::PrepPolicy policy);
 int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_t scan,
                 uint8_t *q, uint8_t *k, uint8_t *v, uint8_t *g, uint8_t *beta, uint8_t *aLog,
-                uint8_t *out, uint8_t *meta, bool multiRoot);
+                uint8_t *out, uint8_t *meta, bool multiRoot, bool ragged);
 int kda_close();
 void *kda_error_line();
 }
@@ -150,7 +150,8 @@ int FlashKdaCpPrepare(const FlashKdaCpShape *shape, FlashKdaCpInfo *info)
         return -2;
     }
     const bool same = session.plan.words == plan.words &&
-        session.plan.split == plan.split && session.plan.primary == plan.primary && session.plan.route == plan.route &&
+        session.plan.ragged == plan.ragged && session.plan.split == plan.split &&
+        session.plan.primary == plan.primary && session.plan.route == plan.route &&
         session.plan.localFirst == plan.localFirst &&
         std::memcmp(session.plan.meta, plan.meta, plan.words * sizeof(int32_t)) == 0;
     if (!same) {
@@ -195,7 +196,7 @@ int Submit(const void *q, const void *k, const void *v, const void *g, const voi
     }
     rc = kda_forward(session.stream, session.heads, SafeGate, session.route, DevicePtr(q),
                        DevicePtr(k), DevicePtr(v), DevicePtr(g), DevicePtr(beta), DevicePtr(aLog),
-                       DevicePtr(output), DevicePtr(session.meta), session.plan.UsesMultiRoot());
+                       DevicePtr(output), DevicePtr(session.meta), session.plan.UsesMultiRoot(), session.plan.ragged);
     if (rc) return session.Fail(rc);
     rc = aclrtMemcpyAsync(slot + CopyBytes, StatusBytes, kda_error_line(), StatusBytes,
                           ACL_MEMCPY_DEVICE_TO_HOST, session.stream);

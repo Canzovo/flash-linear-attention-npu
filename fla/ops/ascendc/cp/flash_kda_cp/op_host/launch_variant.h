@@ -13,21 +13,21 @@ struct ForwardArgs {
     uint8_t *extension = nullptr;
 };
 
-template<int RouteId, int Primary, PrepPolicy Policy, bool UseMultiRoot = false>
+template<int RouteId, int Primary, PrepPolicy Policy, bool UseMultiRoot = false, bool Ragged = false>
 void LaunchVariant(const ForwardArgs &a)
 #ifndef FLA_CP_SEPARATE_VARIANTS
 {
     static_assert(!UseMultiRoot || (RouteId == FLASH_KDA_CP_SCAN && Primary % 8 == 0));
+    static_assert(!Ragged || RouteId == FLASH_KDA_CP_COLUMNS || RouteId == FLASH_KDA_CP_PAIRED);
     constexpr int aux = ArenaGroups - Primary;
     if constexpr (RouteId == FLASH_KDA_CP_COLUMNS) {
-        static_assert(Primary != 20);
-        KdaCpColumns<TEST_GATE, Primary, Policy>
+        KdaCpColumns<TEST_GATE, Primary, Policy, Ragged>
             <<<ArenaGroups, nullptr, a.stream>>>(a.ffts, a.arena, a.q, a.k, a.v, a.g, a.beta, a.aLog,
                                                 a.out, a.meta, a.epoch);
     } else {
         constexpr bool cut = RouteId != FLASH_KDA_CP_SCAN;
         constexpr bool pair = RouteId == FLASH_KDA_CP_PAIRED;
-        KdaCpScan<TEST_GATE, 0, cut, aux, pair, Primary, Policy, UseMultiRoot>
+        KdaCpScan<TEST_GATE, 0, cut, aux, pair, Primary, Policy, UseMultiRoot, Ragged>
             <<<ArenaGroups, nullptr, a.stream>>>(a.ffts, a.arena, a.q, a.k, a.v, a.g, a.beta, a.aLog,
                                                 a.out, a.meta, a.epoch, Primary
 #ifdef FLA_CP_SCAN_VARIANT

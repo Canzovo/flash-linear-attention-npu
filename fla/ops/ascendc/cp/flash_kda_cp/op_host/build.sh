@@ -28,7 +28,6 @@ for primary in 16 20 24; do
     splits=(Floor Ceil Mixed Pipeline)
     if ((primary == 24)); then splits=(None); fi
     for route in SCAN DIRECT PAIRED COLUMNS; do
-        if ((primary == 20)) && [[ $route == COLUMNS ]]; then continue; fi
         policies=("${splits[@]}")
         if ((primary == 16)) && [[ $route == COLUMNS ]]; then policies+=(Shared); fi
         if ((primary == 16)) && [[ $route == SCAN ]]; then policies+=(Lookahead); fi
@@ -36,9 +35,6 @@ for primary in 16 20 24; do
             obj="variant_${primary}_${route}_${split}.o"
             extra=()
             # Keep the direct and paired launch and outlined Prepare ABI unchanged.
-            # Host Plan admits only complete 128-token segments for these
-            # two variants. Their windows and helper tails preserve alignment.
-            if [[ $route == PAIRED || $route == COLUMNS ]]; then extra+=(-DFLA_CP_ALIGNED_PREPARE); fi
             if [[ $route == SCAN ]]; then extra+=(-DFLA_CP_SCAN_VARIANT); fi
             if [[ $route == DIRECT && $split == Pipeline ]] || [[ $route == PAIRED && $primary == 24 ]]; then
                 extra+=(-DFLA_CP_OUTLINE_PREPARE)
@@ -46,12 +42,28 @@ for primary in 16 20 24; do
             if [[ $route != DIRECT ]]; then
                 extra+=(-DFLA_CP_GROUP_POLL)
             fi
-            modes=(0)
-            if [[ $route == SCAN && $primary != 20 ]]; then modes+=(1); fi
-            for mr in "${modes[@]}"; do
-                if ((mr)); then obj="variant_${primary}_MULTIROOT_${split}.o"; fi
-                compile_variant "${extra[@]}" -DFLASH_KDA_CP_PRIMARY="$primary" -DFLASH_KDA_CP_VARIANT="FLASH_KDA_CP_$route" \
-                    -DFLASH_KDA_CP_SPLIT="$split" -DFLASH_KDA_CP_MULTI_ROOT="$mr" "$here/launch_variant.cpp" -o "$obj" &
+            modes=(normal)
+            if [[ $route == SCAN && $primary != 20 ]]; then modes+=(multi); fi
+            if [[ $route == PAIRED || $route == COLUMNS ]]; then
+                if [[ $split == Mixed || $split == Pipeline || $split == None ]]; then modes+=(ragged); fi
+            fi
+            for mode in "${modes[@]}"; do
+                mr=0
+                ragged=0
+                opts=("${extra[@]}")
+                if [[ $mode == multi ]]; then
+                    mr=1
+                    obj="variant_${primary}_MULTIROOT_${split}.o"
+                elif [[ $mode == ragged ]]; then
+                    ragged=1
+                    obj="variant_${primary}_${route}_${split}_tail.o"
+                    opts+=(-DFLA_CP_RAGGED -DFLA_CP_OUTLINE_PREPARE)
+                elif [[ $route == PAIRED || $route == COLUMNS ]]; then
+                    opts+=(-DFLA_CP_ALIGNED_PREPARE)
+                fi
+                compile_variant "${opts[@]}" -DFLASH_KDA_CP_PRIMARY="$primary" -DFLASH_KDA_CP_VARIANT="FLASH_KDA_CP_$route" \
+                    -DFLASH_KDA_CP_RAGGED="$ragged" -DFLASH_KDA_CP_SPLIT="$split" -DFLASH_KDA_CP_MULTI_ROOT="$mr" \
+                    "$here/launch_variant.cpp" -o "$obj" &
                 pids+=("$!")
                 objects+=("$obj")
             done
