@@ -272,10 +272,11 @@ extern "C" int kda_reserve_mix(int primary, int scan, int heads, int tokens, int
                                 int outgoingTokens, uint64_t* result, PrepPolicy policy)
 {
 #ifdef FLA_CP_MIX
-    if ((primary != 16 && primary != 20 && primary != 24) || heads < primary ||
+    const int configured = mixBudget - primary;
+    if (configured < 0 || configured > HELPERS || (configured & 1) ||
+        (configured && primary > HelperSlots * configured) || heads < primary ||
         heads > 128 || heads % 8) return -1;
-    if ((primary == ArenaGroups) != (policy == PrepPolicy::None)) return -1;
-    const int configured = ArenaGroups - primary;
+    if ((configured == 0) != (policy == PrepPolicy::None)) return -1;
 #else
     if (primary != TEST_GROUPS || (heads != 32 && heads != 64 && heads != 96)) return -1;
     const int configured = HELPERS;

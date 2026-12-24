@@ -8,7 +8,7 @@
 #include "acl/acl.h"
 
 extern "C" {
-int kda_open(int rank, int world, const char *endpoint, int routes);
+int kda_open(int rank, int world, const char *endpoint, int routes, int budget);
 int kda_reserve_mix(int primary, int scan, int heads, int tokens, int longest, int single,
                     int outgoingTokens, uint64_t *result, FlashKdaCp::PrepPolicy policy);
 int kda_forward(aclrtStream stream, int heads, uint32_t gate, uint32_t scan,
@@ -52,6 +52,7 @@ struct Binding {
 };
 struct Session {
     Binding binding{};
+    int groups = 0;
     FlashKdaCpTopology topology{};
     int32_t pe[MaxRanks];
     int32_t host[MaxRanks];
@@ -115,7 +116,25 @@ int FlashKdaCpOpen(const FlashKdaCpTopology *t, const char *endpoint, void *stre
         return -1;
     }
     const int mask = ScanMask | (singleHost ? DirectMask : 0);
-    int rc = kda_open(t->rankToPe[t->rank], t->world, endpoint, mask);
+    int32_t device = -1;
+    int64_t cube = 0, vector = 0;
+    if (aclrtGetDevice(&device) != ACL_SUCCESS ||
+        aclrtGetDeviceInfo(device, ACL_DEV_ATTR_CUBE_CORE_NUM, &cube) != ACL_SUCCESS ||
+        aclrtGetDeviceInfo(device, ACL_DEV_ATTR_VECTOR_CORE_NUM, &vector) != ACL_SUCCESS) return -3;
+    // The caller keeps the same stream and resource limits for this session on every rank.
+    auto limit = [&](aclrtDevResLimitType type, int64_t physical) {
+        uint32_t cap = 0;
+        if (aclrtGetDeviceResLimit(device, type, &cap) == ACL_SUCCESS && cap)
+            physical = std::min<int64_t>(physical, cap);
+        if (aclrtGetStreamResLimit(stream, type, &cap) == ACL_SUCCESS && cap)
+            physical = std::min<int64_t>(physical, cap);
+        return physical;
+    };
+    const auto available = std::min(limit(ACL_RT_DEV_RES_CUBE_CORE, cube),
+                                    limit(ACL_RT_DEV_RES_VECTOR_CORE, vector) / 2);
+    if (available < 20) return -3;
+    session.groups = available >= 24 ? 24 : 20;
+    int rc = kda_open(t->rankToPe[t->rank], t->world, endpoint, mask, session.groups);
     if (rc) return rc;
     rc = aclrtMalloc(&session.meta, CopyBytes, ACL_MEM_MALLOC_NORMAL_ONLY);
     if (!rc) rc = aclrtMallocHost(&session.pinned, Depth * SlotBytes);
@@ -145,7 +164,7 @@ int FlashKdaCpPrepare(const FlashKdaCpShape *shape, FlashKdaCpInfo *info)
     if (session.error) return session.error;
     Plan plan;
     try {
-        if (!BuildPlan(session.topology, *shape, plan)) return -1;
+        if (!BuildPlan(session.topology, *shape, plan, session.groups)) return -1;
     } catch (...) {
         return -2;
     }
@@ -161,7 +180,7 @@ int FlashKdaCpPrepare(const FlashKdaCpShape *shape, FlashKdaCpInfo *info)
         if (rc) return rc;
         session.plan = plan;
         session.dirty = true;
-        session.info = {plan.route, plan.localFirst, 24, static_cast<int32_t>(sizes[5]), sizes[0], sizes[1]};
+        session.info = {plan.route, plan.localFirst, session.groups, static_cast<int32_t>(sizes[5]), sizes[0], sizes[1]};
     }
     *info = session.info;
     session.heads = shape->heads;

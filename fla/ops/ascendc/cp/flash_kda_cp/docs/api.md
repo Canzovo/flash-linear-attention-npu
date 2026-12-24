@@ -34,6 +34,8 @@ CP 为逻辑 Rank 数，HV 为头数，T 为每个 Rank 的 token 数。所有�
 
 ## 会话与错误处理
 
+Open 分别检查 Cube 和 Vector 的物理数量及成功读取的正值设备和流限额，按两者可用数量的 min(Cube, floor(Vector / 2)) 折算 MIX 组。至少 24 组使用 24 组，20～23 组使用 20 组，低于 20 组或物理规格查询失败返回 -3。组内所有 Rank 需采用同一预算，会话期间保持限额不变，调整限额前先关闭会话。
+
 各 Rank 使用相同的拓扑映射、全局形状、边界和调用顺序。拓扑和边界数组放在 Host，分别在 Open、Prepare 返回后即可释放。
 
 1. 绑定设备，调用 `FlashKdaCpOpen(&topology, endpoint, stream)`。所有参与者使用同一 SHMEM 引导地址，`stream` 为已创建的非空 aclrtStream。
@@ -44,7 +46,7 @@ CP 为逻辑 Rank 数，HV 为头数，T 为每个 Rank 的 token 数。所有�
 
 所有接口返回 0 表示本次调用成功。Forward 返回 0 仅表示提交成功。若发生异步错误，丢弃未确认的输出，各 Rank 协调关闭并重建会话。
 
-`FlashKdaCpInfo` 返回路径编号 `route`、段次序标志 `localFirst`、发射组数 `groups`、当前 PE 启用的辅助工作区数 `helpers`，以及按字节计的本地与对称工作区大小 `localBytes`、`symmetricBytes`。两种 C3 路径共用编号 1，具体分发见[设计方案](design.md)。
+`FlashKdaCpInfo` 返回路径编号 `route`、段次序标志 `localFirst`、发射组数 `groups`、当前 PE 启用的辅助工作区数 `helpers`，以及按字节计的本地与对称工作区大小 `localBytes`、`symmetricBytes`。当本地没有辅助任务时 helpers 可以为零，不能据此反推计划的主组数。两种 C3 路径共用编号 1，具体分发见[设计方案](design.md)。
 
 [精度与性能结果](validation.md)
 
