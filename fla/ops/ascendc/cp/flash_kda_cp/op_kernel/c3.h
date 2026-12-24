@@ -2543,18 +2543,13 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             return;
         }
     }
-#ifdef FLA_KDA_CP_MR_PIPE
     int look = 0;
     if constexpr (UseMultiRoot && !Helpers) {
         // Bound by the spare bank and retain a nonempty, even residual batch.
-        if (view.segments==1 && n<=CACHE_TILES*BT && n%(2*BT)==0) {
-            const int units = n / (2 * BT);
-            int want = 1;
-            if (want > units / 2) want = units / 2;
-            look = want * 2 * BT;
+        if (view.segments == 1 && n >= 4 * BT && n <= CACHE_TILES * BT && n % (2 * BT) == 0) {
+            look = 2 * BT;
         }
     }
-#endif
     auto& group = workers[worker];
     for (int h = worker; h < heads; h += groups) {
         const int ticket = (epoch - 1) * 128 + h + 1;
@@ -2600,9 +2595,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                 continue;
             }
             // Every participating leaf of the local tree contributes a summary.
-#ifdef FLA_KDA_CP_MR_PIPE
             const int priorLook = h >= groups ? look : 0;
-#endif
             const bool summarize = seg.to >= 0 || (TreeGroups != 0 && seg.from >= 0);
             // Long segments cannot overlap heads. With a private tail, keep
             // both windows through Finish. Otherwise stream the summary
@@ -2680,13 +2673,8 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                             PreparePrefix<Gate, Primary>(group, helpers[worker / Fan], inputs,
                                                 worker % Fan, ticket, h, extent, suffix, h >= groups ? front : 0);
                         } else {
-#ifdef FLA_KDA_CP_MR_PIPE
                             PrepareBatch<Gate>(group, inputs, h, seg.start + start + reused + priorLook, fresh - priorLook,
                                                offset + (reused + priorLook) / BT, spare ? Bytes(group.cache.prepare) : nullptr
-#else
-                            PrepareBatch<Gate>(group, inputs, h, seg.start + start + reused, fresh,
-                                               offset + reused / BT, spare ? Bytes(group.cache.prepare) : nullptr
-#endif
 #ifdef FLA_CP_SCAN_VARIANT
                                                , nullptr, nullptr, tailBank
 #endif
@@ -2706,11 +2694,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                         } else {
 #ifdef FLA_CP_SCAN_VARIANT
                             if constexpr (UseMultiRoot) {
-#ifdef FLA_KDA_CP_MR_PIPE
                                 MultiRoot<Gate>(workers, worker, Bytes(seed.b), view, ticket, inputs, h, groups, look);
-#else
-                                MultiRoot(workers, worker, Bytes(seed.b), view, ticket);
-#endif
                             } else
 #endif
                             {
@@ -2720,11 +2704,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                     }
                     PrepareJoin join{suffix ? helpers + worker / Fan : nullptr,
                                      worker % Fan, ticket, (extent - suffix) / BT};
-#ifdef FLA_KDA_CP_MR_PIPE
                     const int alternate = OVERLAP_SCAN && (h / groups) % 2 ? (front + priorLook) / BT : 0;
-#else
-                    const int alternate = OVERLAP_SCAN && (h / groups) % 2 ? front / BT : 0;
-#endif
                     if (pass == 0) {
                         AdvanceSummary(group, seed, start, count, span, assisted ? &join : nullptr,
                                        stream ? count : alternate, tailBank);
@@ -2745,7 +2725,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
 #endif
                 }
             }
-#ifdef FLA_KDA_CP_MR_PIPE
+#ifdef FLA_CP_SESSION
             // Drain each send exactly once, before reusing its slot.
             if constexpr (UseMultiRoot) {
                 if ASCEND_IS_AIV {

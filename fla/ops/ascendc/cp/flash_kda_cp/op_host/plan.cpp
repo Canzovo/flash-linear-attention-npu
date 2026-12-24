@@ -635,7 +635,6 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
     // the chain traversal advances the outgoing suffix past an unrelated
     // incoming prefix. Each individual chain still runs in rank order.
     bool reverse = false;
-#ifdef FLA_KDA_CP_PIPELINE
     if (out.route == FLASH_KDA_CP_SCAN && !multi &&
         std::any_of(p.parts.begin(), p.parts.end(), [](const Pieces &v) {
             return v.size() > 1 && v.front().first < v.front().last;
@@ -647,7 +646,6 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
         };
         reverse = cost(true) + W::State < cost(false);
     }
-#endif
     const int rank = t.rank;
     const auto &parts = p.parts[rank];
     auto *meta = out.meta;
