@@ -281,13 +281,13 @@ enum class ScanOrder { Estimate, Forward, Reverse };
 Work Scan(int Groups, const Partition &p, int heads, int tokens, int primary, PrepPolicy policy,
           int summaryWork = W::Summary, ScanOrder order = ScanOrder::Estimate)
 {
-    // All ranks share the same launch. Credit the optional tail bank only
-    // on long chains of whole-rank pieces. Short chains and fragmented
-    // partitions keep the conservative replay cost (see design notes).
+    // Long scan chains can retain the outgoing piece even on a bridge
+    // rank. Count the optional bank when comparing team sizes. Compare
+    // traversal orders conservatively when a rank owns several pieces.
     constexpr int minChainRanks = 8;
     const bool whole = std::all_of(p.parts.begin(), p.parts.end(),
                                    [](const Pieces &parts) { return parts.size() == 1; });
-    const bool deep = whole && std::any_of(p.chains.begin(), p.chains.end(), [](const Chain &c) {
+    const bool deep = std::any_of(p.chains.begin(), p.chains.end(), [](const Chain &c) {
         return c.last - c.first + 1 >= minChainRanks;
     });
     Times end{};
@@ -318,7 +318,7 @@ Work Scan(int Groups, const Partition &p, int heads, int tokens, int primary, Pr
                 const int front = wave.first ? split.front / Chunk : 0;
                 // A rank-local allocation failure uses bounded replay. Never
                 // use the allocation result to select a collective route.
-                const bool retained = deep &&
+                const bool retained = deep && (whole || order == ScanOrder::Estimate) &&
                     ScanTail::ExtraTiles(n, Chunk, DirectTiles, MainTiles) != 0;
                 const int evicted = !retained && summary > MainTiles ?
                     (blocks - MainTiles - 1) / SpareTiles : 0;
