@@ -268,7 +268,7 @@ void Exchange(Times &end, Times &drain, int first, int last, int step, Work half
 }
 
 Work Scan(const Partition &p, int heads, int tokens, int primary, PrepPolicy policy,
-          int summaryWork = W::Summary)
+          int summaryWork = W::Summary, bool reverse = false)
 {
     // All ranks share the same launch. Credit the optional tail bank only
     // on long chains of whole-rank pieces. Short chains and fragmented
@@ -282,7 +282,8 @@ Work Scan(const Partition &p, int heads, int tokens, int primary, PrepPolicy pol
     Times end{};
     for (int h = 0; h < heads; h += primary) {
         const Wave wave{primary, heads, h, std::min(primary, heads - h), policy};
-        for (const auto &chain : p.chains) {
+        for (size_t j = 0; j < p.chains.size(); ++j) {
+            const auto &chain = p.chains[reverse ? p.chains.size() - 1 - j : j];
             const int first = chain.first;
             const int last = chain.last;
             Times drain{};
@@ -630,6 +631,23 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
     if (!ValidTopology(t, singleHost) || !PartitionSequences(t.world, shape, p)) return false;
     out = {};
     const bool multi = Select(p, shape, t, singleHost, out);
+    // Keep route, stripe eligibility and packet owners unchanged. Reversing
+    // the chain traversal advances the outgoing suffix past an unrelated
+    // incoming prefix. Each individual chain still runs in rank order.
+    bool reverse = false;
+#ifdef FLA_KDA_CP_PIPELINE
+    if (out.route == FLASH_KDA_CP_SCAN && !multi &&
+        std::any_of(p.parts.begin(), p.parts.end(), [](const Pieces &v) {
+            return v.size() > 1 && v.front().first < v.front().last;
+        })) {
+        // Use the complete partition on every rank. Retain the original
+        // order when the forecasts differ by at most one state transfer.
+        const auto cost = [&](bool backwards) {
+            return Scan(p, shape.heads, shape.tokens, out.primary, out.split, W::Summary, backwards);
+        };
+        reverse = cost(true) + W::State < cost(false);
+    }
+#endif
     const int rank = t.rank;
     const auto &parts = p.parts[rank];
     auto *meta = out.meta;
@@ -643,7 +661,8 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
     std::memcpy(meta + BoundWord, &bound, sizeof(float));
     out.words = HeaderWords;
     for (int i = 0; i < meta[2]; ++i) {
-        const auto &s = Ordered(parts, rank, i, out.route, out.localFirst);
+        const int index = reverse ? meta[2] - 1 - i : i;
+        const auto &s = Ordered(parts, rank, index, out.route, out.localFirst);
         out.longest = std::max(out.longest, s.Length());
         auto *desc = meta + 3 + 5 * i;
         desc[0] = s.begin;

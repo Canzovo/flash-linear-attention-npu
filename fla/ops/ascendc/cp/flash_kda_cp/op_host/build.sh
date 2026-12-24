@@ -14,6 +14,14 @@ defs=(-DTEST_GATE=2 -DTEST_GROUPS=16 -DTEST_PREP_HELPERS=8 -DTEST_CACHE_TILES=12
       -DFLA_CP_SESSION -DFLA_CP_MIX -DFLA_CP_DYNAMIC -DFLA_CP_BF16_SUMMARY -DFLA_CP_OVERLAP -DFLA_CP_OVERLAP_SCAN
       -DFLA_CP_FAMILY -DFLA_CP_PAIR -DFLA_CP_COLUMNS)
 flags=(-std=c++17 -O2 -fPIC)
+# A session must use one build on all ranks. Default to the original protocol.
+host_flags=()
+case "${FLA_KDA_CP_PIPELINE:-0}" in
+    0) ;;
+    # Reorder independent sequences on the host with the original wire protocol.
+    order) host_flags+=(-DFLA_KDA_CP_PIPELINE) ;;
+    *) echo "FLA_KDA_CP_PIPELINE must be 0 or order" >&2; exit 1 ;;
+esac
 compile_variant() {
     bisheng "${defs[@]}" "${flags[@]}" -I"$prepare" -xasc --npu-arch=dav-2201 \
     --cce-auto-infer-kernel-type=false -Wno-macro-redefined -Wno-ignored-attributes \
@@ -22,6 +30,11 @@ compile_variant() {
     -I"$sdk/aarch64-linux/tikcpp/tikcfw/interface" -DFFTS_CONFIG=1 \
     -c "$@"
 }
+# Opt-in research build. No changes to plan selection or public ABI.
+case "${FLA_KDA_CP_MR_PIPE:-off}" in
+    off|on) ;;
+    *) echo 'FLA_KDA_CP_MR_PIPE expects off or on' >&2; exit 2 ;;
+esac
 objects=()
 pids=()
 for primary in 16 20 24; do
@@ -53,6 +66,11 @@ for primary in 16 20 24; do
                 opts=("${extra[@]}")
                 if [[ $mode == multi ]]; then
                     mr=1
+                    # Limit the experiment to helper lookahead and helper-free templates.
+                    if [[ ${FLA_KDA_CP_MR_PIPE:-off} == on && ( $split == Lookahead || $split == None ) ]]; then
+                        opts+=(-DFLA_KDA_CP_MR_PIPE)
+                        if (( primary == 24 )); then opts+=(-DFLA_CP_OUTLINE_PREPARE); fi
+                    fi
                     obj="variant_${primary}_MULTIROOT_${split}.o"
                 elif [[ $mode == ragged ]]; then
                     ragged=1
@@ -76,7 +94,7 @@ failed=0
 for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
 if ((failed)); then exit 1; fi
 for unit in plan op_api/flash_kda_cp op_api/aclnn_flash_kda_cp_fwd; do
-    "${CXX:-g++}" "${flags[@]}" -D_GLIBCXX_USE_CXX11_ABI=0 -ffp-contract=off -I"$sdk/include/aclnn" -I"$sdk/include" -I"$here" \
+    "${CXX:-g++}" "${flags[@]}" "${host_flags[@]}" -D_GLIBCXX_USE_CXX11_ABI=0 -ffp-contract=off -I"$sdk/include/aclnn" -I"$sdk/include" -I"$here" \
         -c "$here/$unit.cpp" -o "${unit##*/}.o"
 done
 bisheng -shared --cce-fatobj-link --npu-arch=dav-2201 launch.o "${objects[@]}" plan.o flash_kda_cp.o aclnn_flash_kda_cp_fwd.o \

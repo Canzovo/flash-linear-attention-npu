@@ -35,10 +35,12 @@ struct Plan {
         return route == FLASH_KDA_CP_SCAN && meta[2] == 1 && meta[8 + MultiRootLayout::Stripes] > 0;
     }
 
-    // Only the last piece in a contiguous scan can have a successor.
+    // Only the suffix can have a successor. Reverse traversal places it first.
     int OutgoingTokens() const
     {
         if (route != FLASH_KDA_CP_SCAN || !meta[2]) return 0;
+        const auto *first = meta + 3;
+        if (first[3] >= 0) return first[1] - first[0];
         const auto *last = meta + 3 + 5 * (meta[2] - 1);
         return last[3] < 0 ? 0 : last[1] - last[0];
     }

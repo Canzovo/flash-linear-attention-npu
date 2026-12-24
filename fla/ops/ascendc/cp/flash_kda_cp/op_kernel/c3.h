@@ -2543,6 +2543,18 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             return;
         }
     }
+#ifdef FLA_KDA_CP_MR_PIPE
+    int look = 0;
+    if constexpr (UseMultiRoot && !Helpers) {
+        // Bound by the spare bank and retain a nonempty, even residual batch.
+        if (view.segments==1 && n<=CACHE_TILES*BT && n%(2*BT)==0) {
+            const int units = n / (2 * BT);
+            int want = 1;
+            if (want > units / 2) want = units / 2;
+            look = want * 2 * BT;
+        }
+    }
+#endif
     auto& group = workers[worker];
     for (int h = worker; h < heads; h += groups) {
         const int ticket = (epoch - 1) * 128 + h + 1;
@@ -2588,6 +2600,9 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                 continue;
             }
             // Every participating leaf of the local tree contributes a summary.
+#ifdef FLA_KDA_CP_MR_PIPE
+            const int priorLook = h >= groups ? look : 0;
+#endif
             const bool summarize = seg.to >= 0 || (TreeGroups != 0 && seg.from >= 0);
             // Long segments cannot overlap heads. With a private tail, keep
             // both windows through Finish. Otherwise stream the summary
@@ -2665,8 +2680,13 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                             PreparePrefix<Gate, Primary>(group, helpers[worker / Fan], inputs,
                                                 worker % Fan, ticket, h, extent, suffix, h >= groups ? front : 0);
                         } else {
+#ifdef FLA_KDA_CP_MR_PIPE
+                            PrepareBatch<Gate>(group, inputs, h, seg.start + start + reused + priorLook, fresh - priorLook,
+                                               offset + (reused + priorLook) / BT, spare ? Bytes(group.cache.prepare) : nullptr
+#else
                             PrepareBatch<Gate>(group, inputs, h, seg.start + start + reused, fresh,
                                                offset + reused / BT, spare ? Bytes(group.cache.prepare) : nullptr
+#endif
 #ifdef FLA_CP_SCAN_VARIANT
                                                , nullptr, nullptr, tailBank
 #endif
@@ -2686,7 +2706,11 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                         } else {
 #ifdef FLA_CP_SCAN_VARIANT
                             if constexpr (UseMultiRoot) {
+#ifdef FLA_KDA_CP_MR_PIPE
+                                MultiRoot<Gate>(workers, worker, Bytes(seed.b), view, ticket, inputs, h, groups, look);
+#else
                                 MultiRoot(workers, worker, Bytes(seed.b), view, ticket);
+#endif
                             } else
 #endif
                             {
@@ -2696,7 +2720,11 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                     }
                     PrepareJoin join{suffix ? helpers + worker / Fan : nullptr,
                                      worker % Fan, ticket, (extent - suffix) / BT};
+#ifdef FLA_KDA_CP_MR_PIPE
+                    const int alternate = OVERLAP_SCAN && (h / groups) % 2 ? (front + priorLook) / BT : 0;
+#else
                     const int alternate = OVERLAP_SCAN && (h / groups) % 2 ? front / BT : 0;
+#endif
                     if (pass == 0) {
                         AdvanceSummary(group, seed, start, count, span, assisted ? &join : nullptr,
                                        stream ? count : alternate, tailBank);
@@ -2717,6 +2745,40 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
 #endif
                 }
             }
+#ifdef FLA_KDA_CP_MR_PIPE
+            // Drain each send exactly once, before reusing its slot.
+            if constexpr (UseMultiRoot) {
+                if ASCEND_IS_AIV {
+                    namespace M = MultiRootLayout;
+                    const auto* m = reinterpret_cast<const __gm__ int32_t*>(&view.parts[1]);
+                    const int k = worker % 8, lane = GetSubBlockIdx(), token = ticket - k;
+                    const int dst = (k + 1) % 8, nodes = m[M::Stripes], base = m[M::Rank] / 8 * 8;
+                    const int previous = m[M::Previous], first = m[M::First + k];
+                    auto* stripe = workers + worker - k;
+                    auto& g = stripe[k];
+                    auto& last = stripe[7];
+                    const bool active = m[M::Active] & (1 << k), carry = m[M::First] < 0;
+                    const bool publish = k == 7 ? carry : active;
+                    const bool send = m[M::Active] & (1 << (m[M::Rank] % 8));
+                    if (publish) {
+                        StateChannel credit(MrShift(stripe[dst], lane), STATE_BYTES / 2);
+                        LocalWait(credit.ack, token, g);
+                    }
+                    if ((k == 7 && !lane) || (k == 6 && lane)) {
+                        if (carry) {
+                            for (int d = 0; (1 << d) < nodes - 1; ++d) {
+                                if (m[M::Forward + d] && (!lane || base - (8 << d) > previous)) LocalWait(MrWire(MrSlot(stripe[d], 3)).ack, token, g);
+                            }
+                        }
+                    }
+                    if (k == 7) {
+                        // Only the first shift still uses both lanes of k7.
+                        if (active && (!lane || first < 0)) LocalWait(MrWire(MrSlot(last, 3)).ack, token, g);
+                    }
+                    if (send) LocalWait(MrWire(MrSlot(g, 0)).ack, token, g);
+                }
+            }
+#endif
         }
     }
 }
