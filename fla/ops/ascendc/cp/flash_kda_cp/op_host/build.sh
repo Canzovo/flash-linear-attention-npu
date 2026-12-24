@@ -22,6 +22,11 @@ compile_variant() {
     -I"$sdk/aarch64-linux/tikcpp/tikcfw/interface" -DFFTS_CONFIG=1 \
     -c "$@"
 }
+# Opt-in research build. No changes to plan selection or public ABI.
+case "${FLA_KDA_CP_MR_PIPE:-off}" in
+    off|on) ;;
+    *) echo 'FLA_KDA_CP_MR_PIPE expects off or on' >&2; exit 2 ;;
+esac
 objects=()
 pids=()
 for primary in 16 20 24; do
@@ -53,6 +58,11 @@ for primary in 16 20 24; do
                 opts=("${extra[@]}")
                 if [[ $mode == multi ]]; then
                     mr=1
+                    # Limit the experiment to helper lookahead and helper-free templates.
+                    if [[ ${FLA_KDA_CP_MR_PIPE:-off} == on && ( $split == Lookahead || $split == None ) ]]; then
+                        opts+=(-DFLA_KDA_CP_MR_PIPE)
+                        if (( primary == 24 )); then opts+=(-DFLA_CP_OUTLINE_PREPARE); fi
+                    fi
                     obj="variant_${primary}_MULTIROOT_${split}.o"
                 elif [[ $mode == ragged ]]; then
                     ragged=1
