@@ -13,7 +13,7 @@ using namespace FlashKdaCp::Host;
 namespace {
 using Decision = std::tuple<int, int, int, PrepPolicy, bool, bool>;
 
-Decision Check(int world, int heads, int tokens, bool packed, int groups)
+Decision Check(int world, int heads, int tokens, bool packed, int groups, int cutRank = 0)
 {
     std::vector<int32_t> pe(world), host(world);
     std::iota(pe.begin(), pe.end(), 0);
@@ -21,6 +21,7 @@ Decision Check(int world, int heads, int tokens, bool packed, int groups)
     const auto end = int64_t(world) * tokens;
     std::vector<int64_t> edges{0, end};
     if (packed) edges = {0, 1, tokens + 1, end};
+    if (cutRank) edges = {0, int64_t(tokens) * cutRank, end};
     FlashKdaCpShape shape{heads, tokens, static_cast<int32_t>(edges.size()), edges.data()};
     Decision first{};
     for (int rank = 0; rank < world; ++rank) {
@@ -66,5 +67,20 @@ int main()
         // Check coverage across the suite without prescribing the route of any one shape.
         const std::set<int> expected{groups - 8, groups - 6, groups - 4, groups};
         assert(selected == expected);
+
+        // Packed boundaries on rank edges still permit a multi-root scan.
+        // Exercise both short and long chains without requiring a specific
+        // decision for any individual workload.
+        bool recurrence = false, multiRoot = false;
+        for (int cut : {4, 5, 6, 7, 9, 10, 11, 12}) {
+            for (int heads : {32, 56, 80, 88, 104, 128}) {
+                for (int tokens : {1, 63, 128, 191, 255, 640, 1408, 4096, 10241}) {
+                    auto d = Check(16, heads, tokens, false, groups, cut);
+                    recurrence |= std::get<0>(d) != FLASH_KDA_CP_SCAN;
+                    multiRoot |= std::get<5>(d);
+                }
+            }
+        }
+        assert(recurrence && multiRoot);
     }
 }

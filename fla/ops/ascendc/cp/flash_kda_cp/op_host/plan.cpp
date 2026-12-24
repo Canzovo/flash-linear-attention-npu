@@ -187,7 +187,7 @@ void DirectPiece(Progress &r, Progress *prev, int length, const Wave &wave, int 
             ? (2 * rows * unit + Chunk - 1) / Chunk - Tiles(span % (2 * Chunk)) * unit : 0;
         const Work ready = r.end + (tail ? (Work(fan) * tail + 2 * (fan - 1)) * unit + fan * cost : 0);
         r.end += prefix * unit + (tail ? 0 : cost);
-        if (refine) r.end += UnpairedWork(span);
+        if (refine && route == FLASH_KDA_CP_DIRECT) r.end += UnpairedWork(span);
         if (pos == 0 && prev) {
             // A late incoming pair leaves the suffix producer running
             // independently. For a resident assisted pipeline, the two
@@ -202,9 +202,17 @@ void DirectPiece(Progress &r, Progress *prev, int length, const Wave &wave, int 
             prev->pending = false;
         }
         r.end = std::max(r.end + prefix * finish, ready) + tail * finish + lanes * W::State;
+        // A Columns team has two owners, each with two Vector lanes.
+        // Every lane checks both producer lanes for both heads at the join.
+        if (refine && columns && tail) {
+            constexpr int lanesPerTeam = 2 * 2;
+            r.end += lanesPerTeam * lanesPerTeam;
+        }
         // The short Finish falls back from LocalStep to Step. The FP32
         // product and BF16 residual each take one GM round trip.
-        if (refine && span % Chunk) r.end += 2 * (2 + 1) * W::D;
+        if (refine && route == FLASH_KDA_CP_DIRECT && span % Chunk) {
+            r.end += 2 * (2 + 1) * W::D;
+        }
         r.end += (repeats - 1) * (r.end - before);
         pos += repeats * span;
     }
@@ -485,6 +493,9 @@ bool Select(int Groups, const Partition &p, const FlashKdaCpShape &shape, const 
         PrepPolicy split;
     };
     Recurrence alternative{best, 0, 0, false, PrepPolicy::None};
+    Recurrence recurrence = alternative;
+    Work unassistedCost = best;
+    bool unassistedLocal = false;
     auto offer = [&](int route) {
         const bool scan = route == FLASH_KDA_CP_SCAN;
         const bool ragged = !p.aligned && (route == FLASH_KDA_CP_PAIRED || route == FLASH_KDA_CP_COLUMNS);
@@ -537,6 +548,10 @@ bool Select(int Groups, const Partition &p, const FlashKdaCpShape &shape, const 
                         }
                     }
                 }
+                if (route == FLASH_KDA_CP_COLUMNS && !aux) {
+                    unassistedCost = cost;
+                    unassistedLocal = local;
+                }
                 auto consider = [&](Work time, bool tree) {
                     if (time >= best) return;
                     best = time;
@@ -561,8 +576,26 @@ bool Select(int Groups, const Partition &p, const FlashKdaCpShape &shape, const 
         offer(FLASH_KDA_CP_DIRECT);
         offer(FLASH_KDA_CP_PAIRED);
         offer(FLASH_KDA_CP_COLUMNS);
+        recurrence = {best, out.route, out.primary, bool(out.localFirst), out.split};
     }
     offer(FLASH_KDA_CP_SCAN);
+    // C1 streams successive head waves along the chain. Multi-root C3
+    // must retire the stripe's readers before reusing its slots. Estimate
+    // this inter-wave dependency separately from the within-wave scan.
+    if (multi && recurrence.route) {
+        int levels = 0;
+        for (int step = 1; step < longest - 1; step *= 2) ++levels;
+        const int transitions = (heads - 1) / out.primary;
+        const Work exposed = std::max<Work>(0, Work(levels) * W::Compose - Work(blocks) * W::Update);
+        if (recurrence.cost < best + transitions * exposed) {
+            multi = false;
+            out.route = recurrence.route;
+            out.primary = recurrence.primary;
+            out.localFirst = recurrence.local;
+            out.split = recurrence.split;
+            out.ragged = !p.aligned && out.route != FLASH_KDA_CP_DIRECT;
+        }
+    }
     // Correct the intra-C1 comparison without changing the choice
     // between a recurrence and a scan. Reuse the best non-Direct plan.
     if (out.route == FLASH_KDA_CP_DIRECT && !p.aligned && alternative.route) {
@@ -577,6 +610,18 @@ bool Select(int Groups, const Partition &p, const FlashKdaCpShape &shape, const 
             out.localFirst = alternative.local;
             out.split = alternative.split;
             out.ragged = true;
+        }
+    }
+    // Balanced suffixes minimize producer load without pricing the join.
+    // Recheck the choice if they cost another wave. Pipeline already
+    // budgets the fill and overlaps the suffix with prefix consumption.
+    if (out.route == FLASH_KDA_CP_COLUMNS && out.split == PrepPolicy::Mixed &&
+        (heads - 1) / out.primary > (heads - 1) / Groups) {
+        const Work revised = Direct(Groups, p, heads, out.route, out.localFirst, out.primary,
+                                    out.split, true);
+        if (unassistedCost < revised) {
+            out.primary = Groups;
+            out.localFirst = unassistedLocal;
         }
     }
     if (out.primary == Groups) out.split = PrepPolicy::None;
