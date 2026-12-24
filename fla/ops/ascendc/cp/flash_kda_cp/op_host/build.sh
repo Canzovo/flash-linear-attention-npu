@@ -38,8 +38,6 @@ for assisted in 0 1; do
             if [[ $route == SCAN ]]; then opts+=(-DFLA_CP_SCAN_VARIANT); fi
             if [[ $mode == multi ]]; then
                 mr=1
-                # Share PrepareBatch between the current and next head.
-                if (( assisted == 0 )); then opts+=(-DFLA_CP_OUTLINE_PREPARE); fi
             elif [[ $mode == ragged ]]; then
                 ragged=1
                 opts+=(-DFLA_CP_RAGGED -DFLA_CP_OUTLINE_PREPARE)
