@@ -13,7 +13,6 @@
 namespace FlashKdaCp::Host {
 namespace {
 constexpr int Chunk = 64;
-constexpr int Groups = 24;
 constexpr int MainTiles = 128;
 constexpr int SpareTiles = 32;
 constexpr int DirectTiles = MainTiles + SpareTiles;
@@ -106,9 +105,9 @@ struct Wave {
     int first;
     int owners;
     PrepPolicy policy;
-
+    int Groups;
     int Helpers() const { return Groups - primary; }
-    int Fan() const { return Helpers() ? std::min(owners, primary / Helpers()) : 0; }
+    int Fan() const { return Helpers() ? std::min(owners, (primary + Helpers() - 1) / Helpers()) : 0; }
     PrepSplit Split(int length, PrepUse use, bool bank = false) const
     {
         return SplitPrepare(length, heads, primary, Helpers(), use, bank, Chunk, SpareTiles, policy);
@@ -171,7 +170,7 @@ void DirectPiece(Progress &r, Progress *prev, int length, const Wave &wave, int 
         const int paired = live <= l2Tiles ? 2 * pairStep : W::Pair;
         int finish = columns ? columnStep : pair ? paired : W::Direct;
         const int helpers = wave.Helpers();
-        const bool cyclic = pair || (columns && wave.primary == 20);
+        const bool cyclic = pair || (columns && wave.primary != 2 * helpers);
         const int fan = cyclic && helpers ? (wave.owners + helpers - 1) / helpers : wave.Fan();
         const int suffix = cyclic && helpers ?
             SplitPrepare(span, wave.heads, fan * helpers, helpers, use, false, Chunk, SpareTiles, wave.policy).tail :
@@ -211,7 +210,7 @@ void DirectPiece(Progress &r, Progress *prev, int length, const Wave &wave, int 
     }
 }
 
-Work Direct(const Partition &p, int heads, int route, bool localFirst, int primary, PrepPolicy policy,
+Work Direct(int Groups, const Partition &p, int heads, int route, bool localFirst, int primary, PrepPolicy policy,
             bool refine = false)
 {
     const int world = static_cast<int>(p.parts.size());
@@ -219,7 +218,7 @@ Work Direct(const Partition &p, int heads, int route, bool localFirst, int prima
     const int stride = perOwner * primary;
     std::vector<Progress> clocks(world);
     for (int h = 0; h < heads; h += stride) {
-        const Wave wave{primary, heads, h, std::min(stride, heads - h) / perOwner, policy};
+        const Wave wave{primary, heads, h, std::min(stride, heads - h) / perOwner, policy, Groups};
         int left = 0;
         for (int i = 0; i < world; ++i) {
             clocks[i].cursor = 0;
@@ -267,7 +266,7 @@ void Exchange(Times &end, Times &drain, int first, int last, int step, Work half
     }
 }
 
-Work Scan(const Partition &p, int heads, int tokens, int primary, PrepPolicy policy,
+Work Scan(int Groups, const Partition &p, int heads, int tokens, int primary, PrepPolicy policy,
           int summaryWork = W::Summary)
 {
     // All ranks share the same launch. Credit the optional tail bank only
@@ -281,7 +280,7 @@ Work Scan(const Partition &p, int heads, int tokens, int primary, PrepPolicy pol
     });
     Times end{};
     for (int h = 0; h < heads; h += primary) {
-        const Wave wave{primary, heads, h, std::min(primary, heads - h), policy};
+        const Wave wave{primary, heads, h, std::min(primary, heads - h), policy, Groups};
         for (const auto &chain : p.chains) {
             const int first = chain.first;
             const int last = chain.last;
@@ -343,10 +342,10 @@ Work Scan(const Partition &p, int heads, int tokens, int primary, PrepPolicy pol
 // every window. Collapse it to a uniform template when all non-exact
 // divisions require the same rounding. Inspect the global partition so
 // every rank chooses the same policy, including ranks without a suffix.
-PrepPolicy Rounding(const Partition &p, int route, int main)
+PrepPolicy Rounding(int Groups, const Partition &p, int route, int main)
 {
     if (main == Groups) return PrepPolicy::None;
-    const int fan = main / (Groups - main);
+    const int fan = (Groups - 1) / (Groups - main);
     const int width = DirectTiles * Chunk / (route == FLASH_KDA_CP_PAIRED ? 2 : 1);
     bool lower = false, upper = false;
     auto record = [&](int n) {
@@ -408,7 +407,7 @@ int StripeSpan(const FlashKdaCpTopology &t, const Partition &p)
 // A3 calibration: two compose intervals up to four stripes, then credit one
 // saved state transfer per stripe crossed at each further distance. Helpers and partial waves expose more of
 // the handoff. No rank-local timing or allocation enters the decision.
-Work StripeDelta(int longest, int heads, int primary, int blocks, bool partial)
+Work StripeDelta(int Groups, int longest, int heads, int primary, int blocks, bool partial)
 {
     int credit = 2 * W::Compose;
     for (int span = 4 * MultiRootLayout::Width; span < longest; span *= 2) {
@@ -458,7 +457,7 @@ Work ColumnChecks(const Partition &p, int heads, int primary)
     return lanes * ((lanes - 1) * windows + lanes * (windows - 1));
 }
 
-bool Select(const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTopology &t,
+bool Select(int Groups, const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTopology &t,
             bool singleHost, Plan &out)
 {
     const int heads = shape.heads;
@@ -489,20 +488,24 @@ bool Select(const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTo
     auto offer = [&](int route) {
         const bool scan = route == FLASH_KDA_CP_SCAN;
         const bool ragged = !p.aligned && (route == FLASH_KDA_CP_PAIRED || route == FLASH_KDA_CP_COLUMNS);
-        for (int main : {16, 20, 24}) {
+        // Two adjacent V halves must stay together. The arena has eight
+        // helper banks, each capable of serving at most five primary slots.
+        for (int main = Groups - 8; main <= Groups; main += 2) {
+            const int aux = Groups - main;
+            if (aux && main > 5 * aux) continue;
             if (!SupportsPrimary(route, heads, main)) continue;
             const int waves = (heads + main - 1) / main;
             for (auto policy : {PrepPolicy::Mixed, PrepPolicy::Pipeline, PrepPolicy::Shared, PrepPolicy::Lookahead}) {
                 if (main == Groups && policy != PrepPolicy::Mixed) continue;
-                if (policy == PrepPolicy::Shared && (ragged || main != 16 || route != FLASH_KDA_CP_COLUMNS)) continue;
+                if (policy == PrepPolicy::Shared && (ragged || main != 2 * aux || route != FLASH_KDA_CP_COLUMNS)) continue;
                 if (policy == PrepPolicy::Lookahead &&
-                    (!scan || main != 16 || heads % main || shape.tokens > MainTiles * Chunk)) continue;
+                    (!scan || main != 2 * aux || heads % main || shape.tokens > MainTiles * Chunk)) continue;
                 bool local = false;
                 Work cost;
                 if (scan) {
                     // Evaluate the serialized relay before choosing the split.
                     // Remove its common traffic to keep the same units as C1.
-                    cost = Scan(p, heads, shape.tokens, main, policy, resident ? W::ScanRelay : W::Summary);
+                    cost = Scan(Groups, p, heads, shape.tokens, main, policy, resident ? W::ScanRelay : W::Summary);
                     if (resident) {
                         cost -= waves * blocks * (W::ScanRelay - W::Summary);
                         if (main < Groups) {
@@ -513,9 +516,9 @@ bool Select(const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTo
                         }
                     }
                 } else {
-                    cost = Direct(p, heads, route, local, main, policy);
+                    cost = Direct(Groups, p, heads, route, local, main, policy);
                     if (reorder) {
-                        Work early = Direct(p, heads, route, true, main, policy);
+                        Work early = Direct(Groups, p, heads, route, true, main, policy);
                         if (route == FLASH_KDA_CP_DIRECT && early != std::numeric_limits<Work>::max()) {
                             early += localDrain;
                         }
@@ -549,7 +552,7 @@ bool Select(const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTo
                 }
                 consider(cost, false);
                 if (scan && longest && main % MultiRootLayout::Width == 0) {
-                    consider(cost + StripeDelta(longest, heads, main, blocks, partial), true);
+                    consider(cost + StripeDelta(Groups, longest, heads, main, blocks, partial), true);
                 }
             }
         }
@@ -563,7 +566,7 @@ bool Select(const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTo
     // Correct the intra-C1 comparison without changing the choice
     // between a recurrence and a scan. Reuse the best non-Direct plan.
     if (out.route == FLASH_KDA_CP_DIRECT && !p.aligned && alternative.route) {
-        Work revised = Direct(p, heads, out.route, out.localFirst, out.primary, out.split, true);
+        Work revised = Direct(Groups, p, heads, out.route, out.localFirst, out.primary, out.split, true);
         if (out.localFirst) revised += localDrain;
         if (alternative.route == FLASH_KDA_CP_COLUMNS) {
             alternative.cost += ColumnChecks(p, heads, alternative.primary);
@@ -581,8 +584,8 @@ bool Select(const Partition &p, const FlashKdaCpShape &shape, const FlashKdaCpTo
         // Rounding assumes constant fanout and uniform full windows.
         const bool variable = out.route == FLASH_KDA_CP_PAIRED &&
             (heads % (2 * out.primary) || shape.tokens > DirectTiles * Chunk / 2);
-        const bool partialColumns = out.route == FLASH_KDA_CP_COLUMNS && out.primary == 20 && heads % out.primary;
-        if (!variable && !partialColumns) out.split = Rounding(p, out.route, out.primary);
+        const bool partialColumns = out.route == FLASH_KDA_CP_COLUMNS && out.primary != 2 * (Groups - out.primary) && heads % out.primary;
+        if (!variable && !partialColumns) out.split = Rounding(Groups, p, out.route, out.primary);
     }
     return multi;
 }
@@ -623,13 +626,14 @@ bool ValidTopology(const FlashKdaCpTopology &t, bool &singleHost)
     return true;
 }
 
-bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &out)
+bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &out, int Groups)
 {
     bool singleHost;
     Partition p;
+    if (Groups != 24 && Groups != 20) return false;
     if (!ValidTopology(t, singleHost) || !PartitionSequences(t.world, shape, p)) return false;
     out = {};
-    const bool multi = Select(p, shape, t, singleHost, out);
+    const bool multi = Select(Groups, p, shape, t, singleHost, out);
     const int rank = t.rank;
     const auto &parts = p.parts[rank];
     auto *meta = out.meta;

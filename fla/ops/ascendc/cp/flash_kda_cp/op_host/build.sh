@@ -24,49 +24,32 @@ compile_variant() {
 }
 objects=()
 pids=()
-for primary in 16 20 24; do
-    splits=(Floor Ceil Mixed Pipeline)
-    if ((primary == 24)); then splits=(None); fi
+for assisted in 0 1; do
     for route in SCAN DIRECT PAIRED COLUMNS; do
-        policies=("${splits[@]}")
-        if ((primary == 16)) && [[ $route == COLUMNS ]]; then policies+=(Shared); fi
-        if ((primary == 16)) && [[ $route == SCAN ]]; then policies+=(Lookahead); fi
-        for split in "${policies[@]}"; do
-            obj="variant_${primary}_${route}_${split}.o"
-            extra=()
-            # Keep the direct and paired launch and outlined Prepare ABI unchanged.
-            if [[ $route == SCAN ]]; then extra+=(-DFLA_CP_SCAN_VARIANT); fi
-            if [[ $route == DIRECT && $split == Pipeline ]] || [[ $route == PAIRED && $primary == 24 ]]; then
-                extra+=(-DFLA_CP_OUTLINE_PREPARE)
+        modes=(normal)
+        if [[ $route == SCAN ]]; then modes+=(multi); fi
+        if [[ $route == PAIRED || $route == COLUMNS ]]; then modes+=(ragged); fi
+        for mode in "${modes[@]}"; do
+            obj="variant_${assisted}_${route}_${mode}.o"
+            mr=0
+            ragged=0
+            opts=()
+            if [[ $route != DIRECT ]]; then opts+=(-DFLA_CP_GROUP_POLL); fi
+            if [[ $route == SCAN ]]; then opts+=(-DFLA_CP_SCAN_VARIANT); fi
+            if [[ $mode == multi ]]; then
+                mr=1
+            elif [[ $mode == ragged ]]; then
+                ragged=1
+                opts+=(-DFLA_CP_RAGGED -DFLA_CP_OUTLINE_PREPARE)
+            elif [[ $route == PAIRED || $route == COLUMNS ]]; then
+                opts+=(-DFLA_CP_ALIGNED_PREPARE)
+                if [[ $route == PAIRED && $assisted == 0 ]]; then opts+=(-DFLA_CP_OUTLINE_PREPARE); fi
             fi
-            if [[ $route != DIRECT ]]; then
-                extra+=(-DFLA_CP_GROUP_POLL)
-            fi
-            modes=(normal)
-            if [[ $route == SCAN && $primary != 20 ]]; then modes+=(multi); fi
-            if [[ $route == PAIRED || $route == COLUMNS ]]; then
-                if [[ $split == Mixed || $split == Pipeline || $split == None ]]; then modes+=(ragged); fi
-            fi
-            for mode in "${modes[@]}"; do
-                mr=0
-                ragged=0
-                opts=("${extra[@]}")
-                if [[ $mode == multi ]]; then
-                    mr=1
-                    obj="variant_${primary}_MULTIROOT_${split}.o"
-                elif [[ $mode == ragged ]]; then
-                    ragged=1
-                    obj="variant_${primary}_${route}_${split}_tail.o"
-                    opts+=(-DFLA_CP_RAGGED -DFLA_CP_OUTLINE_PREPARE)
-                elif [[ $route == PAIRED || $route == COLUMNS ]]; then
-                    opts+=(-DFLA_CP_ALIGNED_PREPARE)
-                fi
-                compile_variant "${opts[@]}" -DFLASH_KDA_CP_PRIMARY="$primary" -DFLASH_KDA_CP_VARIANT="FLASH_KDA_CP_$route" \
-                    -DFLASH_KDA_CP_RAGGED="$ragged" -DFLASH_KDA_CP_SPLIT="$split" -DFLASH_KDA_CP_MULTI_ROOT="$mr" \
-                    "$here/launch_variant.cpp" -o "$obj" &
-                pids+=("$!")
-                objects+=("$obj")
-            done
+            compile_variant "${opts[@]}" -DFLASH_KDA_CP_ASSISTED="$assisted" -DFLASH_KDA_CP_VARIANT="FLASH_KDA_CP_$route" \
+                -DFLASH_KDA_CP_RAGGED="$ragged" -DFLASH_KDA_CP_MULTI_ROOT="$mr" \
+                "$here/launch_variant.cpp" -o "$obj" &
+            pids+=("$!")
+            objects+=("$obj")
         done
     done
 done

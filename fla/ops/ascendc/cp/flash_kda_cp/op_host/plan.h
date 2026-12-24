@@ -45,5 +45,5 @@ struct Plan {
 };
 
 bool ValidTopology(const FlashKdaCpTopology &topology, bool &singleHost);
-bool BuildPlan(const FlashKdaCpTopology &topology, const FlashKdaCpShape &shape, Plan &plan);
+bool BuildPlan(const FlashKdaCpTopology &topology, const FlashKdaCpShape &shape, Plan &plan, int groups = 24);
 } // namespace FlashKdaCp::Host

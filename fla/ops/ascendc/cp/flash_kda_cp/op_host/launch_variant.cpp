@@ -5,7 +5,7 @@
 #include "launch_variant.h"
 
 namespace FlashKdaCp {
-template void LaunchVariant<FLASH_KDA_CP_VARIANT, FLASH_KDA_CP_PRIMARY, PrepPolicy::FLASH_KDA_CP_SPLIT,
+template void LaunchVariant<FLASH_KDA_CP_VARIANT, FLASH_KDA_CP_ASSISTED,
                             FLASH_KDA_CP_MULTI_ROOT, FLASH_KDA_CP_RAGGED>(
     const ForwardArgs &);
 } // namespace FlashKdaCp

@@ -1900,19 +1900,15 @@ __host__ __aicore__ inline PrepSplit PlanPrepare(int len, int heads, int workers
                         TileCache<CACHE_TILES>::Capacity - CACHE_TILES, policy);
 }
 
-template<int Primary = TEST_GROUPS, int Aux = TEST_PREP_HELPERS, PrepPolicy Policy = PrepPolicy::Mixed>
-__aicore__ inline int LocalTail(int len, bool direct, int heads, PrepUse mode = PrepUse::Direct)
+__aicore__ inline int LocalTail(int len, bool direct, int heads, int Primary, int Aux, PrepPolicy Policy,
+                                PrepUse mode = PrepUse::Direct)
 {
 #ifdef FLA_CP_RAGGED
     if (len > (direct ? DIRECT_TOKENS : CACHE_TILES * BT)) return 0;
 #else
     if (len > (direct ? DIRECT_TOKENS : CACHE_TILES * BT) || len % (2 * BT)) return 0;
 #endif
-    if constexpr (Aux == 0) return 0;
-    if constexpr (Aux == 8 || Primary == 20) {
-        return PlanPrepare(len, heads, Primary, Aux, mode, false, Policy).tail;
-    }
-    return len / (8 * BT) * (2 * BT);
+    return Aux ? PlanPrepare(len, heads, Primary, Aux, mode, false, Policy).tail : 0;
 }
 
 template<int Slot, int Width = K>
@@ -2018,8 +2014,8 @@ __aicore__ inline void FinishPair(__gm__ ScanGroup& group, __gm__ ScanGroup& own
 #ifdef FLA_CP_COLUMNS
 // Each Prepare worker owns one head. Both consumers need both
 // producer lanes before reading the suffix of either head.
-template<bool Cyclic>
 struct ColumnJoin {
+    bool Cyclic;
     int headStep;
     __gm__ PrepHelper* helper;
     int slot;
@@ -2044,10 +2040,10 @@ struct ColumnJoin {
     }
 };
 
-template<uint32_t Gate, int Primary = TEST_GROUPS, PrepPolicy Policy = PrepPolicy::Mixed, bool Ragged = false>
+template<uint32_t Gate, bool assisted, bool Ragged = false>
 __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k,
                                           GM_ADDR v, GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog,
-                                          GM_ADDR output, GM_ADDR meta, int epoch)
+                                          GM_ADDR output, GM_ADDR meta, int epoch, int Primary, int Helpers, int splitMode)
 {
     util_set_ffts_config(ffts);
     const auto& view = *reinterpret_cast<__gm__ View*>(meta);
@@ -2068,12 +2064,11 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
     if ASCEND_IS_AIV {
         worker /= GetSubBlockNum();
     }
-    constexpr bool cyclic = Primary == 20;
-    constexpr bool assisted = Primary == TEST_GROUPS || cyclic;
-    constexpr int aux = cyclic ? ArenaGroups - Primary : TEST_PREP_HELPERS;
-    constexpr int stride = cyclic ? aux : 1;
-    constexpr int fan = cyclic ? Primary / aux : FANOUT;
-    static_assert(!cyclic || (aux % 2 == 0 && Primary % aux == 0 && fan <= HelperSlots));
+    const auto Policy = static_cast<PrepPolicy>(splitMode);
+    const int aux = assisted ? Helpers : 1;
+    const bool cyclic = assisted && Primary != 2 * aux;
+    const int stride = cyclic ? aux : 1;
+    const int fan = assisted ? (Primary + aux - 1) / aux : 1;
     const bool assist = assisted && worker >= Primary;
     // For an odd fan, distribute consecutive owners across helpers so
     // both halves of a team share the same slot but use adjacent helpers.
@@ -2098,7 +2093,7 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
                 live = part.stop - pos < window * BT ? part.stop - pos : window * BT;
                 const int producers = ((active + aux - 1) / aux) * aux;
                 const int tail = cyclic ? PlanPrepare(live, heads, producers, aux, PrepUse::Columns, false, Policy).tail :
-                                 assisted ? LocalTail<Primary, TEST_PREP_HELPERS, Policy>(live, true, heads, PrepUse::Columns) : 0;
+                                 assisted ? LocalTail(live, true, heads, Primary, aux, Policy, PrepUse::Columns) : 0;
                 const int front = live - tail;
                 if (assist) {
                     if (!tail) continue;
@@ -2164,7 +2159,7 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
                     }
                     auto dst = output + RowBytes(pos, heads, wave + team);
                     const bool last = pos + live == part.stop;
-                    ColumnJoin<cyclic> join{stepHeads, cyclic ? pool + (2 * team) % aux : &helper,
+                    ColumnJoin join{cyclic, stepHeads, cyclic ? pool + (2 * team) % aux : &helper,
                                             cyclic ? first / aux : (team * 2) % fan, sign * tag, front / BT};
                     const int tiles = Ragged ? (live + BT - 1) / BT : live / BT;
                     FinishPair<width, Ragged>(bank, owner, dst, heads, tiles, !last || part.to >= 0,
@@ -2187,8 +2182,8 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
 }
 #endif
 
-template<uint32_t Gate, int Fan>
-__aicore__ inline void PrepareSuffix(__gm__ ScanGroup* workers, __gm__ PrepHelper& helper,
+template<uint32_t Gate>
+__aicore__ inline void PrepareSuffix(int Fan, __gm__ ScanGroup* workers, __gm__ PrepHelper& helper,
                                      const Inputs& inputs, int base, int groups, int epoch,
                                      int heads, int suffix, int front, int extent)
 {
@@ -2256,8 +2251,8 @@ __aicore__ inline void PrepareSuffix(__gm__ ScanGroup* workers, __gm__ PrepHelpe
 // One local ready/done handshake per eligible segment. A peer cannot
 // advance twice without the other peer observing the intermediate sign.
 // The independent remote H channel always uses the positive head ticket.
-template<uint32_t Gate, int Primary, int Helpers, int Fan, PrepPolicy Policy = PrepPolicy::Mixed>
-__aicore__ inline void AssistParts(__gm__ ScanGroup* workers, __gm__ PrepHelper& helper,
+template<uint32_t Gate>
+__aicore__ inline void AssistParts(int Primary, int Helpers, int Fan, PrepPolicy Policy, __gm__ ScanGroup* workers, __gm__ PrepHelper& helper,
                                     const Inputs& inputs, int base, int groups, int epoch,
                                     const __gm__ View& view, const __gm__ int32_t* cuts)
 {
@@ -2270,7 +2265,7 @@ __aicore__ inline void AssistParts(__gm__ ScanGroup* workers, __gm__ PrepHelper&
             const int width = direct ? DIRECT_TOKENS : part.stop - part.start;
             for (int pos = part.start, len = 0; pos < part.stop; pos += len) {
                 len = part.stop - pos < width ? part.stop - pos : width;
-                const int suffix = LocalTail<Primary, Helpers, Policy>(len, direct, heads);
+                const int suffix = LocalTail(len, direct, heads, Primary, Helpers, Policy);
                 if (!suffix) {
                     continue;
                 }
@@ -2298,8 +2293,8 @@ __aicore__ inline void AssistParts(__gm__ ScanGroup* workers, __gm__ PrepHelper&
     }
 }
 
-template<uint32_t Gate, int Primary>
-__aicore__ inline void PreparePrefix(__gm__ ScanGroup& group, __gm__ PrepHelper& helper,
+template<uint32_t Gate>
+__aicore__ inline void PreparePrefix(int Primary, __gm__ ScanGroup& group, __gm__ PrepHelper& helper,
                                      const Inputs& inputs, int slot, int ticket, int h, int n, int suffix, int front,
                                      int start = 0)
 {
@@ -2334,11 +2329,11 @@ __aicore__ inline void PreparePrefix(__gm__ ScanGroup& group, __gm__ PrepHelper&
 #include "c3_multiroot.h"
 #endif
 
-template<uint32_t Gate, int TreeGroups = 0, bool Cut = false, int Helpers = 0, bool Pair = false,
-         int Primary = TEST_GROUPS, PrepPolicy Policy = PrepPolicy::Mixed, bool UseMultiRoot = false, bool Ragged = false>
+template<uint32_t Gate, int TreeGroups, bool Cut, bool Assisted, bool Pair,
+         bool UseMultiRoot = false, bool Ragged = false>
 __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q, GM_ADDR k,
                                    GM_ADDR v, GM_ADDR gate, GM_ADDR beta, GM_ADDR aLog, GM_ADDR output,
-                                   GM_ADDR meta, int epoch, int groups
+                                   GM_ADDR meta, int epoch, int groups, int Helpers, int splitMode
 #ifdef FLA_CP_SCAN_VARIANT
                                    , GM_ADDR extension
 #endif
@@ -2351,7 +2346,9 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
     if ASCEND_IS_AIV {
         worker /= GetSubBlockNum();
     }
-    constexpr int Fan = Helpers ? Primary / Helpers : 1;
+    const int Primary = groups;
+    const int Fan = Assisted ? (Primary + Helpers - 1) / Helpers : 1;
+    const auto Policy = static_cast<PrepPolicy>(splitMode);
     auto* workers = reinterpret_cast<__gm__ ScanGroup*>(arena);
     Inputs inputs{q, k, v, gate, beta, aLog, output, view.tokens, view.heads, view.qkGroup,
                      view.mode, view.scale, view.bound};
@@ -2362,7 +2359,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
     auto& seed = seeds[0];
     auto* helpers = reinterpret_cast<__gm__ PrepHelper*>(seeds + 1);
     if constexpr (Pair) {
-        static_assert(Cut && OVERLAP_SCAN && LOCAL_X && (!Helpers || Helpers * Fan == Primary));
+        static_assert(Cut && OVERLAP_SCAN && LOCAL_X);
         const auto cuts = reinterpret_cast<__gm__ int32_t*>(meta + sizeof(View));
         constexpr int width = DIRECT_TOKENS / 2;
         bool paired = groups == Primary;
@@ -2375,8 +2372,8 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             const bool assist = worker >= groups;
             // Keep a primary on the same helper and ticket slot across all
             // waves. Cyclic assignment spreads an incomplete wave evenly.
-            constexpr int lanes = Helpers > 0 ? Helpers : 1;
-            const bool spread = Helpers && heads % (2 * groups) != 0;
+            const int lanes = Assisted ? Helpers : 1;
+            const bool spread = Assisted && (heads % (2 * groups) != 0 || groups % lanes);
             const int stride = spread ? lanes : 1;
             const int index = assist ? worker - groups : (spread ? worker % lanes : worker / Fan);
             const int base = assist ? (spread ? index : index * Fan) : worker;
@@ -2400,7 +2397,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                         const int fan = (step + lanes - 1) / lanes;
                         const int tail = spread ? PlanPrepare(span, heads, fan * lanes, lanes, PrepUse::Pair,
                                                               false, Policy).tail :
-                                                  LocalTail<Primary, Helpers, Policy>(span, true, heads, PrepUse::Pair);
+                                                  LocalTail(span, true, heads, Primary, Helpers, Policy, PrepUse::Pair);
                         const int front = span - tail;
                         if (assist) {
                             if (!tail) continue;
@@ -2438,7 +2435,7 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                             const int ticket = (epoch - 1) * 128 + wave + 1;
                             const int slot = spread ? worker / lanes : worker % Fan;
                             if (tail) {
-                                PreparePrefix<Gate, Primary>(g, peer, inputs, slot, sign * ticket, wave, span, tail,
+                                PreparePrefix<Gate>(Primary, g, peer, inputs, slot, sign * ticket, wave, span, tail,
                                                     0, pos);
                             } else if constexpr (Ragged) {
                                 PrepareOwner<Gate, true>(g, inputs, wave, pos, span, 0, Bytes(g.cache.prepare), nullptr);
@@ -2482,17 +2479,16 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
     int suffix = 0, front = 0, extent = n;
     const bool splitParts = TEST_CUT_PARTS && Cut && groups == Primary &&
                             (view.segments > 1 || (DIRECT_TOKENS > CACHE_TILES * BT && n > CACHE_TILES * BT));
-    if constexpr (Helpers > 0) {
-        static_assert(Helpers * Fan == Primary);
+    if constexpr (Assisted) {
         if (groups == Primary && view.segments == 1 && view.parts[0].start == 0 &&
             view.parts[0].stop == n && n <= CACHE_TILES * BT && n % (2 * BT) == 0) {
-            suffix = Cut ? LocalTail<Primary, Helpers, Policy>(n, true, heads) : n / (2 * BT * 4) * (2 * BT);
+            suffix = Cut ? LocalTail(n, true, heads, Primary, Helpers, Policy) : n / (2 * BT * 4) * (2 * BT);
             if constexpr (OVERLAP_SCAN) {
                 front = Cut ? 0 : n * 3 / (2 * BT * 16) * (2 * BT);
             } else {
                 front = Cut ? 0 : n / (2 * BT * 8) * (2 * BT);
             }
-            if constexpr (!Cut && (Helpers == 8 || Primary == 20) && OVERLAP_SCAN) {
+            if constexpr (!Cut && OVERLAP_SCAN) {
                 const bool summary = TreeGroups || view.parts[0].to >= 0;
                 const auto split = PlanPrepare(n, heads, groups, Helpers,
                                                summary ? PrepUse::Summary : PrepUse::Entry, true, Policy);
@@ -2520,29 +2516,33 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             if (groups == Primary && view.segments == 1 && view.parts[0].start == 0 &&
                 view.parts[0].stop == n && n >= full) {
                 extent = full;
-                if constexpr ((Helpers == 8 || Primary == 20)) {
+                {
                     const bool summary = TreeGroups || view.parts[0].to >= 0;
                     suffix = PlanPrepare(extent, heads, groups, Helpers,
                                          summary ? PrepUse::Summary : PrepUse::Entry, false, Policy).tail;
-                } else {
-                    suffix = 48 * BT;
                 }
             }
         }
 #endif
         if (worker >= groups) {
+            // The inverse of floor(owner * Helpers / groups) gives a contiguous slot range.
+            const int lane = worker - groups;
+            const int start = (lane * groups + Helpers - 1) / Helpers;
+            const int count = ((lane + 1) * groups + Helpers - 1) / Helpers - start;
             if (splitParts) {
                 const int index = worker - groups;
-                AssistParts<Gate, Primary, Helpers, Fan, Policy>(workers, helpers[index], inputs, index * Fan, groups, epoch, view,
+                AssistParts<Gate>(Primary, Helpers, count, Policy, workers, helpers[index], inputs, start, groups, epoch, view,
                                   reinterpret_cast<__gm__ int32_t*>(meta + sizeof(View)));
             } else if (suffix) {
                 const int index = worker - groups;
-                PrepareSuffix<Gate, Fan>(workers, helpers[index], inputs, index * Fan, groups,
+                PrepareSuffix<Gate>(count, workers, helpers[index], inputs, start, groups,
                                     epoch, heads, suffix, front, extent);
             }
             return;
         }
     }
+    const int helperId = Assisted ? worker * Helpers / groups : 0;
+    const int localSlot = Assisted ? worker - (helperId * groups + Helpers - 1) / Helpers : 0;
     auto& group = workers[worker];
     for (int h = worker; h < heads; h += groups) {
         const int ticket = (epoch - 1) * 128 + h + 1;
@@ -2558,12 +2558,12 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                 const int width = direct ? DIRECT_TOKENS : len;
                 for (int pos = seg.start, span = 0; pos < seg.stop; pos += span) {
                     span = seg.stop - pos < width ? seg.stop - pos : width;
-                    const int tail = splitParts ? LocalTail<Primary, Helpers, Policy>(span, direct, heads) : suffix;
+                    const int tail = splitParts ? LocalTail(span, direct, heads, Primary, Helpers, Policy) : suffix;
                     const int stamp = sign * ticket;
-                    PrepareJoin join{tail ? helpers + worker / Fan : nullptr,
-                                     worker % Fan, stamp, (span - tail) / BT};
+                    PrepareJoin join{tail ? helpers + helperId : nullptr,
+                                     localSlot, stamp, (span - tail) / BT};
                     if (tail) {
-                        PreparePrefix<Gate, Primary>(group, helpers[worker / Fan], inputs, worker % Fan, stamp,
+                        PreparePrefix<Gate>(Primary, group, helpers[helperId], inputs, localSlot, stamp,
                                             h, span, tail, h >= groups ? front : 0, pos);
                         sign = -sign;
                     }
@@ -2576,11 +2576,11 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                                  pos != seg.start, pos + span < seg.stop);
                 }
 #else
-                PrepareJoin join{suffix ? helpers + worker / Fan : nullptr,
-                                 worker % Fan, ticket, (n - suffix) / BT};
+                PrepareJoin join{suffix ? helpers + helperId : nullptr,
+                                 localSlot, ticket, (n - suffix) / BT};
                 if (suffix) {
-                    PreparePrefix<Gate, Primary>(group, helpers[worker / Fan], inputs,
-                                        worker % Fan, ticket, h, n, suffix, 0);
+                    PreparePrefix<Gate>(Primary, group, helpers[helperId], inputs,
+                                        localSlot, ticket, h, n, suffix, 0);
                 }
                 RunCut<Gate>(group, seed, inputs, seg, h, heads, output, ticket, cuts[i],
                              suffix ? &join : nullptr);
@@ -2662,8 +2662,8 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
 #endif
                     if (pass == 0 || !summarize || (!retained && len > capacity && (spare == 0 || (start && fresh)))) {
                         if (assisted) {
-                            PreparePrefix<Gate, Primary>(group, helpers[worker / Fan], inputs,
-                                                worker % Fan, ticket, h, extent, suffix, h >= groups ? front : 0);
+                            PreparePrefix<Gate>(Primary, group, helpers[helperId], inputs,
+                                                localSlot, ticket, h, extent, suffix, h >= groups ? front : 0);
                         } else {
                             PrepareBatch<Gate>(group, inputs, h, seg.start + start + reused, fresh,
                                                offset + reused / BT, spare ? Bytes(group.cache.prepare) : nullptr
@@ -2694,8 +2694,8 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                             }
                         }
                     }
-                    PrepareJoin join{suffix ? helpers + worker / Fan : nullptr,
-                                     worker % Fan, ticket, (extent - suffix) / BT};
+                    PrepareJoin join{suffix ? helpers + helperId : nullptr,
+                                     localSlot, ticket, (extent - suffix) / BT};
                     const int alternate = OVERLAP_SCAN && (h / groups) % 2 ? front / BT : 0;
                     if (pass == 0) {
                         AdvanceSummary(group, seed, start, count, span, assisted ? &join : nullptr,
