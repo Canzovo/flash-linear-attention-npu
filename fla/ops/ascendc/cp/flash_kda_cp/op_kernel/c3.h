@@ -202,7 +202,8 @@ __aicore__ inline __gm__ int32_t* SessionFailure(__gm__ ScanGroup& group)
 }
 
 __aicore__ inline void Exchange(GM_ADDR slot, GM_ADDR src, GM_ADDR dst, int left, int right,
-                                int ticket, __gm__ int32_t* error, __gm__ int32_t* poison, int controlOffset = STATE_BYTES / 2, int bytes = STATE_BYTES / 2)
+                                int ticket, __gm__ int32_t* error, __gm__ int32_t* poison, int controlOffset = STATE_BYTES / 2, int bytes = STATE_BYTES / 2,
+                                bool defer = false)
 {
     StateChannel link(slot, controlOffset);
     if (right >= 0) {
@@ -216,7 +217,7 @@ __aicore__ inline void Exchange(GM_ADDR slot, GM_ADDR src, GM_ADDR dst, int left
             aclshmemx_signal_op(error, 3, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
         }
     }
-    if (right >= 0 && !link.Wait(link.ack, ticket, poison)) {
+    if (!defer && right >= 0 && !link.Wait(link.ack, ticket, poison)) {
         aclshmemx_signal_op(error, 4, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
     }
 }
@@ -309,15 +310,49 @@ __aicore__ inline void MergeLevel(__gm__ ScanGroup& group, __gm__ Summary& incom
     }
 }
 
-__aicore__ inline void Shift(__gm__ ScanGroup& group, GM_ADDR zero, int previous, int next, int ticket)
+__aicore__ inline void Shift(__gm__ ScanGroup& group, GM_ADDR zero, int previous, int next, int ticket,
+                             bool defer = false)
 {
     if ASCEND_IS_AIV {
         const int lane = GetSubBlockIdx();
         int offset = lane * STATE_BYTES / 2;
         Exchange(Channels(group).shift[lane], Bytes(group.right.b) + offset, Bytes(group.left.b) + offset,
-                 previous, next, ticket, group.error[lane], SessionFailure(group));
+                 previous, next, ticket, group.error[lane], SessionFailure(group),
+                 STATE_BYTES / 2, STATE_BYTES / 2, defer);
         if (previous < 0) {
             CopyHalf(Bytes(group.left.b) + offset, zero + offset);
+        }
+    }
+}
+
+#ifdef FLA_CP_SCAN_VARIANT
+constexpr bool PipelineScan = true;
+#else
+constexpr bool PipelineScan = false;
+#endif
+
+// Finish reads the private entry. Never recycle an outgoing slot
+// until the destination has copied or consumed it, including on exit.
+__aicore__ inline void RetirePrefix(__gm__ ScanGroup& group, const __gm__ Links& links,
+                                    Segment seg, int ticket)
+{
+    // No other distance or shift uses this slot. Require every consumer
+    // to finish before the next head can issue a put to the same distance.
+    if ASCEND_IS_AIV {
+        const int lane = GetSubBlockIdx();
+        if (PipelineScan && seg.to >= 0) {
+            StateChannel state(Channels(group).shift[lane], STATE_BYTES / 2);
+            if (!state.Wait(state.ack, ticket, SessionFailure(group))) {
+                aclshmemx_signal_op(group.error[lane], 4, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
+            }
+        }
+        for (int d = 0; d < LEVELS; ++d) {
+            if (links.right[d] >= 0 && (!PipelineScan || links.left[d] >= 0 || lane == 0)) {
+                StateChannel channel(Bytes(Channels(group).slots[d]), sizeof(Summary) + lane * 2 * LINE_BYTES);
+                if (!channel.Wait(channel.ack, ticket, SessionFailure(group))) {
+                    aclshmemx_signal_op(group.error[lane], 4, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
+                }
+            }
         }
     }
 }
@@ -334,19 +369,25 @@ __aicore__ inline void MatrixPrefix(__gm__ ScanGroup& group, GM_ADDR zero, const
         if (left < 0 && right < 0) {
             continue;
         }
+        // Before round d, a prefix covering the chain origin has no
+        // remaining consumer of A. Sender offset < 2^d is equivalent to
+        // receiver offset < 2^(d+1). Lane zero owns that entire B message.
+        const bool sendState = PipelineScan && left < 0;
+        const bool readState = PipelineScan && (d + 1 == LEVELS || links.left[d + 1] < 0);
         auto slot = Bytes(Channels(group).slots[d]);
         auto& incoming = *reinterpret_cast<__gm__ Summary*>(slot);
         const int lane = GetSubBlockIdx();
         StateChannel channel(slot, sizeof(Summary) + lane * 2 * LINE_BYTES);
-        // Each lane sends one full FP32 matrix. Both must publish their
-        // final store before lane zero reads the other half of B.
+        // Join both final stores before lane zero reads the other half of B.
         if (right >= 0) {
             if ASCEND_IS_AIV {
                 CrossCoreSetFlag<2, PIPE_MTE3>(6);
                 CrossCoreWaitFlag<2, PIPE_MTE2>(7);
-                const int off = lane * STATE_BYTES;
-                aclshmem_putmem_signal(slot + off, Bytes(&group.right) + off, STATE_BYTES,
-                                       channel.ready, ticket, ACLSHMEM_SIGNAL_SET, right);
+                if (!sendState || lane == 0) {
+                    const int off = lane * STATE_BYTES;
+                    aclshmem_putmem_signal(slot + off, Bytes(&group.right) + off, STATE_BYTES,
+                                           channel.ready, ticket, ACLSHMEM_SIGNAL_SET, right);
+                }
             }
             if ASCEND_IS_AIC {
                 CrossCoreWaitFlag<2, PIPE_MTE2>(6);
@@ -354,33 +395,26 @@ __aicore__ inline void MatrixPrefix(__gm__ ScanGroup& group, GM_ADDR zero, const
             }
         }
         if ASCEND_IS_AIV {
-            if (left >= 0 && !channel.Wait(channel.ready, ticket, SessionFailure(group))) {
+            if (left >= 0 && (!readState || lane == 0) &&
+                !channel.Wait(channel.ready, ticket, SessionFailure(group))) {
                 aclshmemx_signal_op(group.error[lane], 3, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
             }
         }
         if (left >= 0) {
             // Combine joins both AIVs before the first GM read and waits
             // for the last Fixpipe before either lane acknowledges the slot.
-            Combine<false>(group, group.right, incoming);
+            if (readState) {
+                Combine<true, true>(group, group.right, incoming);
+            } else {
+                Combine<false>(group, group.right, incoming);
+            }
             if ASCEND_IS_AIV {
-                channel.Release(left, ticket);
+                if (!readState || lane == 0) channel.Release(left, ticket);
             }
         }
     }
-    Shift(group, zero, seg.from, seg.to, ticket);
-    // No other distance or shift uses this slot. Require every consumer
-    // to finish before the next head can issue a put to the same distance.
-    if ASCEND_IS_AIV {
-        const int lane = GetSubBlockIdx();
-        for (int d = 0; d < LEVELS; ++d) {
-            if (links.right[d] >= 0) {
-                StateChannel channel(Bytes(Channels(group).slots[d]), sizeof(Summary) + lane * 2 * LINE_BYTES);
-                if (!channel.Wait(channel.ack, ticket, SessionFailure(group))) {
-                    aclshmemx_signal_op(group.error[lane], 4, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
-                }
-            }
-        }
-    }
+    Shift(group, zero, seg.from, seg.to, ticket, PipelineScan);
+    if constexpr (!PipelineScan) RetirePrefix(group, links, seg, ticket);
 }
 
 __aicore__ inline void Prefix(__gm__ ScanGroup& group, GM_ADDR zero, const __gm__ Links& links, Segment seg, int ticket)
@@ -2724,6 +2758,9 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                            front && h + groups < heads ? &next : nullptr);
 #endif
                 }
+            }
+            if constexpr (PipelineScan && !UseMultiRoot && !Cut && !TreeGroups && PREFETCH_SCAN) {
+                RetirePrefix(group, links[i], seg, ticket);
             }
 #ifdef FLA_CP_SESSION
             // Drain each send exactly once, before reusing its slot.
