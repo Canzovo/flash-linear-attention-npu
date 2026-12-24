@@ -35,6 +35,9 @@ struct Plan {
         return route == FLASH_KDA_CP_SCAN && meta[2] == 1 && meta[8 + MultiRootLayout::Stripes] > 0;
     }
 
+    // Upper bound on the private cache request, independent of actual allocation.
+    int CacheTokens(int groups) const;
+
     // Only the suffix can have a successor. Reverse traversal places it first.
     int OutgoingTokens() const
     {

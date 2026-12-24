@@ -46,6 +46,28 @@ Decision Check(int world, int heads, int tokens, bool packed, int groups, int cu
 
 int main()
 {
+    {
+        Host::Plan plan{};
+        plan.route = FLASH_KDA_CP_SCAN;
+        plan.meta[2] = 2;
+        plan.primary = 24;
+        // Outgoing piece first, then last. The terminal piece is private.
+        for (int order : {0, 1}) {
+            auto* out = plan.meta + 3 + 5 * order;
+            auto* end = plan.meta + 3 + 5 * (1 - order);
+            end[3] = -1;
+            out[0] = 17;
+            out[3] = 1;
+            for (int n : {8193, 10240, 16385, 32768, 32769, 38913, 49153}) {
+                out[1] = out[0] + n;
+                assert(plan.OutgoingTokens() == n);
+                assert(plan.CacheTokens(24) == (n > 32768 ? 32768 : n));
+                plan.primary = 16;
+                assert(plan.CacheTokens(24) == n);
+                plan.primary = 24;
+            }
+        }
+    }
     const int32_t ids[] = {0, 1}, hosts[] = {0, 0};
     const int64_t edges[] = {0, 256};
     FlashKdaCpTopology topology{2, 0, ids, hosts};

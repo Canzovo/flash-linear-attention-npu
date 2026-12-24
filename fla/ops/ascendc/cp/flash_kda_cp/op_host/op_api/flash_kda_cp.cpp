@@ -176,7 +176,7 @@ int FlashKdaCpPrepare(const FlashKdaCpShape *shape, FlashKdaCpInfo *info)
     if (!same) {
         uint64_t sizes[8]{};
         int rc = kda_reserve_mix(plan.primary, plan.route, shape->heads, shape->tokens, plan.longest,
-                                 plan.meta[2] == 1, plan.OutgoingTokens(), sizes, plan.split);
+                                 plan.meta[2] == 1, plan.CacheTokens(session.groups), sizes, plan.split);
         if (rc) return rc;
         session.plan = plan;
         session.dirty = true;

@@ -133,6 +133,10 @@ __aicore__ inline int MainTiles(const __gm__ ScanCache& s)
 __aicore__ inline int CacheIndex(const __gm__ ScanCache& s, int tile, int alternate, int offset = 0)
 {
     if constexpr (OVERLAP_SCAN) {
+#if defined(FLA_CP_SCAN_VARIANT) && !FLASH_KDA_CP_ASSISTED && !FLASH_KDA_CP_MULTI_ROOT
+        // A negative alternate locates a complete rotating summary window.
+        if (alternate < 0) return tile - alternate;
+#endif
         return tile < alternate ? MainTiles(s) + tile : tile + offset;
     }
     return tile + offset;
@@ -2582,6 +2586,17 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             look = 2 * BT;
         }
     }
+    // The last complete stripe has retired all its heads and credits
+    // before it helps. The other stripes keep their original owners.
+    const int residue = heads % groups;
+    constexpr int donors = MultiRootLayout::Width;
+    // Each idle stripe receives at most two whole-head suffix requests.
+    const int fanTail = residue ? residue / donors : 1;
+    // A donor serializes fanTail requests. Its last suffix can overlap
+    // the owner's summary. Allow half a request for this overlap and
+    // round down to keep the two vector lanes balanced.
+    const int helpTail = UseMultiRoot && !Assisted && look && residue && heads > groups ?
+                         ((n - look) * 2 / ((fanTail * 2 + 1) * 2 * BT)) * (2 * BT) : 0;
     const int helperId = Assisted ? worker * Helpers / groups : 0;
     const int localSlot = Assisted ? worker - (helperId * groups + Helpers - 1) / Helpers : 0;
     auto& group = workers[worker];
@@ -2630,14 +2645,24 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
             }
             // Every participating leaf of the local tree contributes a summary.
             const int priorLook = h >= groups ? look : 0;
+            if constexpr (UseMultiRoot && !Assisted) {
+                if (helpTail && h >= heads - residue) {
+                    suffix = helpTail;
+                }
+            }
+            const int tailLane = UseMultiRoot && !Assisted && suffix ? worker / fanTail : helperId;
+            const int tailSlot = UseMultiRoot && !Assisted && suffix ? worker % fanTail : localSlot;
             const bool summarize = seg.to >= 0 || (TreeGroups != 0 && seg.from >= 0);
             // Long segments cannot overlap heads. With a private tail, keep
             // both windows through Finish. Otherwise stream the summary
             // through the spare bank and replay evicted tiles as before.
 #ifdef FLA_CP_SCAN_VARIANT
-            const bool retained = summarize && extension && len > DIRECT_TOKENS;
+            const bool paged = !Assisted && !UseMultiRoot && summarize && extension &&
+                               len > ScanTail::MaxBanks * CACHE_TILES * BT;
+            const bool retained = summarize && extension && len > DIRECT_TOKENS && !paged;
             auto* bank = reinterpret_cast<__gm__ ScanCache*>(extension);
 #else
+            constexpr bool paged = false;
             constexpr bool retained = false;
             __gm__ ScanCache* bank = nullptr;
 #endif
@@ -2660,9 +2685,19 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                 keep = evicted < space ? evicted : space;
             }
 #endif
+            // Keep the prefix in the permanent bank, retain another full slab
+            // in the optional tier, and rotate two spare slots at the end.
+            // On replay only [0,fixed) can be overwritten. Both final slots
+            // stay live through their Finish, even for a short last tile.
+            constexpr int reserve = spare ? 2 * spare : 1;
+            constexpr int fixed = DIRECT_TOKENS - reserve;
+            constexpr int slab = ScanTail::MaxBanks * CACHE_TILES * BT - DIRECT_TOKENS;
+            constexpr int resume = fixed + slab;
+            const int lastWindow = (len - resume - 1) / (spare ? spare : 1);
+            const int evictEnd = resume + (lastWindow > 1 ? lastWindow - 1 : 0) * spare;
             for (int pass = summarize ? 0 : 1; pass <= 1; ++pass) {
                 for (int start = 0, span = 0; start < len; start += span) {
-                    auto* tailBank = retained && start ? bank + worker : nullptr;
+                    auto* tailBank = (retained && start) || (paged && start == fixed) ? bank + worker : nullptr;
                     const bool stream = !retained && spare != 0 && pass == 0 && start != 0;
 #ifdef FLA_CP_OVERLAP_SCAN
                     // Signal the helper once. A segment filling both banks
@@ -2675,6 +2710,17 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                     const int limit = capacity;
 #endif
                     span = len - start < limit ? len - start : limit;
+                    if (paged) {
+                        if (!start) {
+                            span = fixed;
+                        } else if (start == fixed) {
+                            span = slab;
+                        } else if (pass && start < evictEnd) {
+                            span = evictEnd - start < fixed ? evictEnd - start : fixed;
+                        } else {
+                            span = len - start < spare ? len - start : spare;
+                        }
+                    }
                     const int count = (span + BT - 1) / BT;
                     // Prepare never reads H. A terminal rank without a summary
                     // still prepares its own first batch before receiving H.
@@ -2702,10 +2748,29 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
 #else
                     constexpr int reused = 0;
 #endif
-                    if (pass == 0 || !summarize || (!retained && len > capacity && (spare == 0 || (start && fresh)))) {
+                    bool prepare = pass == 0 || !summarize ||
+                                   (!retained && len > capacity && (spare == 0 || (start && fresh)));
+                    if (paged) {
+                        const bool middle = start >= resume && start < evictEnd;
+                        prepare = !pass || middle;
+                        fresh = span;
+                        offset = start >= resume && (!pass || !middle) ? (fixed + (start - resume) % reserve) / BT : 0;
+                    }
+                    if (prepare) {
                         if (assisted) {
-                            PreparePrefix<Gate>(Primary, group, helpers[helperId], inputs,
-                                                localSlot, ticket, h, extent, suffix, h >= groups ? front : 0);
+                            if constexpr (UseMultiRoot && !Assisted) {
+                                // Fence the prior Finish before the donor can write to this cache.
+                                if ASCEND_IS_AIC { CrossCoreSetFlag<2, PIPE_FIX>(7); }
+                                if ASCEND_IS_AIV {
+                                    CrossCoreWaitFlag<2, PIPE_MTE3>(7);
+                                    LocalSignal(helpers[tailLane].ready[tailSlot][GetSubBlockIdx()], ticket);
+                                }
+                                PrepareBatch<Gate>(group, inputs, h, priorLook, n - suffix - priorLook,
+                                                   priorLook / BT, Bytes(group.cache.prepare));
+                            } else {
+                                PreparePrefix<Gate>(Primary, group, helpers[helperId], inputs,
+                                                    localSlot, ticket, h, extent, suffix, h >= groups ? front : 0);
+                            }
                         } else {
                             PrepareBatch<Gate>(group, inputs, h, seg.start + start + reused + priorLook, fresh - priorLook,
                                                offset + (reused + priorLook) / BT, spare ? Bytes(group.cache.prepare) : nullptr
@@ -2736,12 +2801,13 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                             }
                         }
                     }
-                    PrepareJoin join{suffix ? helpers + helperId : nullptr,
-                                     localSlot, ticket, (extent - suffix) / BT};
+                    PrepareJoin join{suffix ? helpers + tailLane : nullptr,
+                                     tailSlot, ticket, (extent - suffix) / BT};
                     const int alternate = OVERLAP_SCAN && (h / groups) % 2 ? (front + priorLook) / BT : 0;
                     if (pass == 0) {
                         AdvanceSummary(group, seed, start, count, span, assisted ? &join : nullptr,
-                                       stream ? count : alternate, tailBank);
+                                       paged ? (start >= resume ? -offset : 0) : (stream ? count : alternate),
+                                       tailBank);
                         continue;
                     }
                     if (!summarize && assisted) {
@@ -2796,6 +2862,31 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
                 }
             }
 #endif
+        }
+    }
+    if constexpr (UseMultiRoot && !Assisted) {
+        if (helpTail && worker >= residue && worker < residue + donors) {
+            const int lane = worker - residue;
+            for (int slot = 0; slot < fanTail; ++slot) {
+                const int id = lane * fanTail + slot;
+                // Wait for the owner's prior Finish before writing its
+                // disjoint suffix. Reuse the session's helper scratch only
+                // after the preceding PrepareBatch has returned.
+                const int h = heads - residue + id;
+                const int ticket = (epoch - 1) * 128 + h + 1;
+                auto& receiver = workers[id];
+                auto& helper = helpers[lane];
+                if ASCEND_IS_AIV {
+                    LocalWait(helper.ready[slot][GetSubBlockIdx()], ticket, receiver);
+                    CrossCoreSetFlag<2, PIPE_MTE3>(0);
+                }
+                if ASCEND_IS_AIC { CrossCoreWaitFlag<2, PIPE_MTE2>(0); }
+                PrepareBatch<Gate>(receiver, inputs, h, n - helpTail, helpTail,
+                                   (n - helpTail) / BT, Bytes(helper.prepare));
+                if ASCEND_IS_AIV {
+                    LocalSignal(helper.done[slot][GetSubBlockIdx()], ticket);
+                }
+            }
         }
     }
 }

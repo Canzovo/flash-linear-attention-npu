@@ -274,8 +274,12 @@ void Exchange(Times &end, Times &drain, int first, int last, int step, Work half
     }
 }
 
+// Cost the initial team conservatively. When ordering independent
+// sequences on that fixed DB team, the last reader can overlap Finish.
+enum class ScanOrder { Estimate, Forward, Reverse };
+
 Work Scan(int Groups, const Partition &p, int heads, int tokens, int primary, PrepPolicy policy,
-          int summaryWork = W::Summary, bool reverse = false)
+          int summaryWork = W::Summary, ScanOrder order = ScanOrder::Estimate)
 {
     // All ranks share the same launch. Credit the optional tail bank only
     // on long chains of whole-rank pieces. Short chains and fragmented
@@ -290,7 +294,7 @@ Work Scan(int Groups, const Partition &p, int heads, int tokens, int primary, Pr
     for (int h = 0; h < heads; h += primary) {
         const Wave wave{primary, heads, h, std::min(primary, heads - h), policy, Groups};
         for (size_t j = 0; j < p.chains.size(); ++j) {
-            const auto &chain = p.chains[reverse ? p.chains.size() - 1 - j : j];
+            const auto &chain = p.chains[order == ScanOrder::Reverse ? p.chains.size() - 1 - j : j];
             const int first = chain.first;
             const int last = chain.last;
             Times drain{};
@@ -340,7 +344,11 @@ Work Scan(int Groups, const Partition &p, int heads, int tokens, int primary, Pr
             }
             Exchange(end, drain, first, last, 1, W::State / 2, 0);
             for (int i = first; i <= last; ++i) {
-                end[i] = std::max(end[i], drain[i]) + Work(Tiles(count(i))) * W::Direct + W::State;
+                const Work finish = Work(Tiles(count(i))) * W::Direct;
+                // RetirePrefix follows Finish, so only late credits extend
+                // the owner's critical path on an established scan team.
+                end[i] = (order == ScanOrder::Estimate ? std::max(end[i], drain[i]) + finish :
+                          std::max(end[i] + finish, drain[i])) + W::State;
             }
         }
     }
@@ -657,6 +665,17 @@ void PlanMultiRoot(const FlashKdaCpTopology &t, const Partition &p, Plan &out)
 }
 } // namespace
 
+int Plan::CacheTokens(int groups) const
+{
+    const int length = OutgoingTokens();
+    // Only a plain full team has two free rolling slots. The existing
+    // allocator still owns the limit, fallback and lifetime of both tiers.
+    if (primary == groups && !UsesMultiRoot()) {
+        return std::min(length, ScanTail::MaxBanks * MainTiles * Chunk);
+    }
+    return length;
+}
+
 bool ValidTopology(const FlashKdaCpTopology &t, bool &singleHost)
 {
     if (t.world < 2 || t.world > MaxRanks || t.rank < 0 || t.rank >= t.world ||
@@ -690,10 +709,10 @@ bool BuildPlan(const FlashKdaCpTopology &t, const FlashKdaCpShape &shape, Plan &
         })) {
         // Use the complete partition on every rank. Retain the original
         // order when the forecasts differ by at most one state transfer.
-        const auto cost = [&](bool backwards) {
-            return Scan(Groups, p, shape.heads, shape.tokens, out.primary, out.split, W::Summary, backwards);
+        const auto cost = [&](ScanOrder order) {
+            return Scan(Groups, p, shape.heads, shape.tokens, out.primary, out.split, W::Summary, order);
         };
-        reverse = cost(true) + W::State < cost(false);
+        reverse = cost(ScanOrder::Reverse) + W::State < cost(ScanOrder::Forward);
     }
     const int rank = t.rank;
     const auto &parts = p.parts[rank];

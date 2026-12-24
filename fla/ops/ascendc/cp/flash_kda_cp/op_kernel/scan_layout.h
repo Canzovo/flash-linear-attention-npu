@@ -25,11 +25,12 @@ constexpr bool EligibleWorld(int world)
 } // namespace MultiRootLayout
 
 namespace ScanTail {
+constexpr int MaxBanks = 4;
 // Additional tiles for the private, replay-free second window.
 constexpr int ExtraTiles(int length, int block, int resident, int main)
 {
-    if (length <= resident * block || length > 4 * main * block) return 0;
-    return (length <= 2 * main * block ? 2 : 4) * main - resident;
+    if (length <= resident * block || length > MaxBanks * main * block) return 0;
+    return (length <= 2 * main * block ? 2 : MaxBanks) * main - resident;
 }
 } // namespace ScanTail
 } // namespace FlashKdaCp
