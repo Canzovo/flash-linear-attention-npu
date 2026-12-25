@@ -1660,7 +1660,7 @@ void PrepareBatch(__gm__ ScanGroup& group, const Inputs& src, int h, int pos, in
         }
         a.aqk += offset * BT * BT * sizeof(bfloat16_t);
     }
-    // Keep the adaptive inverse shared by all input transforms.
+    // Keep the FP32 inverse shared by all input transforms.
     a.tiling.normMode = src.mode & 1;
     a.tiling.betaMode = (src.mode & 2) != 0;
     a.tiling.gateMode = (src.mode & 4) ? (src.bound < 0 ? 2 : 1) : 0;

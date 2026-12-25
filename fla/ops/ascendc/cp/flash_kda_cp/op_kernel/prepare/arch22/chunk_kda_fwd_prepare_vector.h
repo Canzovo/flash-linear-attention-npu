@@ -538,11 +538,10 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
         Cast(rhs,values,RoundMode::CAST_RINT,count);VBarrier();
         Write(a_.workspace+base_+RhsV,0,rhs,8192,false);
     }
-    __aicore__ inline void LeafInverse16() {
+    __aicore__ inline void LeafInverse16(uint32_t slot) {
         if(w_.rows>16) {
-            // P is ready before the inverse. Its private upper-G buffer is
-            // disjoint from every forward-solve read/write and stays live
-            // until the original final MTE3 drain.
+            // Pack the off-diagonal FP32 blocks before solving the leaves.
+            // They do not alias the leaf inputs or the forward-solve scratch.
             auto cross=g_[4096];
             const uint32_t count=w_.rows>32?2048:1024;
             Duplicate(cross,0.0F,count);VBarrier();
@@ -557,6 +556,9 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             }
             VBarrier();Write(a_.workspace+base_+CrossFp32,0,cross,count,false);
         }
+        // Release both Aqk and the cross blocks. The leaf solve reuses v_.
+        CrossCoreSetFlag<0x2,PIPE_MTE3>(CrossReadyBase+slot);
+        DrainStores();
         // Logical inverse[row,column,leaf], physical row pitch72float.
         // A diagonal contains four adjacent ones. Even/odd rows are two
         // disjoint stride19-block streams, avoiding a seed expansion.
@@ -603,81 +605,6 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             Write(a_.akk,Out(a_.tiling,w_,w_.head[lane_],a_.tiling.valueHeadNum,64),v_,w_.rows*64,false);
         DrainStores();
     }
-    __aicore__ inline void LeafInverse32() {
-        Read(v_,a_.workspace+base_+Eye,0,1,4096,1,false);Mte2ToV();
-        // Two independent 32x32 FP32 matrices, packed as 64 rows x32 columns.
-        auto inverse=work_;
-        UnaryRepeatParams pack{1,1,4,4};
-        Cast(inverse,v_,RoundMode::CAST_NONE,32,32,pack);
-        Cast(inverse[1024],v_[32*64+32],RoundMode::CAST_NONE,32,32,pack);VBarrier();
-        auto indices=small_[InverseGatherIndexSmall].template ReinterpretCast<int32_t>();
-        auto batchIndices=work_[2048].template ReinterpretCast<int32_t>();
-        auto gathered=work_[4096],rowCopies=small_[1536];
-        uint32_t steps=w_.rows<32?w_.rows-1:31;
-        // Q/K are retired; only their GM Lower copy is needed by Cube.
-        // Reserve a bounded alias across their combined 64KiB UB region.
-        DrainStores();
-        auto coefficients=ub_.template GetWithOffset<float>((UbG-UbQ)/4,UbQ);
-        if(steps) {
-            for(uint32_t k=0;k<steps;++k)
-                Adds(batchIndices[k*64],indices,static_cast<int32_t>(k*4),64);
-            VBarrier();
-            Gather(gathered,g_,batchIndices.template ReinterpretCast<uint32_t>(),0,64*steps);
-            VBarrier();
-            Brcb(coefficients,gathered,static_cast<uint8_t>(8*steps),{1,8});VBarrier();
-        }
-        for(uint32_t k=0;k<steps;++k) {
-            auto current=coefficients[k*512];
-            UnaryRepeatParams rows{1,1,4,128};
-            Adds(rowCopies,inverse[k*32],0.0F,32,2,rows);VBarrier();
-            BinaryRepeatParams update{1,1,0,4,0,1};
-            const uint32_t first=k+1,remaining=31-k;
-            MulAddDst(inverse[first*32],rowCopies,current[first*8],32,remaining,update);
-            if(w_.rows>32)MulAddDst(inverse[1024+first*32],rowCopies[32],current[256+first*8],32,remaining,update);
-            VBarrier();
-        }
-        // v_ still holds the immutable zero off-diagonal/identity padding.
-        Cast(v_,inverse,RoundMode::CAST_RINT,32,32,pack);
-        Cast(v_[32*64+32],inverse[1024],RoundMode::CAST_RINT,32,32,pack);VBarrier();
-        Write(a_.workspace+base_+Payload,0,v_,4096,false);
-        if(a_.tiling.outputMode!=0)
-            Write(a_.akk,Out(a_.tiling,w_,w_.head[lane_],a_.tiling.valueHeadNum,64),v_,w_.rows*64,false);
-        DrainStores();
-    }
-    __aicore__ inline void LeafInverse64() {
-        Read(v_,a_.workspace+base_+Eye,0,1,4096,1,false);Mte2ToV();
-        // Keep the local solve in FP32; only the completed inverse is relayed.
-        // Work: inverse[0,4096), gather indices[4096,5120), values[5120,6144).
-        auto inverse=work_;
-        Cast(inverse,v_,RoundMode::CAST_NONE,4096);VBarrier();
-        auto indices=small_[InverseGatherIndexSmall].template ReinterpretCast<int32_t>();
-        auto batchIndices=work_[4096].template ReinterpretCast<int32_t>();
-        auto gathered=work_[5120],rowCopy=small_[1536];
-        DrainStores(); // Retire Lower/Q/K stores before the Q alias is overwritten.
-        auto coefficients=ub_.template GetWithOffset<float>((UbK-UbQ)/4,UbQ);
-        const uint32_t steps=w_.rows-1;
-        for(uint32_t begin=0;begin<steps;begin+=16) {
-            const uint32_t count=steps-begin<16?steps-begin:16;
-            for(uint32_t k=0;k<count;++k)
-                Adds(batchIndices[k*64],indices,static_cast<int32_t>((begin+k)*4),64);
-            VBarrier();
-            Gather(gathered,g_,batchIndices.template ReinterpretCast<uint32_t>(),0,64*count);
-            VBarrier();
-            Brcb(coefficients,gathered,static_cast<uint8_t>(8*count),{1,8});VBarrier();
-            for(uint32_t step=0;step<count;++step) {
-                const uint32_t k=begin+step,first=k+1;
-                Adds(rowCopy,inverse[k*64],0.0F,64);VBarrier();
-                BinaryRepeatParams update{1,1,0,8,0,1};
-                MulAddDst(inverse[first*64],rowCopy,coefficients[step*512+first*8],
-                          64,63-k,update);VBarrier();
-            }
-        }
-        Cast(v_,inverse,RoundMode::CAST_RINT,4096);VBarrier();
-        Write(a_.workspace+base_+Payload,0,v_,4096,false);
-        if(a_.tiling.outputMode!=0)
-            Write(a_.akk,Out(a_.tiling,w_,w_.head[lane_],a_.tiling.valueHeadNum,64),v_,w_.rows*64,false);
-        DrainStores();
-    }
     __aicore__ inline void KeepTriangle(LocalTensor<float> values,LocalTensor<uint8_t> mask,uint32_t count) {
         if ASCEND_IS_AIV {
             // Same Arch22 mode1 instruction as Select(...,0), with a shared
@@ -693,11 +620,8 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
     __aicore__ inline void LowerAndAqk(uint32_t slot) {
         uint32_t bands=(w_.rows+15)/16;
         Mte2ToV();DrainStores(); // kg uses v_, which becomes the Aqk buffer below.
-        if constexpr(Norm==0 || Gate==0)Duplicate(q_,bfloat16_t(0),4096);
         Duplicate(v_,bfloat16_t(0),8192);
-        if constexpr(Norm==0 || Gate==0)Duplicate(g_,0.0F,4096);
-        else if(bands<4)Duplicate(g_[bands*1024],0.0F,4096-bands*1024);
-        if constexpr(Norm!=0 && Gate!=0)Duplicate(small_,0.0F,64);
+        if(bands<4)Duplicate(g_[bands*1024],0.0F,4096-bands*1024);
         VBarrier();
         // Four independent 16-row bands replace the scalar row/beta dispatch.
         if constexpr(!SignedBeta) {Muls(small_[256],beta_,-1.0F,64);VBarrier();}
@@ -715,80 +639,13 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             KeepTriangle(qtmp,triangle_[320+16*band*(band+1)],16*n);
             KeepTriangle(ptmp,triangle_[16*band*(band+1)],16*n);VBarrier();
             Cast(v_[begin*64],qtmp,RoundMode::CAST_RINT,n,16,cast);
-            if constexpr(Norm!=0 && Gate!=0) {
-                auto magnitudes=work_[12288+pack/2];
-                Abs(magnitudes,ptmp,16*n);
-            }
             UnaryRepeatParams keep{1,1,8,static_cast<uint8_t>(n/8)};
-            if constexpr(Norm!=0 && Gate!=0) {
-                Adds(g_.template ReinterpretCast<int32_t>()[begin*64],
-                     ptmp.template ReinterpretCast<int32_t>(),int32_t(0),n,16,keep);
-            } else {
-                Adds(g_[begin*64],ptmp,0.0F,n,16,keep);
-                Cast(q_[begin*64],ptmp,RoundMode::CAST_RINT,n,16,cast);
-            }
+            Adds(g_.template ReinterpretCast<int32_t>()[begin*64],
+                 ptmp.template ReinterpretCast<int32_t>(),int32_t(0),n,16,keep);
             VBarrier();
         }
-        if constexpr(Norm!=0 && Gate!=0) {
-            WholeReduceMax(small_,work_[12288],64,2*bands*(bands+1),1,1,8,
-                           ReduceOrder::ORDER_ONLY_VALUE);
-            // Aqk is stored asynchronously. Its V->MTE3 dependency does
-            // not order the next Vector reduction reading small_.
-            PipeBarrier<PIPE_V>();
-        }
-        // Packed masks were initialized once. The selected FP32 zeros cast
-        // to the same +0 BF16 bits as the former per-row Duplicate operations.
-        // Adaptive classification reads only Small/Work. Its existing
-        // choice-store drain also retires Aqk before a risky Eye read.
-        if constexpr(Norm!=0 && Gate!=0)
-            Write(a_.aqk,Out(a_.tiling,w_,w_.head[lane_],a_.tiling.valueHeadNum,64),v_,w_.rows*64,false);
-        else Write(a_.aqk,Out(a_.tiling,w_,w_.head[lane_],a_.tiling.valueHeadNum,64),v_,w_.rows*64);
-        if constexpr(Gate==0) {
-            Write(a_.workspace+base_+Lower,0,q_,4096,false);LeafInverse64();
-        }
-        else if constexpr(Norm!=0) {
-            WholeReduceMax(small_[64],small_,64,1,1,1,8,ReduceOrder::ORDER_ONLY_VALUE);VBarrier();VToS();
-            const float magnitude=small_.GetValue(64);
-            bool fallback=magnitude>FastInverseMaxCoefficient && magnitude<=MaxFiniteFp32;
-            if(fallback) {
-                // Preserve the existing special-value evaluation order. Max
-                // alone may overlook a NaN mixed with finite large entries.
-                // A sum of nonnegative finite magnitudes cannot become NaN;
-                // overflow to +Inf still keeps the finite-input FP32 fallback.
-                Duplicate(small_[128],0.0F,64);VBarrier();
-                WholeReduceSum(small_[128],work_[12288],64,2*bands*(bands+1),1,1,8);VBarrier();
-                WholeReduceSum(small_[192],small_[128],64,1,1,1,8);VBarrier();VToS();
-                const float sum=small_.GetValue(192);
-                fallback=sum==sum;
-            }
-            if(!fallback) {
-                Duplicate(q_,bfloat16_t(0),4096);VBarrier();
-                for(uint32_t band=0;band<bands;++band) {
-                    uint32_t n=16*(band+1),begin=band*16;
-                    UnaryRepeatParams cast{1,1,4,8};
-                    Cast(q_[begin*64],g_[begin*64],RoundMode::CAST_RINT,n,16,cast);
-                }
-                VBarrier();
-                Write(a_.workspace+base_+Lower,0,q_,4096,false);
-            }
-            if(!fallback && a_.tiling.outputMode!=0) {
-                // Fast Save reuses v_ before the shared choice drain.
-                DrainStores();
-                Duplicate(v_,bfloat16_t(0),4096);VBarrier();
-                Write(a_.akk,Out(a_.tiling,w_,w_.head[lane_],a_.tiling.valueHeadNum,64),v_,w_.rows*64,false);
-            }
-            small_.SetValue(64,fallback?1.0F:0.0F);SToV();
-            Write(a_.workspace+base_+InverseChoice,0,small_[64],1,false);
-            DrainStores();
-            // Fast Cube work can overlap the other AIV's FP32 solve. All
-            // public fast-path zeroing must retire before Cube writes Akk.
-            CrossCoreSetFlag<0x2,PIPE_MTE3>(LowerChoiceReadyBase+slot);
-            if(fallback)LeafInverse16();
-        }
-        else {
-            Write(a_.workspace+base_+Lower,0,q_,4096,false);LeafInverse32();
-        }
-
+        Write(a_.aqk,Out(a_.tiling,w_,w_.head[lane_],a_.tiling.valueHeadNum,64),v_,w_.rows*64,false);
+        LeafInverse16(slot);
     }
     __aicore__ inline void TriangleOnce() {
         // 4 band-packed masks: 32+64+96+128 bytes per strict/inclusive set.
@@ -807,7 +664,7 @@ template<uint32_t Norm,uint32_t Gate,class GateT,class BetaT, bool OnePhysicalHe
             }
         }
         SToV();
-        if constexpr(Norm!=0 && Gate!=0) {
+        {
             auto offsets=triangle_[InverseStepMask].template ReinterpretCast<int32_t>();
             for(uint32_t k=0;k<15;++k)Duplicate(offsets[k*8],static_cast<int32_t>(k*4),8);
             VBarrier();
@@ -880,13 +737,10 @@ public:
 #endif
             {
                 auto offsets=small_[InverseGatherIndexSmall].template ReinterpretCast<uint32_t>();
-                if constexpr(Norm!=0 && Gate!=0) {
-                    for(uint32_t i=0;i<128;++i) {
-                        const uint32_t row=i/8,leaf=i%4;
-                        offsets.SetValue(i,((leaf*16+row)*64+leaf*16)*4);
-                    }
-                } else for(uint32_t row=0;row<64;++row)
-                    offsets.SetValue(row,(row*64+(Gate==0?0:(row/32)*32))*4);
+                for(uint32_t i=0;i<128;++i) {
+                    const uint32_t row=i/8,leaf=i%4;
+                    offsets.SetValue(i,((leaf*16+row)*64+leaf*16)*4);
+                }
                 SToV();
             }
             if(a_.tiling.inputSequenceMajor) { // Sequence-major beta tile indices only.
@@ -942,8 +796,7 @@ public:
                 LowerAndAqk(slot);
             } else {
                 CrossCoreWaitFlag<0x2,PIPE_MTE2>(2+slot);
-                if constexpr(Norm!=0 && Gate!=0)
-                    CrossCoreSetFlag<0x2,PIPE_MTE3>(LowerChoiceReadyBase+slot);
+                CrossCoreSetFlag<0x2,PIPE_MTE3>(CrossReadyBase+slot);
             }
             PublishCache(Gm<uint8_t>(a_.workspace+base_));
             CrossCoreSetFlag<0x2,PIPE_MTE3>(4+slot);

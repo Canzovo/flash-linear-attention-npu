@@ -94,7 +94,7 @@ __aicore__ inline void Mte2ToV(){SetFlag<HardEvent::MTE2_V>(EVENT_ID0);WaitFlag<
 __aicore__ inline void VToS(){SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);}
 __aicore__ inline void SToV(){SetFlag<HardEvent::S_V>(EVENT_ID0);WaitFlag<HardEvent::S_V>(EVENT_ID0);}
 template<class T> __aicore__ inline void PublishCache(GlobalTensor<T> g) {
-    // Work payload/raw/Lower/Eye/RHS are transferred exclusively by DMA/FIX.
+    // Work payload/raw/Eye/RHS are transferred exclusively by DMA/FIX.
     // No scalar load/store touches these regions. Producer PIPE_MTE3/PIPE_FIX
     // ready flags and consumer PIPE_MTE2 waits are the release/acquire protocol;
     // scalar D-cache writeback/invalidation cannot make these DMA regions safer.
