@@ -1782,53 +1782,41 @@ __aicore__ inline void CutTransfer(__gm__ ScanGroup& group, GM_ADDR zero, Segmen
         CopyState(receive ? state : local, receive ? local : state, bytes);
     } else {
 #ifdef FLA_CP_FAMILY
+#ifdef FLA_CP_SESSION
+        // A contiguous session has one direction. Direct and Columns use
+        // the first half of the same payload and the same two control lines.
+        auto channel = Bytes(Channels(group).cutChannel[lane]);
+        constexpr int control = STATE_BYTES;
+#else
         auto channel = Channels(group).cutChannel[seg.part ? 1 : 0][lane];
+        constexpr int control = STATE_BYTES / 2;
+#endif
 #else
         auto channel = seg.part ? Channels(group).slots[0][lane][0] : Channels(group).shift[lane];
+        constexpr int control = STATE_BYTES / 2;
 #endif
         Exchange(channel, state, state, receive ? peer : -1, receive ? -1 : peer,
-                 ticket, group.error[lane], SessionFailure(group), STATE_BYTES / 2, bytes);
+                 ticket, group.error[lane], SessionFailure(group), control, bytes);
     }
 }
 
-// In a contiguous session Paired only accepts part 0 and a zero cut.
-// The other slot can carry head two without touching either control line.
-// FinishPair publishes both states together. Keep a single ticket per lane
-// until the receiver has copied BOTH payloads out of symmetric memory.
-__aicore__ inline void PairTransfer(__gm__ ScanGroup& group, GM_ADDR zero, Segment seg,
-                                    int ticket, int step, bool receive)
+// Contiguous sessions have one predecessor and at most one successor
+// per rank. Both half-heads share a single payload, ticket and credit.
+// Each lane occupies two consecutive half channels, including controls.
+__aicore__ inline void SendPair(__gm__ ScanGroup& group, GM_ADDR zero, Segment seg, int ticket, int step)
 {
 #if defined(FLA_CP_SESSION) && defined(FLA_CP_FAMILY)
-    const int peer = receive ? seg.from : seg.to;
-    if (peer >= 0 && peer != aclshmem_my_pe()) {
-        constexpr int bytes = STATE_BYTES / 2;
-        const int lane = GetSubBlockIdx();
-        auto first = Bytes(group.right.b) + lane * bytes;
-        auto second = Bytes(group.left.b) + lane * bytes;
-        auto extra = Channels(group).cutChannel[1][lane];
-        StateChannel link(Channels(group).cutChannel[0][lane], bytes);
-        auto poison = SessionFailure(group);
-        if (receive) {
-            if (link.Wait(link.ready, ticket, poison)) {
-                CopyState(first, link.data, bytes);
-                CopyState(second, extra, bytes);
-                link.Release(peer, ticket);
-            } else {
-                aclshmemx_signal_op(group.error[lane], 3, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
-            }
-        } else {
-            aclshmem_putmem_nbi(extra, second, bytes, peer);
-            aclshmem_quiet();
-            link.Send(first, bytes, peer, ticket);
-            if (!link.Wait(link.ack, ticket, poison)) {
-                aclshmemx_signal_op(group.error[lane], 4, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
-            }
-        }
-        return;
-    }
+    static_assert(STATE_BYTES + 2 * LINE_BYTES <= 2 * LANE_BYTES);
+    const int lane = GetSubBlockIdx();
+    if (seg.to < 0) return;
+    auto state = lane ? Bytes(group.left.a) : Bytes(group.left.b);
+    auto channel = Bytes(Channels(group).cutChannel[lane]);
+    Exchange(channel, state, state, -1, seg.to, ticket, group.error[lane],
+             SessionFailure(group), STATE_BYTES, STATE_BYTES);
+#else
+    CutTransfer(group, zero, seg, ticket, false, true);
+    CutTransfer(group, zero, seg, ticket + step, false);
 #endif
-    CutTransfer(group, zero, seg, ticket, receive, true);
-    CutTransfer(group, zero, seg, ticket + step, receive);
 }
 
 // A zero cut never replays the prefix. Its batches can therefore use
@@ -1987,10 +1975,33 @@ __aicore__ inline void AdvanceOne(TPipe& pipe, __gm__ ScanGroup& group, LocalTen
     Fence<HardEvent::MTE3_V>(pipe);
 }
 
+// Paired states are read exactly once by their owning vector lane.
+// An empty entry means the preceding window left a private carry.
+struct PairEntry {
+    GM_ADDR src = nullptr;
+    int peer = -1;
+    int ticket = 0;
+};
+
+#if defined(FLA_CP_SESSION) && defined(FLA_CP_FAMILY)
+__aicore__ inline PairEntry AcquireEntry(__gm__ ScanGroup& group, GM_ADDR zero, Segment part, int ticket)
+{
+    if (part.from < 0) return {zero, -1, 0};
+    const int lane = GetSubBlockIdx();
+    StateChannel link(Bytes(Channels(group).cutChannel[lane]), STATE_BYTES);
+    if (link.Wait(link.ready, ticket, SessionFailure(group))) {
+        return {link.data, part.from, ticket};
+    }
+    aclshmemx_signal_op(group.error[lane], 3, ACLSHMEM_SIGNAL_SET, aclshmem_my_pe());
+    return {zero, -1, 0};
+}
+#endif
+
 template<int Width = K, bool Ragged = false, class Join = PrepareJoin>
 __aicore__ inline void FinishPair(__gm__ ScanGroup& group, __gm__ ScanGroup& owner, GM_ADDR output, int heads,
                                  int tiles, bool carry, int gap, const Join* join, GM_ADDR eye = nullptr,
-                                 int column = 0, __gm__ ScanGroup* other = nullptr, int pairStep = TEST_GROUPS, int lastRows = BT)
+                                 int column = 0, __gm__ ScanGroup* other = nullptr, int pairStep = TEST_GROUPS,
+                                 int lastRows = BT, PairEntry entry = {})
 {
     TPipe pipe;
     auto& cache = group.cache;
@@ -2018,16 +2029,31 @@ __aicore__ inline void FinishPair(__gm__ ScanGroup& group, __gm__ ScanGroup& own
         LocalTensor<float> b(TPosition::VECCALC, 32768, (K / 2 * Width));
         LocalTensor<bfloat16_t> tmp0(TPosition::VECCALC, 65536, (K / 2 * Width));
         LocalTensor<bfloat16_t> tmp1(TPosition::VECCALC, 81920, (K / 2 * Width));
-        // A Columns lane owns two half-width heads. Keep them contiguous
-        // in the existing full-width state so one ticket covers both.
         constexpr bool columns = Width != K;
         constexpr int half = (K / 2) * Width;
         static_assert(!columns || Width * 2 == K);
+#if defined(FLA_CP_SESSION) && defined(FLA_CP_FAMILY)
+        // right.a remains dedicated to the second contraction's delta.
+        auto pair = lane ? Bytes(owner.left.a) : Bytes(owner.left.b);
+        auto payload = columns ? Bytes(owner.right.b) + (2 * row) * sizeof(float) : pair;
+        auto h0 = Gm<float>(payload);
+        auto h1 = h0[half];
+        auto src = Gm<float>(entry.src ? entry.src : payload);
+        DataCopy(a, src, half);
+        DataCopy(b, src[half], half);
+        if (entry.peer >= 0) {
+            // The MTE2 reads must retire before the scalar credit store.
+            // The following update consumes the private UB copies only.
+            Fence<HardEvent::MTE2_S>(pipe);
+            StateChannel(Bytes(Channels(owner).cutChannel[lane]), STATE_BYTES).Release(entry.peer, entry.ticket);
+        }
+#else
         auto h0 = Gm<float>(Bytes(owner.right.b))[columns ? 2 * row : row];
         auto h1 = columns ? Gm<float>(Bytes(owner.right.b))[2 * row + half]
                           : Gm<float>(Bytes(owner.left.b))[row];
-        DataCopy(a, h0, (K / 2 * Width));
-        DataCopy(b, h1, (K / 2 * Width));
+        DataCopy(a, h0, half);
+        DataCopy(b, h1, half);
+#endif
         Fence<HardEvent::MTE2_V>(pipe);
         PutShadow<0, Width>(pipe, state, a, tmp0, row);
         for (int t = 0; t < tiles; ++t) {
@@ -2164,6 +2190,7 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
                     const int stamp = seq%2 ? -epoch : epoch;
                     auto& bank = groups[2*team];
                     auto& query = groups[2*team+1];
+                    PairEntry entry;
                     auto words = reinterpret_cast<__gm__ int32_t*>(bank.cutPadding);
                     constexpr int step = LINE_BYTES/sizeof(int32_t);
                     int line = 2*side;
@@ -2184,7 +2211,11 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
                     if ASCEND_IS_AIV {
                         LocalSignal(words+line*step,stamp);
                         if (pos == part.start) {
+#if defined(FLA_CP_SESSION) && defined(FLA_CP_FAMILY)
+                            entry = AcquireEntry(owner, Bytes(seed->b), part, tag);
+#else
                             CutTransfer(owner, Bytes(seed->b), part, tag, true, true);
+#endif
                         }
                         for (int l = 0; l < 4; ++l) {
                             // The publishing lane has already finished its own Prepare.
@@ -2201,7 +2232,8 @@ __global__ __mix__(1, 2) void KdaCpColumns(uint64_t ffts, GM_ADDR arena, GM_ADDR
                                             cyclic ? first / aux : (team * 2) % fan, sign * tag, front / BT};
                     const int tiles = Ragged ? (live + BT - 1) / BT : live / BT;
                     FinishPair<width, Ragged>(bank, owner, dst, heads, tiles, !last || part.to >= 0,
-                                      0, tail ? &join : nullptr, eye, side * width, &query, stepHeads, live - (tiles - 1) * BT);
+                                      0, tail ? &join : nullptr, eye, side * width, &query, stepHeads,
+                                      live - (tiles - 1) * BT, entry);
                     if ASCEND_IS_AIC {
                         CrossCoreSetFlag<2, PIPE_FIX>(7);
                     }
@@ -2398,121 +2430,120 @@ __global__ __mix__(1, 2) void KdaCpScan(uint64_t ffts, GM_ADDR arena, GM_ADDR q,
     auto* helpers = reinterpret_cast<__gm__ PrepHelper*>(seeds + 1);
     if constexpr (Pair) {
         static_assert(Cut && OVERLAP_SCAN && LOCAL_X);
-        const auto cuts = reinterpret_cast<__gm__ int32_t*>(meta + sizeof(View));
+        // BuildPlan supplies complete contiguous pieces and zero cuts.
+        // Ragged is selected for the entire partition before launch.
         constexpr int width = DIRECT_TOKENS / 2;
-        bool paired = groups == Primary;
-        for (int i = 0; i < view.segments; ++i) {
-            const auto& v = view.parts[i];
-            paired = paired && !v.part && !cuts[i] &&
-                     (Ragged || (v.stop - v.start) % (2 * BT) == 0);
-        }
-        if (paired) {
-            const bool assist = worker >= groups;
-            // Keep a primary on the same helper and ticket slot across all
-            // waves. Cyclic assignment spreads an incomplete wave evenly.
-            const int lanes = Assisted ? Helpers : 1;
-            const bool spread = Assisted && (heads % (2 * groups) != 0 || groups % lanes);
-            const int stride = spread ? lanes : 1;
-            const int index = assist ? worker - groups : (spread ? worker % lanes : worker / Fan);
-            const int base = assist ? (spread ? index : index * Fan) : worker;
-            auto& peer = helpers[Helpers ? index : 0];
-            for (int wave = base; wave < heads; wave += 2 * groups) {
-                // Every partial pair wave uses a shorter
-                // second-head stride, shared by transfer and copyout.
-                const int left = heads - (wave - base);
-                const int step = left < 2 * groups ? left / 2 : groups;
-                if (base >= step) break;
-                int sign = 1;
-                for (int i = 0; i < view.segments; ++i) {
-                    const auto& v = view.parts[i];
-                    Segment segment{v.start, v.stop, v.from, v.to, v.part};
-                    // Two heads share the cache. Only the first and last windows
-                    // cross ranks; FinishPair carries both FP32 states locally.
-                    for (int pos = v.start, span = 0; pos < v.stop; pos += span) {
-                        span = PairSpan(v.stop - pos, width, BT);
-                        const bool last = pos + span == v.stop;
-                        const int gap = Ragged ? (span + BT - 1) / BT : span / BT;
-                        const int fan = (step + lanes - 1) / lanes;
-                        const int tail = spread ? PlanPrepare(span, heads, fan * lanes, lanes, PrepUse::Pair,
-                                                              false, Policy).tail :
-                                                  LocalTail(span, true, heads, Primary, Helpers, Policy, PrepUse::Pair);
-                        const int front = span - tail;
-                        if (assist) {
-                            if (!tail) continue;
-                            for (int side = 0; side < 2; ++side) {
-                                // A helper only waits for primary slots that own both heads.
-                                for (int slot = 0; slot < Fan && base + slot * stride < step; ++slot) {
-                                    auto& g = workers[base + slot * stride];
-                                    const int h = wave + slot * stride;
-                                    const int stamp = sign * ((epoch - 1) * 128 + h + 1);
-                                    if (!side) {
-                                        if ASCEND_IS_AIV {
-                                            LocalWait(peer.ready[slot][GetSubBlockIdx()], stamp, g);
-                                            CrossCoreSetFlag<2, PIPE_MTE3>(0);
-                                        }
-                                        if ASCEND_IS_AIC {
-                                            CrossCoreWaitFlag<2, PIPE_MTE2>(0);
-                                        }
-                                    }
-                                    const int start = pos + front;
-                                    if constexpr (Ragged) {
-                                        PrepareOwner<Gate, Ragged>(g, inputs, h + side * step, start, tail,
-                                            side * gap + front / BT,
-                                            Bytes(peer.prepare), nullptr, side != 0);
-                                    } else {
-                                        PrepareBatch<Gate>(g, inputs, h + side * step, start, tail,
-                                                           (side * span + front) / BT, Bytes(peer.prepare));
-                                    }
+        const bool assist = Assisted && worker >= groups;
+        // Keep a primary on the same helper and ticket slot across all
+        // waves. Cyclic assignment spreads an incomplete wave evenly.
+        const int lanes = Assisted ? Helpers : 1;
+        const bool spread = Assisted && (heads % (2 * groups) != 0 || groups % lanes);
+        const int stride = spread ? lanes : 1;
+        const int index = assist ? worker - groups : (spread ? worker % lanes : worker / Fan);
+        const int base = assist ? (spread ? index : index * Fan) : worker;
+        auto& peer = helpers[Helpers ? index : 0];
+        for (int wave = base; wave < heads; wave += 2 * groups) {
+            // Every partial pair wave uses a shorter
+            // second-head stride, shared by transfer and copyout.
+            const int left = heads - (wave - base);
+            const int step = left < 2 * groups ? left / 2 : groups;
+            if (base >= step) break;
+            int sign = 1;
+            for (int i = 0; i < view.segments; ++i) {
+                const auto& v = view.parts[i];
+                Segment segment{v.start, v.stop, v.from, v.to, v.part};
+                // Two heads share the cache. Only the first and last windows
+                // cross ranks; FinishPair carries both FP32 states locally.
+                for (int pos = v.start, span = 0; pos < v.stop; pos += span) {
+                    span = PairSpan(v.stop - pos, width, BT);
+                    const bool last = pos + span == v.stop;
+                    const int gap = Ragged ? (span + BT - 1) / BT : span / BT;
+                    const int fan = (step + lanes - 1) / lanes;
+                    const int tail = spread ? PlanPrepare(span, heads, fan * lanes, lanes, PrepUse::Pair,
+                                                          false, Policy).tail :
+                                              LocalTail(span, true, heads, Primary, Helpers, Policy, PrepUse::Pair);
+                    const int front = span - tail;
+                    if (assist) {
+                        if (!tail) continue;
+                        for (int side = 0; side < 2; ++side) {
+                            // A helper only waits for primary slots that own both heads.
+                            for (int slot = 0; slot < Fan && base + slot * stride < step; ++slot) {
+                                auto& g = workers[base + slot * stride];
+                                const int h = wave + slot * stride;
+                                const int stamp = sign * ((epoch - 1) * 128 + h + 1);
+                                if (!side) {
                                     if ASCEND_IS_AIV {
-                                        if (side) LocalSignal(peer.done[slot][GetSubBlockIdx()], stamp);
+                                        LocalWait(peer.ready[slot][GetSubBlockIdx()], stamp, g);
+                                        CrossCoreSetFlag<2, PIPE_MTE3>(0);
+                                    }
+                                    if ASCEND_IS_AIC {
+                                        CrossCoreWaitFlag<2, PIPE_MTE2>(0);
                                     }
                                 }
-                            }
-                        } else {
-                            auto& g = workers[worker];
-                            const int ticket = (epoch - 1) * 128 + wave + 1;
-                            const int slot = spread ? worker / lanes : worker % Fan;
-                            if (tail) {
-                                PreparePrefix<Gate>(Primary, g, peer, inputs, slot, sign * ticket, wave, span, tail,
-                                                    0, pos);
-                            } else if constexpr (Ragged) {
-                                PrepareOwner<Gate, true>(g, inputs, wave, pos, span, 0, Bytes(g.cache.prepare), nullptr);
-                            } else {
-                                PrepareBatch<Gate>(g, inputs, wave, pos, span);
-                            }
-                            if constexpr (Ragged) {
-                                PrepareOwner<Gate, Ragged>(g, inputs, wave + step, pos,
-                                                   front, gap, Bytes(g.cache.prepare), nullptr, true);
-                            } else {
-                                PrepareBatch<Gate>(g, inputs, wave + step, pos,
-                                                   front, span / BT, Bytes(g.cache.prepare));
-                            }
-                            PrepareJoin join{&peer, slot, sign * ticket, front / BT};
-                            if ASCEND_IS_AIV {
-                                if (pos == v.start) {
-                                    PairTransfer(g, Bytes(seed.b), segment, ticket, step, true);
+                                const int start = pos + front;
+                                if constexpr (Ragged) {
+                                    PrepareOwner<Gate, Ragged>(g, inputs, h + side * step, start, tail,
+                                        side * gap + front / BT,
+                                        Bytes(peer.prepare), nullptr, side != 0);
+                                } else {
+                                    PrepareBatch<Gate>(g, inputs, h + side * step, start, tail,
+                                                       (side * span + front) / BT, Bytes(peer.prepare));
                                 }
-                            }
-                            if constexpr (Ragged) {
-                                FinishPair<K, Ragged>(g, g, output + RowBytes(pos, heads, wave), heads, gap,
-                                           !last || segment.to >= 0, gap, tail ? &join : nullptr, nullptr, 0, nullptr, step,
-                                           span - (gap - 1) * BT);
-                            } else {
-                                FinishPair(g, g, output + RowBytes(pos, heads, wave), heads, span / BT,
-                                           !last || segment.to >= 0, span / BT, tail ? &join : nullptr, nullptr, 0, nullptr, step);
-                            }
-                            if ASCEND_IS_AIV {
-                                if (last) {
-                                    PairTransfer(g, Bytes(seed.b), segment, ticket, step, false);
+                                if ASCEND_IS_AIV {
+                                    if (side) LocalSignal(peer.done[slot][GetSubBlockIdx()], stamp);
                                 }
                             }
                         }
-                        if (tail) sign = -sign;
+                    } else {
+                        auto& g = workers[worker];
+                        const int ticket = (epoch - 1) * 128 + wave + 1;
+                        const int slot = spread ? worker / lanes : worker % Fan;
+                        if (tail) {
+                            PreparePrefix<Gate>(Primary, g, peer, inputs, slot, sign * ticket, wave, span, tail,
+                                                0, pos);
+                        } else if constexpr (Ragged) {
+                            PrepareOwner<Gate, true>(g, inputs, wave, pos, span, 0, Bytes(g.cache.prepare), nullptr);
+                        } else {
+                            PrepareBatch<Gate>(g, inputs, wave, pos, span);
+                        }
+                        if constexpr (Ragged) {
+                            PrepareOwner<Gate, Ragged>(g, inputs, wave + step, pos,
+                                               front, gap, Bytes(g.cache.prepare), nullptr, true);
+                        } else {
+                            PrepareBatch<Gate>(g, inputs, wave + step, pos,
+                                               front, span / BT, Bytes(g.cache.prepare));
+                        }
+                        PrepareJoin join{&peer, slot, sign * ticket, front / BT};
+                        PairEntry entry;
+                        if ASCEND_IS_AIV {
+                            if (pos == v.start) {
+#if defined(FLA_CP_SESSION) && defined(FLA_CP_FAMILY)
+                                entry = AcquireEntry(g, Bytes(seed.b), segment, ticket);
+#else
+                                CutTransfer(g, Bytes(seed.b), segment, ticket, true, true);
+                                CutTransfer(g, Bytes(seed.b), segment, ticket + step, true);
+#endif
+                            }
+                        }
+                        if constexpr (Ragged) {
+                            FinishPair<K, Ragged>(g, g, output + RowBytes(pos, heads, wave), heads, gap,
+                                       !last || segment.to >= 0, gap, tail ? &join : nullptr, nullptr, 0, nullptr, step,
+                                       span - (gap - 1) * BT, entry);
+                        } else {
+                            FinishPair(g, g, output + RowBytes(pos, heads, wave), heads, span / BT,
+                                       !last || segment.to >= 0, span / BT, tail ? &join : nullptr, nullptr, 0, nullptr, step, BT, entry);
+                        }
+                        if ASCEND_IS_AIV {
+                            if (last) {
+                                SendPair(g, Bytes(seed.b), segment, ticket, step);
+                            }
+                        }
                     }
+                    if (tail) sign = -sign;
                 }
             }
-            return;
         }
+        return;
     }
     int suffix = 0, front = 0, extent = n;
     const bool splitParts = TEST_CUT_PARTS && Cut && groups == Primary &&

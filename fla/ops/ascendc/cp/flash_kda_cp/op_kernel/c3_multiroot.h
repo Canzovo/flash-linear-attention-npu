@@ -172,6 +172,9 @@ __aicore__ inline void MultiRoot(__gm__ ScanGroup* workers, int worker, GM_ADDR 
         const int step = 1 << d, dst = k | step, mid = (dst & -step) - 1;
         const int start = m[M::First + dst];
         if (!(mask & (1 << dst)) || start > mid) continue;
+        // A prefix containing its sequence start can only occur
+        // as a left operand. Its parent is closed as well and uses B only.
+        if ((k & step) && start >= (dst & -(2 * step))) continue;
         const int rv = MrVersion(dst, start, d);
         const int lv = MrVersion(mid, start, d);
         if ASCEND_IS_AIV {

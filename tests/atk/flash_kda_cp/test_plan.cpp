@@ -36,6 +36,21 @@ Decision Check(int world, int heads, int tokens, bool packed, int groups, int cu
         assert(world <= 16 || plan.route == FLASH_KDA_CP_SCAN);
         const bool dual = plan.route == FLASH_KDA_CP_PAIRED || plan.route == FLASH_KDA_CP_COLUMNS;
         assert(plan.ragged == (dual && (packed || tokens % 128 != 0)));
+        if (plan.route != FLASH_KDA_CP_SCAN) {
+            // Session C1 reuses the two half channels as a single lane.
+            const int pieces = plan.meta[2];
+            assert(plan.words == HeaderWords + pieces);
+            int incoming = 0, outgoing = 0;
+            for (int i = 0; i < pieces; ++i) {
+                const int *part = plan.meta + 3 + 5 * i;
+                assert(part[4] == 0 && plan.meta[HeaderWords + i] == 0);
+                assert(part[2] != pe[rank] && part[3] != pe[rank]);
+                incoming += part[2] >= 0;
+                outgoing += part[3] >= 0;
+                if (dual && !plan.ragged) assert((part[1] - part[0]) % 128 == 0);
+            }
+            assert(incoming <= 1 && outgoing <= 1);
+        }
         Decision d{plan.route, plan.primary, plan.localFirst, plan.split, plan.ragged, plan.UsesMultiRoot()};
         if (rank == 0) first = d;
         assert(d == first);
